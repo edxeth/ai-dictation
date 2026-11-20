@@ -2,6 +2,26 @@
 
 All notable changes to AI Dictation are recorded here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+#### Set the paste key for each app
+Refs: `afbf1b9`
+
+Added `LOCAL_AI_DICTATION_PASTE_SHORTCUTS`, which sets the auto-paste key for an app by its Hyprland window class. It takes comma-separated `CLASS=MODS+KEY` entries, for example `telega-*=SHIFT+Insert`. Classes match without regard to case, a trailing `*` matches every class with that prefix, and your entries override the built-in defaults.
+
+Set the variable in the environment of both the bridge and the bar. An invalid entry stops the bridge with an error that names the entry, instead of pasting with a wrong key.
+
+### Fixed
+
+#### Auto-paste works in terminals and Emacs
+Refs: `5724997`, `afbf1b9`
+
+Fixed auto-paste in apps that do not paste text with Ctrl+V. The bridge sent Ctrl+V to every app except Ghostty. In herdr, Ctrl+V pastes only images, and in Emacs it scrolls the page. The transcript reached the clipboard, but nothing appeared in the app.
+
+The bridge and the Waybar fallback now send Ctrl+Shift+V to Ghostty, herdr, kitty, Alacritty, foot, WezTerm, Konsole, GNOME Terminal and Ptyxis, and Shift+Insert to Emacs. Other apps still get Ctrl+V. Restart the bridge and copy the updated Waybar script to apply the fix.
+
 ## [1.4.0] - 2026-11-07
 
 ### Changed
