@@ -83,6 +83,32 @@ LEGACY_EVAL_REPLY = "eval is only supported with the lua config manager"
             ["dispatch", "sendshortcut", "CTRL SHIFT,V,activewindow"],
             id="legacy-terminal",
         ),
+        # herdr binds Ctrl+V to image-only paste; text paste is Ctrl+Shift+V.
+        pytest.param(
+            "ok",
+            "herdr-app",
+            [
+                "dispatch",
+                'hl.dsp.send_shortcut({ mods = "CTRL + SHIFT", key = "V", window = "activewindow" })',
+            ],
+            id="lua-herdr",
+        ),
+        # telega runs in Emacs, where Ctrl+V scrolls; Shift+Insert yanks the clipboard.
+        pytest.param(
+            "ok",
+            "telega-personal",
+            [
+                "dispatch",
+                'hl.dsp.send_shortcut({ mods = "SHIFT", key = "Insert", window = "activewindow" })',
+            ],
+            id="lua-telega",
+        ),
+        pytest.param(
+            LEGACY_EVAL_REPLY,
+            "telega-work",
+            ["dispatch", "sendshortcut", "SHIFT,Insert,activewindow"],
+            id="legacy-telega",
+        ),
     ],
 )
 def test_waybar_pastes_a_new_transcript_in_the_active_config_dialect(

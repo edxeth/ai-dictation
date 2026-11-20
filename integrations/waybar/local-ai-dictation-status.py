@@ -120,18 +120,29 @@ def hyprland_uses_lua_config() -> bool:
     return completed.stdout.strip() == "ok"
 
 
+def paste_shortcut(window_class: str) -> tuple[list[str], str]:
+    # Matches _paste_shortcut in src/local_ai_dictation/bridge.py.
+    # Ghostty and herdr paste text with Ctrl+Shift+V (herdr's Ctrl+V pastes only
+    # images); telega windows run Emacs, where Ctrl+V scrolls and Shift+Insert yanks.
+    if window_class in {"com.mitchellh.ghostty", "herdr-app"}:
+        return ["CTRL", "SHIFT"], "V"
+    if window_class.startswith("telega-"):
+        return ["SHIFT"], "Insert"
+    return ["CTRL"], "V"
+
+
 def send_paste_shortcut() -> None:
-    terminal = active_window_class() == "com.mitchellh.ghostty"
+    mods, key = paste_shortcut(active_window_class())
     if hyprland_uses_lua_config():
         # The Lua manager evaluates dispatch arguments as a Lua dispatcher and
         # rejects legacy dispatcher syntax.
-        mods = "CTRL + SHIFT" if terminal else "CTRL"
+        lua_mods = " + ".join(mods)
         dispatch = [
-            f'hl.dsp.send_shortcut({{ mods = "{mods}", key = "V", window = "activewindow" }})'
+            f'hl.dsp.send_shortcut({{ mods = "{lua_mods}", key = "{key}", window = "activewindow" }})'
         ]
     else:
-        mods = "CTRL SHIFT" if terminal else "CTRL"
-        dispatch = ["sendshortcut", f"{mods},V,activewindow"]
+        legacy_mods = " ".join(mods)
+        dispatch = ["sendshortcut", f"{legacy_mods},{key},activewindow"]
     subprocess.run(
         ["hyprctl", "dispatch", *dispatch],
         stdout=subprocess.DEVNULL,

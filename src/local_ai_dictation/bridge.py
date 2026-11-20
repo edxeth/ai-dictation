@@ -72,19 +72,37 @@ _WILLOW_AUTH_REJECTION_MARKERS = (
 )
 
 
-def _hyprland_paste_command(hyprctl: str, *, terminal: bool, lua: bool) -> list[str]:
+# Window classes whose text paste is not Ctrl+V. The Waybar status script keeps
+# a standalone copy of this choice in `paste_shortcut`.
+# Terminals (Ghostty, herdr) paste text with Ctrl+Shift+V; herdr binds Ctrl+V
+# to image-only paste.
+_CTRL_SHIFT_V_PASTE_CLASSES = frozenset({"com.mitchellh.ghostty", "herdr-app"})
+# telega windows run Emacs, where Ctrl+V scrolls and Shift+Insert yanks.
+_SHIFT_INSERT_PASTE_CLASS_PREFIX = "telega-"
+
+
+def _paste_shortcut(window_class: str) -> tuple[list[str], str]:
+    if window_class in _CTRL_SHIFT_V_PASTE_CLASSES:
+        return ["CTRL", "SHIFT"], "V"
+    if window_class.startswith(_SHIFT_INSERT_PASTE_CLASS_PREFIX):
+        return ["SHIFT"], "Insert"
+    return ["CTRL"], "V"
+
+
+def _hyprland_paste_command(hyprctl: str, *, window_class: str, lua: bool) -> list[str]:
+    mods, key = _paste_shortcut(window_class)
     # Hyprland 0.56 fixes the config manager per compositor start. The Lua
     # manager (hyprland.lua) evaluates `hyprctl dispatch` arguments as a Lua
     # dispatcher and rejects legacy dispatcher syntax.
     if lua:
-        mods = "CTRL + SHIFT" if terminal else "CTRL"
+        lua_mods = " + ".join(mods)
         return [
             hyprctl,
             "dispatch",
-            f'hl.dsp.send_shortcut({{ mods = "{mods}", key = "V", window = "activewindow" }})',
+            f'hl.dsp.send_shortcut({{ mods = "{lua_mods}", key = "{key}", window = "activewindow" }})',
         ]
-    mods = "CTRL SHIFT" if terminal else "CTRL"
-    return [hyprctl, "dispatch", "sendshortcut", f"{mods},V,activewindow"]
+    legacy_mods = " ".join(mods)
+    return [hyprctl, "dispatch", "sendshortcut", f"{legacy_mods},{key},activewindow"]
 
 
 def _build_hyprland_paste_notifier(env: Mapping[str, str]) -> Callable[[], bool] | None:
@@ -123,7 +141,7 @@ def _build_hyprland_paste_notifier(env: Mapping[str, str]) -> Callable[[], bool]
             dispatched = subprocess.run(
                 _hyprland_paste_command(
                     hyprctl,
-                    terminal=window_class == "com.mitchellh.ghostty",
+                    window_class=window_class,
                     lua=lua,
                 ),
                 stdout=subprocess.DEVNULL,

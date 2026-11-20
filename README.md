@@ -459,7 +459,8 @@ Behavior:
   `󰍬 Bark 3.0`, `󰍬 Bark 3.0 Pro`, or `󰍬 Willow`.
 - Successful completion: copy the transcript, then ask Hyprland to paste into
   the focused application directly from the bridge; Waybar remains the fallback.
-- Ghostty uses `Ctrl+Shift+V`; other applications use `Ctrl+V`.
+- Ghostty and herdr use `Ctrl+Shift+V`; telega (Emacs, window classes
+  `telega-*`) uses `Shift+Insert`; other applications use `Ctrl+V`.
 - State changes signal Waybar with `RTMIN+8`; no timer polling is required.
 - `/health` remains available for one-shot status and recovery checks.
 
