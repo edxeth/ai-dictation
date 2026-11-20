@@ -4,6 +4,11 @@ All notable changes to AI Dictation are recorded here. Versions follow [Semantic
 
 ## [Unreleased]
 
+### New Features
+
+- **Faster recording start**: recording begins about 50 ms after Super+R instead of 155-250 ms, so your first words are no longer cut. See [Arch Linux + Hyprland + Waybar](https://github.com/edxeth/ai-dictation/blob/main/README.md#arch-linux--hyprland--waybar).
+- **Per-app paste keys**: set the auto-paste key for each app with `LOCAL_AI_DICTATION_PASTE_SHORTCUTS`, with built-in defaults for terminals and Emacs. See [Waybar configuration](https://github.com/edxeth/ai-dictation/blob/main/README.md#waybar-configuration).
+
 ### Added
 
 #### Set the paste key for each app
@@ -13,6 +18,13 @@ Added `LOCAL_AI_DICTATION_PASTE_SHORTCUTS`, which sets the auto-paste key for an
 
 Set the variable in the environment of both the bridge and the bar. An invalid entry stops the bridge with an error that names the entry, instead of pasting with a wrong key.
 
+#### Keep the microphone ready for dictation
+Refs: `25b7de7`
+
+Added an optional WirePlumber rule, `integrations/wireplumber/50-local-ai-dictation-fast-capture.conf`, which keeps ALSA microphones awake while the bridge runs. PipeWire normally puts an idle microphone to sleep after 5 seconds, and waking it delayed the start of each recording by 60-120 ms. With the rule, the microphone stays idle: the device stays open, but no stream runs and no audio is read. When the bridge stops, the normal sleep timeout applies again.
+
+This needs WirePlumber 0.5.19 or later, plus `pw-mon` and `setpriv`. Install the rule as the README describes, then restart WirePlumber and the bridge. A microphone that is already asleep when the bridge starts still wakes up once, on the first recording.
+
 ### Fixed
 
 #### Auto-paste works in terminals and Emacs
@@ -21,6 +33,15 @@ Refs: `5724997`, `afbf1b9`
 Fixed auto-paste in apps that do not paste text with Ctrl+V. The bridge sent Ctrl+V to every app except Ghostty. In herdr, Ctrl+V pastes only images, and in Emacs it scrolls the page. The transcript reached the clipboard, but nothing appeared in the app.
 
 The bridge and the Waybar fallback now send Ctrl+Shift+V to Ghostty, herdr, kitty, Alacritty, foot, WezTerm, Konsole, GNOME Terminal and Ptyxis, and Shift+Insert to Emacs. Other apps still get Ctrl+V. Restart the bridge and copy the updated Waybar script to apply the fix.
+
+#### Speech right after the hotkey is recorded
+Refs: `25b7de7`
+
+Fixed lost first words when speech starts right after the hotkey. Recording began 155-250 ms after the key press, so words spoken within that time were missing from the transcript. With the WirePlumber rule above, recording now begins about 50 ms after the press.
+
+- The Hyprland hotkey script sends the toggle first. It waits for the bridge only if the bridge is down or still loading its model.
+- The bridge records through PipeWire with `pw-record`, with no format lookup before the stream opens. It falls back to `parec`, then PyAudio. A fallback never starts after you press stop, and a recorder that dies during a recording now shows an error instead of pasting a partial transcript.
+- Copy the updated `local-ai-dictation-toggle.sh` to `~/.config/hypr/scripts/` and restart the bridge to apply the fix.
 
 ## [1.4.0] - 2026-11-07
 
