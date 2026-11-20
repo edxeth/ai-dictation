@@ -1570,20 +1570,21 @@ LEGACY_EVAL_REPLY = "eval is only supported with the lua config manager"
             ],
             id="lua-herdr",
         ),
-        # telega runs in Emacs, where Ctrl+V scrolls; Shift+Insert yanks the clipboard.
         pytest.param(
             "ok",
-            "telega-personal",
+            "kitty",
             [
-                'hl.dsp.send_shortcut({ mods = "SHIFT", key = "Insert", window = "activewindow" })'
+                'hl.dsp.send_shortcut({ mods = "CTRL + SHIFT", key = "V", window = "activewindow" })'
             ],
-            id="lua-telega",
+            id="lua-default-terminal",
         ),
+        # Emacs scrolls on Ctrl+V and yanks the clipboard on Shift+Insert. X11
+        # Emacs reports "Emacs", pgtk Emacs "emacs": classes match without case.
         pytest.param(
             LEGACY_EVAL_REPLY,
-            "telega-work",
+            "Emacs",
             ["sendshortcut", "SHIFT,Insert,activewindow"],
-            id="legacy-telega",
+            id="legacy-emacs",
         ),
     ],
 )
@@ -1620,6 +1621,86 @@ def test_hyprland_paste_notifier_sends_paste_in_the_active_config_dialect(
         ["/usr/bin/hyprctl", "eval", "return 1"],
         ["/usr/bin/hyprctl", "dispatch", *dispatch],
     ]
+
+
+def _record_paste_dispatch(monkeypatch, window_class: str) -> list[list[str]]:
+    calls: list[list[str]] = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if command[1:] == ["-j", "activewindow"]:
+            return subprocess.CompletedProcess(
+                command, 0, stdout=json.dumps({"class": window_class})
+            )
+        if command[1] == "eval":
+            return subprocess.CompletedProcess(command, 0, stdout="ok\n")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(
+        bridge_module.shutil,
+        "which",
+        lambda name: "/usr/bin/hyprctl" if name == "hyprctl" else None,
+    )
+    monkeypatch.setattr(bridge_module.subprocess, "run", run)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("shortcuts", "window_class", "mods", "key"),
+    [
+        # A trailing * matches every class with that prefix.
+        pytest.param(
+            "myterm-*=SHIFT+Insert", "myterm-dev", "SHIFT", "Insert", id="prefix"
+        ),
+        # A user entry overrides the default for the same class.
+        pytest.param(
+            "kitty=SHIFT+Insert", "kitty", "SHIFT", "Insert", id="override-default"
+        ),
+        pytest.param(
+            " org.example.Notes = ctrl + alt + v ,",
+            "org.example.notes",
+            "CTRL + ALT",
+            "v",
+            id="spaces-and-case",
+        ),
+    ],
+)
+def test_hyprland_paste_notifier_uses_configured_paste_shortcuts(
+    monkeypatch, shortcuts, window_class, mods, key
+):
+    calls = _record_paste_dispatch(monkeypatch, window_class)
+
+    notifier = bridge_module._build_hyprland_paste_notifier(
+        {
+            "LOCAL_AI_DICTATION_HYPRLAND_PASTE": "1",
+            "LOCAL_AI_DICTATION_PASTE_SHORTCUTS": shortcuts,
+        }
+    )
+
+    assert notifier is not None
+    assert notifier() is True
+    assert calls[-1] == [
+        "/usr/bin/hyprctl",
+        "dispatch",
+        f'hl.dsp.send_shortcut({{ mods = "{mods}", key = "{key}", window = "activewindow" }})',
+    ]
+
+
+@pytest.mark.parametrize(
+    "entry", ["kitty", "=CTRL+V", "kitty=", "kitty=CTRL+", "kitty=HYPER+V"]
+)
+def test_hyprland_paste_notifier_rejects_an_invalid_paste_shortcut(monkeypatch, entry):
+    monkeypatch.setattr(bridge_module.shutil, "which", lambda name: "/usr/bin/hyprctl")
+
+    with pytest.raises(ValueError, match="LOCAL_AI_DICTATION_PASTE_SHORTCUTS") as error:
+        bridge_module._build_hyprland_paste_notifier(
+            {
+                "LOCAL_AI_DICTATION_HYPRLAND_PASTE": "1",
+                "LOCAL_AI_DICTATION_PASTE_SHORTCUTS": f"emacs=SHIFT+Insert,{entry}",
+            }
+        )
+
+    assert repr(entry) in str(error.value)
 
 
 def test_hyprland_paste_notifier_uses_terminal_shortcut(monkeypatch):

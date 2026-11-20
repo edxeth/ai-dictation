@@ -303,6 +303,7 @@ Supported environment variables:
 - `LOCAL_AI_DICTATION_BRIDGE_URL`
 - `LOCAL_AI_DICTATION_WAYBAR_SIGNAL`
 - `LOCAL_AI_DICTATION_HYPRLAND_PASTE` — dispatch paste directly from the bridge after clipboard copy
+- `LOCAL_AI_DICTATION_PASTE_SHORTCUTS` — paste key per window class, which overrides the defaults (see below)
 - `LOCAL_AI_DICTATION_RETAIN_AUDIO` — opt-in private diagnostic WAV retention
 - `WILLOW_ACCESS_TOKEN`
 - `WILLOW_USER_ID`
@@ -459,8 +460,24 @@ Behavior:
   `󰍬 Bark 3.0`, `󰍬 Bark 3.0 Pro`, or `󰍬 Willow`.
 - Successful completion: copy the transcript, then ask Hyprland to paste into
   the focused application directly from the bridge; Waybar remains the fallback.
-- Ghostty and herdr use `Ctrl+Shift+V`; telega (Emacs, window classes
-  `telega-*`) uses `Shift+Insert`; other applications use `Ctrl+V`.
+- The paste key depends on the window class of the focused app:
+  - `Ctrl+Shift+V` for Ghostty, herdr, kitty, Alacritty, foot, WezTerm,
+    Konsole, GNOME Terminal and Ptyxis.
+  - `Shift+Insert` for Emacs (class `emacs` or `Emacs`). In Emacs, `Ctrl+V`
+    scrolls.
+  - `Ctrl+V` for every other app.
+- To change the key for an app, set `LOCAL_AI_DICTATION_PASTE_SHORTCUTS` in the
+  environment of the bridge and the bar. It holds comma-separated
+  `CLASS=MODS+KEY` entries. `hyprctl activewindow` shows the class of the
+  focused window. Classes match without regard to case, and a trailing `*`
+  matches every class with that prefix. Modifiers are `CTRL`, `SHIFT`, `ALT`
+  and `SUPER`; the key is an XKB key name such as `V` or `Insert`. Your entries
+  override the defaults. An invalid entry stops the bridge with an error that
+  names the entry. Example for Emacs frames started with a custom class:
+
+  ```bash
+  export LOCAL_AI_DICTATION_PASTE_SHORTCUTS='telega-*=SHIFT+Insert'
+  ```
 - State changes signal Waybar with `RTMIN+8`; no timer polling is required.
 - `/health` remains available for one-shot status and recovery checks.
 

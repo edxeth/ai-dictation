@@ -120,15 +120,63 @@ def hyprland_uses_lua_config() -> bool:
     return completed.stdout.strip() == "ok"
 
 
-def paste_shortcut(window_class: str) -> tuple[list[str], str]:
-    # Matches _paste_shortcut in src/local_ai_dictation/bridge.py.
-    # Ghostty and herdr paste text with Ctrl+Shift+V (herdr's Ctrl+V pastes only
-    # images); telega windows run Emacs, where Ctrl+V scrolls and Shift+Insert yanks.
-    if window_class in {"com.mitchellh.ghostty", "herdr-app"}:
-        return ["CTRL", "SHIFT"], "V"
-    if window_class.startswith("telega-"):
-        return ["SHIFT"], "Insert"
-    return ["CTRL"], "V"
+# Matches DEFAULT_PASTE_SHORTCUTS, parse_paste_shortcuts and _paste_shortcut in
+# src/local_ai_dictation/bridge.py; change both together.
+PASTE_SHORTCUTS_ENV = "LOCAL_AI_DICTATION_PASTE_SHORTCUTS"
+PASTE_MODIFIERS = {"CTRL", "SHIFT", "ALT", "SUPER"}
+DEFAULT_PASTE_SHORTCUTS = (
+    "com.mitchellh.ghostty=CTRL+SHIFT+V,"
+    "herdr-app=CTRL+SHIFT+V,"
+    "kitty=CTRL+SHIFT+V,"
+    "Alacritty=CTRL+SHIFT+V,"
+    "foot=CTRL+SHIFT+V,"
+    "footclient=CTRL+SHIFT+V,"
+    "org.wezfurlong.wezterm=CTRL+SHIFT+V,"
+    "org.kde.konsole=CTRL+SHIFT+V,"
+    "org.gnome.Terminal=CTRL+SHIFT+V,"
+    "org.gnome.Ptyxis=CTRL+SHIFT+V,"
+    "emacs=SHIFT+Insert"
+)
+
+
+def parse_paste_shortcuts(value: str) -> list[tuple[str, tuple[tuple[str, ...], str]]]:
+    entries = []
+    for raw_entry in value.split(","):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        pattern, separator, shortcut = entry.partition("=")
+        parts = [part.strip() for part in shortcut.split("+")]
+        mods = tuple(part.upper() for part in parts[:-1])
+        key = parts[-1]
+        if (
+            not separator
+            or not pattern.strip()
+            or not key
+            or any(mod not in PASTE_MODIFIERS for mod in mods)
+        ):
+            raise ValueError(
+                f"Invalid paste shortcut {entry!r} in {PASTE_SHORTCUTS_ENV}: "
+                "expected CLASS=MODS+KEY with MODS from CTRL, SHIFT, ALT, SUPER"
+            )
+        entries.append((pattern.strip().casefold(), (mods, key)))
+    return entries
+
+
+def paste_shortcut(window_class: str) -> tuple[tuple[str, ...], str]:
+    # User entries come first, so they override the defaults.
+    entries = [
+        *parse_paste_shortcuts(os.environ.get(PASTE_SHORTCUTS_ENV, "")),
+        *parse_paste_shortcuts(DEFAULT_PASTE_SHORTCUTS),
+    ]
+    folded = window_class.casefold()
+    for pattern, shortcut in entries:
+        if pattern.endswith("*"):
+            if folded.startswith(pattern[:-1]):
+                return shortcut
+        elif folded == pattern:
+            return shortcut
+    return ("CTRL",), "V"
 
 
 def send_paste_shortcut() -> None:

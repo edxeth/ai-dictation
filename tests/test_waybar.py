@@ -93,21 +93,23 @@ LEGACY_EVAL_REPLY = "eval is only supported with the lua config manager"
             ],
             id="lua-herdr",
         ),
-        # telega runs in Emacs, where Ctrl+V scrolls; Shift+Insert yanks the clipboard.
+        # Emacs scrolls on Ctrl+V and yanks the clipboard on Shift+Insert.
+        pytest.param(
+            LEGACY_EVAL_REPLY,
+            "Emacs",
+            ["dispatch", "sendshortcut", "SHIFT,Insert,activewindow"],
+            id="legacy-emacs",
+        ),
+        # LOCAL_AI_DICTATION_PASTE_SHORTCUTS (set for every case below) maps
+        # myterm-* to Shift+Insert with a prefix match.
         pytest.param(
             "ok",
-            "telega-personal",
+            "myterm-dev",
             [
                 "dispatch",
                 'hl.dsp.send_shortcut({ mods = "SHIFT", key = "Insert", window = "activewindow" })',
             ],
-            id="lua-telega",
-        ),
-        pytest.param(
-            LEGACY_EVAL_REPLY,
-            "telega-work",
-            ["dispatch", "sendshortcut", "SHIFT,Insert,activewindow"],
-            id="legacy-telega",
+            id="lua-configured-prefix",
         ),
     ],
 )
@@ -157,6 +159,7 @@ def test_waybar_pastes_a_new_transcript_in_the_active_config_dialect(
             "STUB_LOG": str(calls_log),
             "STUB_EVAL_REPLY": eval_reply,
             "STUB_WINDOW_CLASS": window_class,
+            "LOCAL_AI_DICTATION_PASTE_SHORTCUTS": "myterm-*=SHIFT+Insert",
         },
     )
 

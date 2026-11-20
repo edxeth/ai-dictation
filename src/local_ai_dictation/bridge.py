@@ -72,25 +72,79 @@ _WILLOW_AUTH_REJECTION_MARKERS = (
 )
 
 
-# Window classes whose text paste is not Ctrl+V. The Waybar status script keeps
-# a standalone copy of this choice in `paste_shortcut`.
-# Terminals (Ghostty, herdr) paste text with Ctrl+Shift+V; herdr binds Ctrl+V
-# to image-only paste.
-_CTRL_SHIFT_V_PASTE_CLASSES = frozenset({"com.mitchellh.ghostty", "herdr-app"})
-# telega windows run Emacs, where Ctrl+V scrolls and Shift+Insert yanks.
-_SHIFT_INSERT_PASTE_CLASS_PREFIX = "telega-"
+# Paste shortcuts by window class. The Waybar status script keeps a standalone
+# copy of the defaults, the parser and the lookup; change both together.
+PASTE_SHORTCUTS_ENV = "LOCAL_AI_DICTATION_PASTE_SHORTCUTS"
+_PASTE_MODIFIERS = frozenset({"CTRL", "SHIFT", "ALT", "SUPER"})
+# Terminals paste text with Ctrl+Shift+V (herdr binds Ctrl+V to image-only
+# paste). Emacs scrolls on Ctrl+V and yanks the clipboard on Shift+Insert.
+DEFAULT_PASTE_SHORTCUTS = (
+    "com.mitchellh.ghostty=CTRL+SHIFT+V,"
+    "herdr-app=CTRL+SHIFT+V,"
+    "kitty=CTRL+SHIFT+V,"
+    "Alacritty=CTRL+SHIFT+V,"
+    "foot=CTRL+SHIFT+V,"
+    "footclient=CTRL+SHIFT+V,"
+    "org.wezfurlong.wezterm=CTRL+SHIFT+V,"
+    "org.kde.konsole=CTRL+SHIFT+V,"
+    "org.gnome.Terminal=CTRL+SHIFT+V,"
+    "org.gnome.Ptyxis=CTRL+SHIFT+V,"
+    "emacs=SHIFT+Insert"
+)
+
+PasteShortcut = tuple[tuple[str, ...], str]
 
 
-def _paste_shortcut(window_class: str) -> tuple[list[str], str]:
-    if window_class in _CTRL_SHIFT_V_PASTE_CLASSES:
-        return ["CTRL", "SHIFT"], "V"
-    if window_class.startswith(_SHIFT_INSERT_PASTE_CLASS_PREFIX):
-        return ["SHIFT"], "Insert"
-    return ["CTRL"], "V"
+def parse_paste_shortcuts(value: str) -> list[tuple[str, PasteShortcut]]:
+    """Parse `CLASS=MODS+KEY` entries separated by commas.
+
+    CLASS matches a Hyprland window class without regard to case; a trailing
+    `*` matches every class with that prefix. MODS are CTRL, SHIFT, ALT or
+    SUPER; KEY is an XKB key name such as V or Insert.
+    """
+    entries: list[tuple[str, PasteShortcut]] = []
+    for raw_entry in value.split(","):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        pattern, separator, shortcut = entry.partition("=")
+        parts = [part.strip() for part in shortcut.split("+")]
+        mods = tuple(part.upper() for part in parts[:-1])
+        key = parts[-1]
+        if (
+            not separator
+            or not pattern.strip()
+            or not key
+            or any(mod not in _PASTE_MODIFIERS for mod in mods)
+        ):
+            raise ValueError(
+                f"Invalid paste shortcut {entry!r} in {PASTE_SHORTCUTS_ENV}: "
+                "expected CLASS=MODS+KEY with MODS from CTRL, SHIFT, ALT, SUPER"
+            )
+        entries.append((pattern.strip().casefold(), (mods, key)))
+    return entries
 
 
-def _hyprland_paste_command(hyprctl: str, *, window_class: str, lua: bool) -> list[str]:
-    mods, key = _paste_shortcut(window_class)
+_DEFAULT_PASTE_SHORTCUT_ENTRIES = parse_paste_shortcuts(DEFAULT_PASTE_SHORTCUTS)
+
+
+def _paste_shortcut(
+    window_class: str, entries: list[tuple[str, PasteShortcut]]
+) -> PasteShortcut:
+    folded = window_class.casefold()
+    for pattern, shortcut in entries:
+        if pattern.endswith("*"):
+            if folded.startswith(pattern[:-1]):
+                return shortcut
+        elif folded == pattern:
+            return shortcut
+    return ("CTRL",), "V"
+
+
+def _hyprland_paste_command(
+    hyprctl: str, *, shortcut: PasteShortcut, lua: bool
+) -> list[str]:
+    mods, key = shortcut
     # Hyprland 0.56 fixes the config manager per compositor start. The Lua
     # manager (hyprland.lua) evaluates `hyprctl dispatch` arguments as a Lua
     # dispatcher and rejects legacy dispatcher syntax.
@@ -110,6 +164,11 @@ def _build_hyprland_paste_notifier(env: Mapping[str, str]) -> Callable[[], bool]
     hyprctl = shutil.which("hyprctl")
     if enabled not in {"1", "true", "yes", "on"} or hyprctl is None:
         return None
+    # User entries come first, so they override the defaults.
+    shortcut_entries = [
+        *parse_paste_shortcuts(str(env.get(PASTE_SHORTCUTS_ENV, ""))),
+        *_DEFAULT_PASTE_SHORTCUT_ENTRIES,
+    ]
 
     def _paste() -> bool:
         try:
@@ -141,7 +200,7 @@ def _build_hyprland_paste_notifier(env: Mapping[str, str]) -> Callable[[], bool]
             dispatched = subprocess.run(
                 _hyprland_paste_command(
                     hyprctl,
-                    window_class=window_class,
+                    shortcut=_paste_shortcut(window_class, shortcut_entries),
                     lua=lua,
                 ),
                 stdout=subprocess.DEVNULL,
