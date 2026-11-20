@@ -374,49 +374,74 @@ def _looks_like_missing_default_output_device(exc: Exception) -> bool:
 STOP_CAPTURE_DRAIN_SECONDS = 0.05
 PAREC_LATENCY_MSEC = 40
 PAREC_PROCESS_TIME_MSEC = 20
+PW_RECORD_LATENCY = "10ms"
 PCM_STREAM_CHUNK_SAMPLES = 512
 
 
-def _record_audio_with_parec(
-    sample_rate: int,
+class CaptureStartError(RuntimeError):
+    """A capture command ended before it delivered any audio."""
+
+
+class CaptureInterruptedError(RuntimeError):
+    """A capture command ended on its own after it delivered audio."""
+
+
+def _subprocess_capture_applies(config: DictationConfig) -> bool:
+    return os.name == "posix" and not config.vad and config.input_device is None
+
+
+def capture_sample_rate_for(config: DictationConfig, pyaudio_module: Any) -> int:
+    """Return the sample rate to request from record_audio_interruptible.
+
+    The pw-record and parec paths deliver any requested rate, so they record
+    at the model rate and skip the source format lookup, which costs time
+    before the stream starts.
+    """
+    if config.vad:
+        return VAD_SAMPLE_RATE
+    if _subprocess_capture_applies(config) and any(
+        shutil.which(name) for name in ("pw-record", "parec")
+    ):
+        return VAD_SAMPLE_RATE
+    return resolve_input_sample_rate(config.input_device, pyaudio_module)
+
+
+def _record_audio_from_process(
+    command: list[str],
     *,
+    capture_sample_rate: int,
+    capture_channels: int,
+    sample_rate: int,
     stop_requested: Callable[[], bool],
     status_stream=None,
     on_audio_chunk: Callable[[bytes], None] | None = None,
+    fallback: bool = False,
 ) -> bytes | None:
-    parec_path = shutil.which("parec")
-    if parec_path is None:
-        raise RuntimeError("parec is unavailable")
+    """Read raw PCM16 from a capture command until a stop is requested.
 
-    default_spec = pulse_default_source_spec()
-    capture_sample_rate = default_spec[0] if default_spec is not None else sample_rate
-    capture_channels = default_spec[1] if default_spec is not None else 1
+    After the stop request the loop keeps reading for STOP_CAPTURE_DRAIN_SECONDS
+    so that audio already in the capture pipeline is kept, then interrupts the
+    command.
+    """
     stream_converter = (
         Pcm16StreamConverter(capture_sample_rate, capture_channels, sample_rate)
         if on_audio_chunk is not None
         else None
     )
 
+    # A fallback that would open the device after the stop press would record
+    # speech that came after it; a stop during a slow probe counts too.
+    if fallback and stop_requested():
+        return None
     process = subprocess.Popen(
-        [
-            parec_path,
-            "--device=@DEFAULT_SOURCE@",
-            "--raw",
-            "--format=s16le",
-            "--rate",
-            str(capture_sample_rate),
-            "--channels",
-            str(capture_channels),
-            f"--latency-msec={PAREC_LATENCY_MSEC}",
-            f"--process-time-msec={PAREC_PROCESS_TIME_MSEC}",
-        ],
+        command,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
     if process.stdout is None:
         process.kill()
         process.wait(timeout=5)
-        raise RuntimeError("parec stdout is unavailable")
+        raise RuntimeError(f"{command[0]} stdout is unavailable")
 
     chunks: list[bytes] = []
     reader_errors: list[Exception] = []
@@ -441,6 +466,7 @@ def _record_audio_with_parec(
     print("🎤 Recording...", file=status_stream, flush=True)
 
     stop_deadline: float | None = None
+    exit_status: int | None = None
     try:
         while not _shutdown_event.is_set():
             if reader_errors:
@@ -450,7 +476,8 @@ def _record_audio_with_parec(
                     stop_deadline = time.monotonic() + STOP_CAPTURE_DRAIN_SECONDS
                 elif time.monotonic() >= stop_deadline:
                     break
-            if process.poll() is not None:
+            exit_status = process.poll()
+            if exit_status is not None:
                 break
             time.sleep(0.01)
     finally:
@@ -470,6 +497,14 @@ def _record_audio_with_parec(
 
     if reader_errors:
         raise reader_errors[0]
+    if exit_status not in {None, 0}:
+        if not chunks:
+            raise CaptureStartError(
+                f"{command[0]} exited with status {exit_status} before it delivered audio"
+            )
+        raise CaptureInterruptedError(
+            f"{command[0]} exited with status {exit_status} during the recording"
+        )
     if stream_converter is not None:
         stream_converter.finish()
     audio_data = b"".join(chunks)
@@ -479,6 +514,87 @@ def _record_audio_with_parec(
     if capture_sample_rate != sample_rate:
         audio_data = resample_pcm16_mono(audio_data, capture_sample_rate, sample_rate)
     return audio_data or None
+
+
+def _record_audio_with_pw_record(
+    sample_rate: int,
+    *,
+    stop_requested: Callable[[], bool],
+    status_stream=None,
+    on_audio_chunk: Callable[[bytes], None] | None = None,
+    fallback: bool = False,
+) -> bytes | None:
+    """Capture the default source through native PipeWire.
+
+    PipeWire converts to the model rate in mono, so no format lookup runs
+    before the stream starts. Native capture delivers the first samples
+    sooner than parec through pipewire-pulse.
+    """
+    pw_record_path = shutil.which("pw-record")
+    if pw_record_path is None:
+        raise RuntimeError("pw-record is unavailable")
+    return _record_audio_from_process(
+        [
+            pw_record_path,
+            "--raw",
+            "--format",
+            "s16",
+            "--rate",
+            str(sample_rate),
+            "--channels",
+            "1",
+            "--latency",
+            PW_RECORD_LATENCY,
+            "-",
+        ],
+        capture_sample_rate=sample_rate,
+        capture_channels=1,
+        sample_rate=sample_rate,
+        stop_requested=stop_requested,
+        status_stream=status_stream,
+        on_audio_chunk=on_audio_chunk,
+        fallback=fallback,
+    )
+
+
+def _record_audio_with_parec(
+    sample_rate: int,
+    *,
+    stop_requested: Callable[[], bool],
+    status_stream=None,
+    on_audio_chunk: Callable[[bytes], None] | None = None,
+    fallback: bool = False,
+) -> bytes | None:
+    parec_path = shutil.which("parec")
+    if parec_path is None:
+        raise RuntimeError("parec is unavailable")
+
+    default_spec = pulse_default_source_spec()
+    capture_sample_rate = default_spec[0] if default_spec is not None else sample_rate
+    capture_channels = default_spec[1] if default_spec is not None else 1
+    if on_audio_chunk is not None and capture_channels not in {1, 2}:
+        raise ValueError(f"Unsupported channel count for downmix: {capture_channels}")
+    return _record_audio_from_process(
+        [
+            parec_path,
+            "--device=@DEFAULT_SOURCE@",
+            "--raw",
+            "--format=s16le",
+            "--rate",
+            str(capture_sample_rate),
+            "--channels",
+            str(capture_channels),
+            f"--latency-msec={PAREC_LATENCY_MSEC}",
+            f"--process-time-msec={PAREC_PROCESS_TIME_MSEC}",
+        ],
+        capture_sample_rate=capture_sample_rate,
+        capture_channels=capture_channels,
+        sample_rate=sample_rate,
+        stop_requested=stop_requested,
+        status_stream=status_stream,
+        on_audio_chunk=on_audio_chunk,
+        fallback=fallback,
+    )
 
 
 def record_audio_interruptible(
@@ -496,34 +612,48 @@ def record_audio_interruptible(
         if config.vad
         else (PCM_STREAM_CHUNK_SAMPLES if on_audio_chunk is not None else 1024)
     )
-    if (
-        os.name == "posix"
-        and not config.vad
-        and config.input_device is None
-        and shutil.which("parec") is not None
-    ):
-        parec_stream_started = False
+    if _subprocess_capture_applies(config):
+        capture_stop_requested = stop_requested or (
+            lambda: _shutdown_event.is_set() or _manual_stop_requested()
+        )
+        # Native PipeWire first: it starts capturing sooner than parec, which
+        # matters when speech begins right after the hotkey. parec covers
+        # PulseAudio-only systems such as WSLg; PyAudio covers the rest.
+        subprocess_attempted = False
+        for command_name, capture in (
+            ("pw-record", _record_audio_with_pw_record),
+            ("parec", _record_audio_with_parec),
+        ):
+            if shutil.which(command_name) is None:
+                continue
+            stream_started = False
 
-        def _forward_parec_audio(data: bytes) -> None:
-            nonlocal parec_stream_started
-            if on_audio_chunk is not None:
-                on_audio_chunk(data)
-                parec_stream_started = True
+            def _forward_audio(data: bytes) -> None:
+                nonlocal stream_started
+                if on_audio_chunk is not None:
+                    on_audio_chunk(data)
+                    stream_started = True
 
-        try:
-            parec_kwargs: dict[str, Any] = {
-                "stop_requested": stop_requested
-                or (lambda: _shutdown_event.is_set() or _manual_stop_requested()),
-                "status_stream": status_stream,
-            }
-            if on_audio_chunk is not None:
-                parec_kwargs["on_audio_chunk"] = _forward_parec_audio
-            return _record_audio_with_parec(sample_rate, **parec_kwargs)
-        except Exception as exc:
-            if parec_stream_started:
-                raise
-            if config.debug:
-                print(f"parec capture fallback: {exc}", file=status_stream)
+            try:
+                capture_kwargs: dict[str, Any] = {
+                    "stop_requested": capture_stop_requested,
+                    "status_stream": status_stream,
+                }
+                if on_audio_chunk is not None:
+                    capture_kwargs["on_audio_chunk"] = _forward_audio
+                if subprocess_attempted:
+                    capture_kwargs["fallback"] = True
+                subprocess_attempted = True
+                return capture(sample_rate, **capture_kwargs)
+            except Exception as exc:
+                if stream_started or isinstance(exc, CaptureInterruptedError):
+                    raise
+                if config.debug:
+                    print(f"{command_name} capture fallback: {exc}", file=status_stream)
+                # A fallback started after the stop press would record speech
+                # that came after it.
+                if capture_stop_requested():
+                    return None
 
     try:
         requested_input_device_id = resolve_input_device_id(
@@ -534,6 +664,17 @@ def record_audio_interruptible(
         print(f"❌ Audio error: {error}", file=status_stream)
         return None
 
+    # PyAudio as a fallback for the subprocess capture: the caller asked for
+    # the model rate, which the device may not support, so open the device at
+    # its own rate and convert.
+    device_sample_rate = sample_rate
+    if _subprocess_capture_applies(config):
+        if capture_stop_requested():
+            return None
+        device_sample_rate = resolve_input_sample_rate(
+            config.input_device, pyaudio_module, fallback=sample_rate
+        )
+
     ctx = SilentSTDERR() if not config.debug else nullcontext()
     with ctx:
         pa = pyaudio_module.PyAudio()
@@ -541,7 +682,7 @@ def record_audio_interruptible(
             stream = pa.open(
                 format=pyaudio_module.paInt16,
                 channels=1,
-                rate=sample_rate,
+                rate=device_sample_rate,
                 input=True,
                 input_device_index=requested_input_device_id,
                 frames_per_buffer=frames_per_buffer,
@@ -558,7 +699,7 @@ def record_audio_interruptible(
                         stream = pa.open(
                             format=pyaudio_module.paInt16,
                             channels=1,
-                            rate=sample_rate,
+                            rate=device_sample_rate,
                             input=True,
                             input_device_index=fallback_device_id,
                             frames_per_buffer=frames_per_buffer,
@@ -616,6 +757,11 @@ def record_audio_interruptible(
             else:
                 frames: list[bytes] = []
                 stop_deadline: float | None = None
+                rate_converter = (
+                    Pcm16StreamConverter(device_sample_rate, 1, sample_rate)
+                    if device_sample_rate != sample_rate
+                    else None
+                )
                 while not _shutdown_event.is_set():
                     if stop_requested():
                         if stop_deadline is None:
@@ -630,6 +776,10 @@ def record_audio_interruptible(
                         )
                     except Exception:
                         continue
+                    if rate_converter is not None:
+                        data = rate_converter.convert(data)
+                        if not data:
+                            continue
                     frames.append(data)
                     if on_audio_chunk is not None:
                         on_audio_chunk(data)
@@ -774,11 +924,7 @@ def _run_bridge_controlled_dictation(
     if _shutdown_event.is_set():
         return int(ExitCode.OK)
 
-    capture_sample_rate = (
-        VAD_SAMPLE_RATE
-        if config.vad
-        else resolve_input_sample_rate(config.input_device, pyaudio_module)
-    )
+    capture_sample_rate = capture_sample_rate_for(config, pyaudio_module)
     audio_data = record_audio_interruptible(
         config,
         pyaudio_module,
@@ -916,11 +1062,7 @@ def run_dictation(args: argparse.Namespace) -> int:
             ):
                 break
 
-            capture_sample_rate = (
-                VAD_SAMPLE_RATE
-                if config.vad
-                else resolve_input_sample_rate(config.input_device, pyaudio_module)
-            )
+            capture_sample_rate = capture_sample_rate_for(config, pyaudio_module)
             record_start = time.perf_counter()
             audio_data = record_audio_interruptible(
                 config, pyaudio_module, sample_rate=capture_sample_rate

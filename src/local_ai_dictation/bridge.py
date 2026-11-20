@@ -20,13 +20,14 @@ from local_ai_dictation.audio import (
     has_probable_speech,
     list_input_devices,
     resample_pcm16_mono,
-    resolve_input_sample_rate,
 )
 from local_ai_dictation.backend_state import KESTREL_BACKENDS, get_backend
+from local_ai_dictation.capture_keep_ready import CaptureKeepReady
 from local_ai_dictation.dictation import (
     _load_model,
     _load_runtime_dependencies,
     _transcribe_once,
+    capture_sample_rate_for,
     record_audio_interruptible,
     save_audio,
 )
@@ -647,12 +648,8 @@ class DictationBridgeController:
                 # here is what previously dropped the first ~2s of speech.
                 on_audio_chunk = streaming_session.send_audio
             else:
-                capture_sample_rate = (
-                    16000
-                    if self.vad
-                    else resolve_input_sample_rate(
-                        self.input_device, self._pyaudio_module
-                    )
+                capture_sample_rate = capture_sample_rate_for(
+                    config, self._pyaudio_module
                 )
                 on_audio_chunk = None
 
@@ -1285,6 +1282,12 @@ def run_bridge_server(namespace: Any) -> int:
     controller = build_bridge_controller_from_namespace(namespace)
     controller.start_model_warmup()
     server = make_bridge_server(host, port, controller=controller)
+    # E2E mode records nothing, so it leaves the live audio policy alone.
+    keep_ready = (
+        None
+        if _env_truthy("LOCAL_AI_DICTATION_E2E_MODE", os.environ)
+        else CaptureKeepReady.start()
+    )
 
     shutdown_requested = threading.Event()
     previous_sigint = signal.getsignal(signal.SIGINT)
@@ -1311,4 +1314,6 @@ def run_bridge_server(namespace: Any) -> int:
             server.shutdown()
         server.server_close()
         controller.shutdown()
+        if keep_ready is not None:
+            keep_ready.stop()
     return 0

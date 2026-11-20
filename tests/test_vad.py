@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import io
 import signal
 import sys
 import time
@@ -596,7 +597,8 @@ def test_streaming_recording_falls_back_to_pyaudio_before_parec_sends_audio(
     streamed: list[bytes] = []
 
     monkeypatch.setattr(
-        "local_ai_dictation.dictation.shutil.which", lambda name: "/usr/bin/parec"
+        "local_ai_dictation.dictation.shutil.which",
+        lambda name: "/usr/bin/parec" if name == "parec" else None,
     )
 
     def fail_before_audio(*args, **kwargs):
@@ -606,16 +608,26 @@ def test_streaming_recording_falls_back_to_pyaudio_before_parec_sends_audio(
         "local_ai_dictation.dictation._record_audio_with_parec", fail_before_audio
     )
     monkeypatch.setattr("local_ai_dictation.dictation.STOP_CAPTURE_DRAIN_SECONDS", 0.0)
+    monkeypatch.setattr(
+        "local_ai_dictation.audio.pulse_default_source_spec", lambda: None
+    )
 
     audio_data = dictation_module.record_audio_interruptible(
         config,
         pyaudio_module,
         sample_rate=16000,
-        stop_requested=_ManualStopAfter(0),
+        # The stop arrives after the fallback opened the device: one check
+        # after parec fails, one before the device opens.
+        stop_requested=_ManualStopAfter(2),
         on_audio_chunk=streamed.append,
     )
 
-    assert audio_data == b"\x01\x00" * 512
+    # The device may not support the model rate, so the fallback opens it at
+    # its own rate (44.1 kHz here) and converts to the requested 16 kHz.
+    assert pyaudio_module.open_calls[0]["rate"] == 44100
+    assert audio_data == audio_module.resample_pcm16_mono(
+        b"\x01\x00" * 512, 44100, 16000
+    )
     assert streamed == [audio_data]
     assert len(pyaudio_module.open_calls) == 1
 
@@ -670,3 +682,224 @@ def test_resample_pcm16_mono_downsamples_to_model_rate():
     resampled = audio_module.resample_pcm16_mono(source_audio, 44100, 16000)
 
     assert len(resampled) == 16000 * 2
+
+
+class _ExitedCaptureProcess:
+    """A capture command that ends on its own without writing audio."""
+
+    def __init__(self, status: int):
+        self.stdout = io.BytesIO(b"")
+        self.status = status
+
+    def poll(self):
+        return self.status
+
+    def wait(self, timeout: int):
+        return self.status
+
+
+class _StreamingCaptureProcess:
+    """A capture command that writes PCM until it is interrupted."""
+
+    def __init__(self, pcm: bytes):
+        self.stdout = io.BytesIO(pcm)
+        self.signal_received = None
+
+    def poll(self):
+        return None if self.signal_received is None else 0
+
+    def send_signal(self, sent_signal) -> None:
+        self.signal_received = sent_signal
+
+    def wait(self, timeout: int):
+        return 0
+
+
+# Requirement: speech that starts right after the hotkey is captured, so the
+# bridge records through native PipeWire at the model rate, with no format
+# lookup (pactl) before the stream starts.
+def test_recording_prefers_native_pipewire_capture_at_model_rate(monkeypatch):
+    dictation_module._shutdown_event.clear()
+    pcm = b"\x01\x00" * 512
+    commands: list[list[str]] = []
+    streamed: list[bytes] = []
+
+    def popen(command, **kwargs):
+        commands.append(command)
+        return _StreamingCaptureProcess(pcm)
+
+    pactl_lookups: list[bool] = []
+
+    def pactl_lookup():
+        pactl_lookups.append(True)
+        return (48000, 2)
+
+    monkeypatch.setattr(
+        "local_ai_dictation.dictation.shutil.which", lambda name: f"/usr/bin/{name}"
+    )
+    monkeypatch.setattr("local_ai_dictation.dictation.subprocess.Popen", popen)
+    monkeypatch.setattr(
+        "local_ai_dictation.dictation.pulse_default_source_spec", pactl_lookup
+    )
+    monkeypatch.setattr("local_ai_dictation.dictation.STOP_CAPTURE_DRAIN_SECONDS", 0.05)
+
+    audio_data = dictation_module.record_audio_interruptible(
+        DictationConfig(clipboard=False),
+        None,
+        sample_rate=16000,
+        stop_requested=_ManualStopAfter(3),
+        on_audio_chunk=streamed.append,
+    )
+
+    assert audio_data == pcm
+    assert b"".join(streamed) == pcm
+    assert pactl_lookups == []
+    assert len(commands) == 1
+    command = commands[0]
+    assert command[0] == "/usr/bin/pw-record"
+    assert "--raw" in command
+    assert command[command.index("--rate") + 1] == "16000"
+    assert command[command.index("--channels") + 1] == "1"
+    assert command[command.index("--format") + 1] == "s16"
+
+
+# Requirement: a system without a PipeWire daemon (PulseAudio only, such as
+# WSLg) still records: pw-record that exits before any audio falls back to parec.
+def test_recording_falls_back_to_parec_when_pw_record_exits_before_audio(monkeypatch):
+    dictation_module._shutdown_event.clear()
+    pcm = b"\x02\x00" * 256
+    commands: list[str] = []
+
+    def popen(command, **kwargs):
+        commands.append(command[0])
+        if command[0].endswith("pw-record"):
+            return _ExitedCaptureProcess(1)
+        return _StreamingCaptureProcess(pcm)
+
+    monkeypatch.setattr(
+        "local_ai_dictation.dictation.shutil.which", lambda name: f"/usr/bin/{name}"
+    )
+    monkeypatch.setattr("local_ai_dictation.dictation.subprocess.Popen", popen)
+    monkeypatch.setattr(
+        "local_ai_dictation.dictation.pulse_default_source_spec", lambda: (16000, 1)
+    )
+
+    audio_data = dictation_module.record_audio_interruptible(
+        DictationConfig(clipboard=False),
+        None,
+        sample_rate=16000,
+        stop_requested=_ManualStopAfter(3),
+        on_audio_chunk=lambda data: None,
+    )
+
+    assert audio_data == pcm
+    assert commands == ["/usr/bin/pw-record", "/usr/bin/parec"]
+
+
+class _PcmThenExitProcess:
+    """A capture command that writes PCM and then fails on its own."""
+
+    def __init__(self, pcm: bytes, status: int):
+        self.stdout = io.BytesIO(pcm)
+        self.status = status
+
+    def poll(self):
+        # Exit only after the reader has consumed the PCM.
+        return (
+            self.status if self.stdout.tell() == len(self.stdout.getvalue()) else None
+        )
+
+    def wait(self, timeout: int):
+        return self.status
+
+
+# Requirement: no audio after the stop press. A capture backend that fails
+# once stop is requested must not start the next backend.
+def test_recording_does_not_fall_back_after_stop_was_requested(monkeypatch):
+    dictation_module._shutdown_event.clear()
+    commands: list[str] = []
+    stop = {"requested": False}
+
+    def popen(command, **kwargs):
+        commands.append(command[0])
+        stop["requested"] = True  # the user presses stop while pw-record starts
+        return _ExitedCaptureProcess(1)
+
+    monkeypatch.setattr(
+        "local_ai_dictation.dictation.shutil.which", lambda name: f"/usr/bin/{name}"
+    )
+    monkeypatch.setattr("local_ai_dictation.dictation.subprocess.Popen", popen)
+    monkeypatch.setattr(
+        "local_ai_dictation.dictation.pulse_default_source_spec", lambda: (16000, 1)
+    )
+
+    audio_data = dictation_module.record_audio_interruptible(
+        DictationConfig(clipboard=False),
+        None,
+        sample_rate=16000,
+        stop_requested=lambda: stop["requested"],
+    )
+
+    assert audio_data is None
+    assert commands == ["/usr/bin/pw-record"]
+
+
+# Requirement: a recording that the capture command cuts short is reported as
+# a failure, not finished as if the user had stopped it, and is not restarted
+# with another backend.
+def test_recording_reports_capture_command_that_dies_after_audio(monkeypatch):
+    dictation_module._shutdown_event.clear()
+    commands: list[str] = []
+
+    def popen(command, **kwargs):
+        commands.append(command[0])
+        return _PcmThenExitProcess(b"\x01\x00" * 512, 3)
+
+    monkeypatch.setattr(
+        "local_ai_dictation.dictation.shutil.which", lambda name: f"/usr/bin/{name}"
+    )
+    monkeypatch.setattr("local_ai_dictation.dictation.subprocess.Popen", popen)
+
+    with pytest.raises(dictation_module.CaptureInterruptedError):
+        dictation_module.record_audio_interruptible(
+            DictationConfig(clipboard=False),
+            None,
+            sample_rate=16000,
+            stop_requested=lambda: False,
+        )
+
+    assert commands == ["/usr/bin/pw-record"]
+
+
+# Requirement: no audio after the stop press, also when the stop arrives while
+# a fallback backend still probes the source format.
+def test_fallback_does_not_open_device_when_stop_arrives_during_probe(monkeypatch):
+    dictation_module._shutdown_event.clear()
+    commands: list[str] = []
+    stop = {"requested": False}
+
+    def popen(command, **kwargs):
+        commands.append(command[0])
+        return _ExitedCaptureProcess(1)
+
+    def slow_probe():
+        stop["requested"] = True  # the user presses stop during the probe
+        return (16000, 1)
+
+    monkeypatch.setattr(
+        "local_ai_dictation.dictation.shutil.which", lambda name: f"/usr/bin/{name}"
+    )
+    monkeypatch.setattr("local_ai_dictation.dictation.subprocess.Popen", popen)
+    monkeypatch.setattr(
+        "local_ai_dictation.dictation.pulse_default_source_spec", slow_probe
+    )
+
+    audio_data = dictation_module.record_audio_interruptible(
+        DictationConfig(clipboard=False),
+        None,
+        sample_rate=16000,
+        stop_requested=lambda: stop["requested"],
+    )
+
+    assert audio_data is None
+    assert commands == ["/usr/bin/pw-record"]

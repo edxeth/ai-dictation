@@ -9,6 +9,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 TOGGLE_SCRIPT = ROOT / "integrations" / "hyprland" / "local-ai-dictation-toggle.sh"
 
@@ -73,7 +75,7 @@ class _AuthFailureHandler(BaseHTTPRequestHandler):
 class _LoadingBridgeState:
     def __init__(self) -> None:
         self.health_requests = 0
-        self.post_before_ready = False
+        self.posts_after_ready = 0
 
 
 class _LoadingThenReadyHandler(BaseHTTPRequestHandler):
@@ -97,10 +99,10 @@ class _LoadingThenReadyHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler interface
         state = self.server.state
         if state.health_requests < 3:
-            state.post_before_ready = True
             body = b'{"error":"invalid_state","detail":"Model is still loading or warming"}'
             self.send_response(409)
         else:
+            state.posts_after_ready += 1
             body = b'{"state":"starting"}'
             self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -184,9 +186,78 @@ def test_hyprland_toggle_waits_for_bridge_warmup(tmp_path: Path):
         server.server_close()
         thread.join(timeout=1)
 
+    # A toggle that reaches the bridge during warmup is sent again once the
+    # model is ready, so the key press is not lost.
     assert result.returncode == 0
     assert state.health_requests >= 3
-    assert state.post_before_ready is False
+    assert state.posts_after_ready == 1
+
+
+class _ReadyBridgeState:
+    def __init__(self) -> None:
+        self.health_requests = 0
+        self.toggle_requests = 0
+
+
+class _ReadyBridgeHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802 - stdlib handler interface
+        self.server.state.health_requests += 1
+        body = b'{"ok":true,"bridge":{"model_loading":false}}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802 - stdlib handler interface
+        self.server.state.toggle_requests += 1
+        body = b'{"state":"starting"}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+
+# Requirement: recording starts as soon as possible after the key press, so a
+# running, ready bridge gets the toggle with no health check in front of it.
+def test_hyprland_toggle_sends_toggle_first_to_ready_bridge(tmp_path: Path):
+    state = _ReadyBridgeState()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ReadyBridgeHandler)
+    server.state = state
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "HOME": str(tmp_path / "home"),
+            "PATH": "/bin",
+            "XDG_STATE_HOME": str(tmp_path / "state"),
+            "LOCAL_AI_DICTATION_BRIDGE_URL": f"http://127.0.0.1:{server.server_address[1]}",
+            "LOCAL_AI_DICTATION_BRIDGE_LAUNCHER": str(tmp_path / "missing-bridge"),
+        }
+    )
+
+    try:
+        result = subprocess.run(
+            ["/bin/bash", str(TOGGLE_SCRIPT)],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=1)
+
+    assert result.returncode == 0
+    assert state.toggle_requests == 1
+    assert state.health_requests == 0
 
 
 def test_hyprland_toggle_health_hang_returns(tmp_path: Path):
@@ -369,3 +440,82 @@ def test_hyprland_toggle_auth_failure_notification_copies_login_command(tmp_path
         "Sign in again. Click to copy: local-ai-dictation willow-session login"
         in notify_args
     )
+
+
+class _TranscriptMentionsLoadingHandler(BaseHTTPRequestHandler):
+    """A bridge whose session payload quotes the warmup error in transcript text."""
+
+    def do_GET(self) -> None:  # noqa: N802 - stdlib handler interface
+        self.server.state.health_requests += 1
+        body = b'{"ok":true,"bridge":{"model_loading":false}}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802 - stdlib handler interface
+        self.server.state.toggle_requests += 1
+        quoted = (
+            '{"error": "invalid_state", "detail": "Model is still loading or warming"}'
+        )
+        transcript = {"schema_version": 1, "transcript": quoted}
+        body = json.dumps(
+            {
+                "schema_version": 1,
+                "state": "stopped" if self.server.status == 200 else "error",
+                "last_transcript": transcript,
+                "last_error": None if self.server.status == 200 else quoted,
+                "history": [{"id": "tx-1", "payload": transcript}],
+            }
+        ).encode("utf-8")
+        self.send_response(self.server.status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+
+# Requirement: one key press toggles once. Only the bridge's own warmup error
+# body triggers a resend; the same words in transcript, history or an error
+# field must not start a second toggle (which would reopen the microphone).
+@pytest.mark.parametrize("status", [200, 500])
+def test_hyprland_toggle_does_not_resend_when_transcript_quotes_warmup_error(
+    tmp_path: Path, status: int
+):
+    state = _ReadyBridgeState()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _TranscriptMentionsLoadingHandler)
+    server.state = state
+    server.status = status
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "HOME": str(tmp_path / "home"),
+            "PATH": "/bin",
+            "XDG_STATE_HOME": str(tmp_path / "state"),
+            "LOCAL_AI_DICTATION_BRIDGE_URL": f"http://127.0.0.1:{server.server_address[1]}",
+            "LOCAL_AI_DICTATION_BRIDGE_LAUNCHER": str(tmp_path / "missing-bridge"),
+        }
+    )
+
+    try:
+        subprocess.run(
+            ["/bin/bash", str(TOGGLE_SCRIPT)],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=1)
+
+    assert state.toggle_requests == 1

@@ -352,6 +352,7 @@ integrations/hyprland/local-ai-dictation-switch-model.sh
 integrations/hyprland/local-ai-dictation-model-menu.sh
 integrations/waybar/local-ai-dictation-status.py
 integrations/applications/local-ai-dictation.desktop
+integrations/wireplumber/50-local-ai-dictation-fast-capture.conf
 ```
 
 Install the scripts:
@@ -367,6 +368,21 @@ install -Dm755 integrations/hyprland/local-ai-dictation-model-menu.sh \
   ~/.config/hypr/scripts/local-ai-dictation-model-menu.sh
 install -Dm755 integrations/waybar/local-ai-dictation-status.py \
   ~/.config/waybar/scripts/local-ai-dictation-status.py
+```
+
+Optional: keep the microphone ready so that speech right after the hotkey is
+not cut while the microphone wakes up (WirePlumber 0.5.19 or later). With this
+rule, the running bridge keeps ALSA microphones idle instead of suspended:
+the device stays open, but no stream runs and no audio is read. When the
+bridge stops, the normal suspend timeout applies again. A microphone that is
+already suspended when the bridge starts still wakes up once, on the first
+recording; it stays ready after that. The bridge needs `pw-mon` and
+`setpriv` for this.
+
+```bash
+install -Dm644 integrations/wireplumber/50-local-ai-dictation-fast-capture.conf \
+  ~/.config/wireplumber/wireplumber.conf.d/50-local-ai-dictation-fast-capture.conf
+systemctl --user restart wireplumber
 ```
 
 Optional cue sounds can be enabled for the Waybar script by exporting the

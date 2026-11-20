@@ -1867,3 +1867,41 @@ def test_bridge_cli_e2e_mode_exposes_deterministic_session_flow():
                 process.kill()
                 stdout, _ = process.communicate(timeout=5)
         assert process.returncode == 0, stdout
+
+
+# Requirement: local (non-streaming) backends also start recording without the
+# source format lookup: with native capture available they record at the
+# model rate.
+def test_non_streaming_bridge_records_at_model_rate_without_format_lookup(
+    monkeypatch,
+):
+    rates: list[int] = []
+    lookups: list[object] = []
+
+    def recorder(config, pyaudio_module, sample_rate=16000, **kwargs):
+        rates.append(sample_rate)
+        return _recorder(config, pyaudio_module, sample_rate, **kwargs)
+
+    monkeypatch.setattr(
+        "local_ai_dictation.dictation.shutil.which", lambda name: f"/usr/bin/{name}"
+    )
+    monkeypatch.setattr(
+        "local_ai_dictation.dictation.resolve_input_sample_rate",
+        lambda *args: lookups.append(args) or 48000,
+    )
+    controller = DictationBridgeController(
+        backend="parakeet",
+        runtime_loader=_runtime_loader,
+        model_loader=_make_model_loader(),
+        recorder=recorder,
+        transcriber=_transcriber,
+        transcript_timeout=1.0,
+    )
+
+    controller.start_session()
+    time.sleep(0.05)
+    controller.stop_session()
+    controller.shutdown()
+
+    assert rates == [16000]
+    assert lookups == []
