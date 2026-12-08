@@ -591,8 +591,21 @@ button:disabled {
   box-shadow: inset 3px 0 0 rgba(214, 168, 98, 0.3);
 }
 
-.history-item.cancelled {
+.history-item.cancelled,
+.history-item.cut-off {
   box-shadow: inset 3px 0 0 rgba(255, 142, 120, 0.4);
+}
+
+.history-flag {
+  align-self: flex-start;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 142, 120, 0.34);
+  background: rgba(255, 142, 120, 0.12);
+  color: var(--danger);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
 }
 
 .history-header {

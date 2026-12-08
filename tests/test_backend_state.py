@@ -35,7 +35,16 @@ def test_backend_state_set_and_toggle_round_trip(tmp_path: Path, monkeypatch):
     assert payload == {"backend": "whisper"}
 
     # The cycle visits every backend once, local models before the cloud one.
-    for expected in ("parakeet", "parakeet-redux", "bark", "bark-pro", "willow"):
+    for expected in (
+        "parakeet",
+        "parakeet-redux",
+        "bark",
+        "bark-pro",
+        "cohere",
+        "cohere-nano",
+        "tstt",
+        "willow",
+    ):
         assert toggle_backend() == expected
         assert get_backend() == expected
     assert toggle_backend() == "whisper"
@@ -48,6 +57,9 @@ def test_every_backend_has_a_user_facing_label():
         "parakeet-redux": "Parakeet Redux",
         "bark": "Bark 3.0",
         "bark-pro": "Bark 3.0 Pro",
+        "cohere": "Cohere 2",
+        "cohere-nano": "Cohere 2 Nano",
+        "tstt": "tstt",
         "willow": "Willow",
     }
     assert tuple(BACKEND_LABELS) == BACKEND_ORDER
@@ -66,7 +78,10 @@ def test_backend_cli_toggle_and_get_json(tmp_path: Path, monkeypatch, capsys):
     assert capsys.readouterr().out.strip() == "parakeet"
 
 
-@pytest.mark.parametrize("backend", ["willow", "parakeet-redux", "bark", "bark-pro"])
+@pytest.mark.parametrize(
+    "backend",
+    ["willow", "parakeet-redux", "bark", "bark-pro", "cohere", "cohere-nano", "tstt"],
+)
 def test_backend_cli_sets_each_backend(tmp_path: Path, monkeypatch, capsys, backend):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
 

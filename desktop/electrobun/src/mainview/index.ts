@@ -6,20 +6,14 @@ import {
   normalizeBackendName,
 } from "../shared/backends";
 import { startBridgeStateRefresh } from "./bridge-state-refresh";
-
-type TranscriptPayload = {
-  schema_version: number;
-  transcript: string;
-  normalized_transcript?: string;
-  device?: string;
-  metadata?: Record<string, unknown>;
-};
-
-type TranscriptHistoryItem = {
-  id: string;
-  completed_at: number;
-  payload: TranscriptPayload;
-};
+import {
+  escapeHtml,
+  formatTimestamp,
+  renderHistoryActionIcon,
+  renderHistoryItem,
+  type TranscriptHistoryItem,
+  type TranscriptPayload,
+} from "./history-item";
 
 type SessionPayload = {
   schema_version: number;
@@ -174,15 +168,6 @@ for (const audio of Object.values(sessionCueAudio)) {
   audio.volume = 1;
 }
 
-function formatTimestamp(timestamp: number | null): string {
-  if (!timestamp) return "—";
-  return new Date(timestamp * 1000).toLocaleTimeString([], {
-    hour: "numeric",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
-
 function renderHotkey(accelerator: string): string {
   const isMac = navigator.platform.toLowerCase().includes("mac");
   const keyMap: Record<string, string> = {
@@ -203,34 +188,8 @@ function renderHotkey(accelerator: string): string {
     .join("")}</span>`;
 }
 
-function escapeHtml(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
-
 function renderBackendLabel(backend: BackendName): string {
   return BACKEND_LABELS[backend];
-}
-
-function renderHistoryActionIcon(copied: boolean): string {
-  if (copied) {
-    return `
-      <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false">
-        <path d="M16.4 5.4a1 1 0 0 1 0 1.4l-7 7a1 1 0 0 1-1.4 0L4.6 10.4A1 1 0 1 1 6 9l2.7 2.7 6.3-6.3a1 1 0 0 1 1.4 0Z" fill="currentColor"></path>
-      </svg>
-    `;
-  }
-
-  return `
-    <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false">
-      <path d="M7 3.5A2.5 2.5 0 0 1 9.5 1h5A2.5 2.5 0 0 1 17 3.5v7A2.5 2.5 0 0 1 14.5 13h-5A2.5 2.5 0 0 1 7 10.5v-7Zm2.5-.5a.5.5 0 0 0-.5.5v7a.5.5 0 0 0 .5.5h5a.5.5 0 0 0 .5-.5v-7a.5.5 0 0 0-.5-.5h-5Z" fill="currentColor"></path>
-      <path d="M3 6.5A2.5 2.5 0 0 1 5.5 4H6v2H5.5a.5.5 0 0 0-.5.5v8a.5.5 0 0 0 .5.5h6a.5.5 0 0 0 .5-.5V14h2v.5A2.5 2.5 0 0 1 11.5 17h-6A2.5 2.5 0 0 1 3 14.5v-8Z" fill="currentColor"></path>
-    </svg>
-  `;
 }
 
 function applyHistoryCopyButtonState(button: HTMLButtonElement, copied: boolean) {
@@ -538,28 +497,7 @@ function renderHistory(items: TranscriptHistoryItem[]) {
   const visibleItems = items.slice().reverse().slice(0, visibleHistoryCount);
   historyMeta.textContent = `${total} entr${total === 1 ? "y" : "ies"} in the logbook`;
   historyList.innerHTML = visibleItems
-    .map((item) => {
-      const payload = item.payload;
-      const cancelled = Boolean(payload.metadata?.cancelled_before_recording);
-      const transcript = payload.transcript?.trim() || "";
-      const body =
-        transcript ||
-        (cancelled ? "Cancelled before recording started." : "No transcript text was returned.");
-      const device = payload.device ? ` · ${escapeHtml(String(payload.device))}` : "";
-      const isCopied = copiedHistoryIds.has(item.id);
-      const copyAction = transcript
-        ? `<button class="history-copy secondary ${isCopied ? "is-copied" : ""}" data-id="${escapeHtml(item.id)}" data-copy="${encodeURIComponent(transcript)}" aria-label="${isCopied ? "Copied" : "Copy transcript"}" title="${isCopied ? "Copied" : "Copy transcript"}">${renderHistoryActionIcon(isCopied)}</button>`
-        : "";
-      return `
-        <article class="history-item ${cancelled ? "cancelled" : ""}">
-          <div class="history-header">
-            <div class="history-time">${escapeHtml(formatTimestamp(item.completed_at))}${device}</div>
-            <div class="history-actions">${copyAction}</div>
-          </div>
-          <div class="history-body ${transcript ? "" : "muted"}">${escapeHtml(body)}</div>
-        </article>
-      `;
-    })
+    .map((item) => renderHistoryItem(item, copiedHistoryIds.has(item.id)))
     .join("");
 
   showMoreButton.classList.toggle("hidden", visibleHistoryCount >= total);

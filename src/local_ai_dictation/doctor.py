@@ -11,9 +11,13 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from local_ai_dictation import gguf
+from local_ai_dictation import cohere, gguf, tstt
 from local_ai_dictation.audio import list_input_devices, probe_audio_backend
-from local_ai_dictation.backend_state import get_backend
+from local_ai_dictation.backend_state import (
+    COHERE_BACKENDS,
+    KESTREL_BACKENDS,
+    get_backend,
+)
 from local_ai_dictation.errors import (
     AUDIO_BACKEND_UNREACHABLE,
     AUDIO_NO_INPUT_DEVICE,
@@ -158,6 +162,14 @@ def _collect_model_status(
         from local_ai_dictation.willow import check_model_cache as selected_check
 
         model_id = "willow/frontier-auto"
+    elif backend in COHERE_BACKENDS:
+        cohere_model = cohere.BACKEND_MODELS[backend]
+        # The bridge keeps the NVIDIA GPU allowed unless started with --cpu.
+        selected_check = partial(cohere.check_model_cache, cohere_model, cpu=False)
+        model_id = cohere_model.repo_id
+    elif backend == "tstt":
+        selected_check = tstt.check_model_cache
+        model_id = tstt.MODEL_ID
     else:
         selected_check = partial(check_model_cache, backend=backend)
         model_id = kestrel_model_spec(backend).repo_id
@@ -170,7 +182,8 @@ def _collect_model_status(
             "backend": backend,
         }
 
-    status = {**selected_check(), "backend": backend}
+    # The transcribe.cpp and tstt reports carry no "checked" key.
+    status = {"checked": True, **selected_check(), "backend": backend}
     if backend == "parakeet":
         # Without CUDA, Ultra runs on transcribe.cpp instead of Kestrel.
         status["cpu_fallback"] = gguf.check_model_cache()
@@ -226,7 +239,10 @@ def _build_issues(
             )
         )
 
-    if backend != "willow" and not bool(cuda.get("available")):
+    # Cohere uses the NVIDIA GPU over Vulkan and tstt only the CPU; neither
+    # needs CUDA.
+    needs_cuda = backend == "whisper" or backend in KESTREL_BACKENDS
+    if needs_cuda and not bool(cuda.get("available")):
         issues.append(
             DoctorIssue(
                 code=CUDA_UNAVAILABLE,
@@ -245,11 +261,7 @@ def _build_issues(
                 code=MODEL_IMPORT_FAILED,
                 severity="fail",
                 message=f"Model imports are not ready: {detail}",
-                remediation=(
-                    "Run `local-ai-dictation willow-session login`, import a fresh session, or provide WILLOW_ACCESS_TOKEN."
-                    if backend == "willow"
-                    else "Install the required runtime dependencies for the selected local model."
-                ),
+                remediation=_import_remediation(backend),
             )
         )
 
@@ -284,16 +296,44 @@ def _build_issues(
         detail = (
             model.get("cache_path") or model.get("detail") or "Model cache is missing"
         )
-        issues.append(
-            DoctorIssue(
-                code=MODEL_CACHE_MISSING,
-                severity="fail",
-                message=f"Local model cache is missing: {detail}",
-                remediation="Populate the local Hugging Face cache for the configured model before relying on offline readiness checks.",
-            )
-        )
+        issues.append(_cache_missing_issue(backend, model, detail))
 
     return issues
+
+
+def _import_remediation(backend: str) -> str:
+    if backend == "willow":
+        return "Run `local-ai-dictation willow-session login`, import a fresh session, or provide WILLOW_ACCESS_TOKEN."
+    if backend in COHERE_BACKENDS:
+        return "Install the project dependencies again (transcribe-cpp is in pyproject.toml)."
+    if backend == "tstt":
+        return f"The tstt {tstt.RELEASE_TAG} release ships a Linux {tstt.SUPPORTED_MACHINE} binary only; choose another backend on this machine."
+    return "Install the required runtime dependencies for the selected local model."
+
+
+def _cache_missing_issue(
+    backend: str, model: Mapping[str, Any], detail: str
+) -> DoctorIssue:
+    if backend in COHERE_BACKENDS:
+        return DoctorIssue(
+            code=MODEL_CACHE_MISSING,
+            severity="fail",
+            message=f"{model['model_id']}/{model['file']}, the file for the planned device ({model['device']}), is not cached.",
+            remediation=f"Download it with: hf download {model['model_id']} {model['file']} --revision {model['revision']}",
+        )
+    if backend == "tstt":
+        return DoctorIssue(
+            code=MODEL_CACHE_MISSING,
+            severity="fail",
+            message=f"The tstt {tstt.RELEASE_TAG} binary and model are not cached in {model['cache_path']}.",
+            remediation="The first tstt load downloads them (about 117 MB, SHA256-checked); run `local-ai-dictation benchmark --fixture <wav> --backend tstt` once while online.",
+        )
+    return DoctorIssue(
+        code=MODEL_CACHE_MISSING,
+        severity="fail",
+        message=f"Local model cache is missing: {detail}",
+        remediation="Populate the local Hugging Face cache for the configured model before relying on offline readiness checks.",
+    )
 
 
 def _status_from_issues(issues: Sequence[DoctorIssue]) -> dict[str, Any]:
@@ -373,6 +413,13 @@ def render_doctor_text(report: DoctorReport) -> str:
             else f"model: checked cache_present={report.model.get('cache_present')} import_ready={report.model.get('import_ready')}"
         ),
     ]
+    if report.model.get("backend") in COHERE_BACKENDS | {"tstt"} and report.model.get(
+        "checked"
+    ):
+        lines.append(
+            f"engine: {report.model['runtime']} on {report.model['device']} "
+            f"file={report.model['file']}"
+        )
     fallback = report.model.get("cpu_fallback")
     if fallback is not None:
         lines.append(

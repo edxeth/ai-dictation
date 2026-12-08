@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from local_ai_dictation.backend_state import COHERE_BACKENDS
 from local_ai_dictation.errors import (
     MODEL_IMPORT_FAILED,
     MODEL_TRANSCRIBE_FAILED,
@@ -328,6 +329,15 @@ def check_model_cache(
 
 
 def load_engine(config: DictationConfig) -> TranscriptionEngine:
+    # Cohere and tstt need neither Kestrel nor torch; import only their engine.
+    if config.backend in COHERE_BACKENDS:
+        from local_ai_dictation import cohere
+
+        return cohere.load_engine(cohere.BACKEND_MODELS[config.backend], cpu=config.cpu)
+    if config.backend == "tstt":
+        from local_ai_dictation import tstt
+
+        return tstt.load_engine()
     spec = kestrel_model_spec(config.backend)
     runtime_class, config_class, torch_module = _load_runtime_dependencies()
     device = (
@@ -342,6 +352,10 @@ def load_engine(config: DictationConfig) -> TranscriptionEngine:
         # gguf.py). It has no build of Redux or Bark, which stay on Kestrel.
         from local_ai_dictation import gguf
 
+        # Keep the default cpu=True: Ultra never runs on the NVIDIA GPU, and a
+        # process whose transcribe.cpp lists the NVIDIA driver holds
+        # /dev/nvidia* open for life. A backend switch restarts the bridge, so
+        # no later Cohere load in this process could use the driver anyway.
         return gguf.load_engine()
     try:
         # Use Kestrel's exported runtime, not PhotonClient/InferenceEngine:

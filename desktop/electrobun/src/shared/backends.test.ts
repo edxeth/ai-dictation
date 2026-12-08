@@ -11,13 +11,16 @@ describe("backend names", () => {
       ["parakeet-redux", "Parakeet Redux"],
       ["bark", "Bark 3.0"],
       ["bark-pro", "Bark 3.0 Pro"],
+      ["cohere", "Cohere 2"],
+      ["cohere-nano", "Cohere 2 Nano"],
+      ["tstt", "tstt"],
       ["willow", "Willow Voice"],
     ]);
   });
 
   test("cycles through every backend and wraps around", () => {
     const visited = ["whisper"];
-    for (let step = 0; step < 6; step += 1) {
+    for (let step = 0; step < 9; step += 1) {
       visited.push(nextBackend(normalizeBackendName(visited.at(-1))));
     }
     expect(visited).toEqual([
@@ -26,6 +29,9 @@ describe("backend names", () => {
       "parakeet-redux",
       "bark",
       "bark-pro",
+      "cohere",
+      "cohere-nano",
+      "tstt",
       "willow",
       "whisper",
     ]);

@@ -8,7 +8,15 @@ from typing import Any, Literal, Protocol, Sequence
 SchemaVersion = Literal[1]
 TranscriptFormat = Literal["text", "json"]
 ModelBackend = Literal[
-    "parakeet", "parakeet-redux", "bark", "bark-pro", "whisper", "willow"
+    "parakeet",
+    "parakeet-redux",
+    "bark",
+    "bark-pro",
+    "cohere",
+    "cohere-nano",
+    "tstt",
+    "whisper",
+    "willow",
 ]
 IssueSeverity = Literal["warn", "fail"]
 

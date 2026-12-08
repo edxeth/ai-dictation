@@ -17,6 +17,9 @@ case "$after" in
   parakeet-redux) label="Parakeet Redux" ;;
   bark) label="Bark 3.0" ;;
   bark-pro) label="Bark 3.0 Pro" ;;
+  cohere) label="Cohere 2" ;;
+  cohere-nano) label="Cohere 2 Nano" ;;
+  tstt) label="tstt" ;;
   willow) label="Willow Voice" ;;
   *) label="$after" ;;
 esac

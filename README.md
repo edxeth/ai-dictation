@@ -2,8 +2,9 @@
 
 AI voice dictation with local and cloud transcription for Linux, plus a desktop GUI and system integrations:
 
-- local **Whisper**, **Parakeet Ultra**, **Parakeet Redux**, **Bark 3.0**, and
-  **Bark 3.0 Pro** speech-to-text backends
+- local **Whisper**, **Parakeet Ultra**, **Parakeet Redux**, **Bark 3.0**,
+  **Bark 3.0 Pro**, **Cohere 2**, **Cohere 2 Nano**, and **tstt**
+  speech-to-text backends
 - the **Willow Voice** cloud backend
 - a persistent localhost bridge
 - a native Electrobun control GUI
@@ -24,12 +25,18 @@ local-ai-dictation bridge-toggle
 local-ai-dictation gui
 
 local-ai-dictation backend get
+# Save the backend for the next bridge start; a running bridge keeps its model:
 local-ai-dictation backend set whisper
 local-ai-dictation backend set parakeet
 local-ai-dictation backend set parakeet-redux
 local-ai-dictation backend set bark
 local-ai-dictation backend set bark-pro
+local-ai-dictation backend set cohere
+local-ai-dictation backend set cohere-nano
+local-ai-dictation backend set tstt
 local-ai-dictation backend set willow
+# Save it and restart a running bridge with it now:
+local-ai-dictation backend set cohere --restart-bridge
 local-ai-dictation backend toggle --restart-bridge
 
 local-ai-dictation willow-session login
@@ -127,6 +134,51 @@ other sets, it had the same result as Parakeet Ultra. On noisy speech, Bark
 3.0 Pro and Parakeet Ultra had the same result, and both were better than
 Bark 3.0 and Parakeet Redux. For languages other than English, use a
 Parakeet model.
+
+### Cohere 2 and Cohere 2 Nano
+
+Cohere Transcribe 2 (backend key `cohere`) and its smaller Nano model
+(`cohere-nano`) run on `transcribe-cpp`, in English, with the clean
+transcript style (fillers and repetitions removed). They do not use CUDA or
+Kestrel. The weights are Apache-2.0 and come from pinned GGUF repositories,
+downloaded on first use:
+
+| Backend key | Repository | NVIDIA GPU | Radeon GPU or CPU |
+| --- | --- | --- | --- |
+| `cohere` | `handy-computer/cohere-transcribe-2.0-gguf` | Q8_0 (2.35 GB) | Q4_K_M (1.40 GB) |
+| `cohere-nano` | `handy-computer/cohere-transcribe-2.0-nano-gguf` | Q8_0 (528 MB) | Q8_0 (528 MB) |
+
+- The model runs on the NVIDIA GPU over Vulkan when the NVIDIA kernel module
+  is loaded, else on the Radeon GPU through Mesa's `vulkan-radeon`, else on
+  eight CPU threads. `--cpu` keeps it off the NVIDIA GPU. Transcripts and
+  `doctor` name these devices `dgpu`, `igpu`, and `cpu`.
+- While a bridge with a Cohere model runs on the NVIDIA GPU, it keeps the
+  NVIDIA device open, as Kestrel on CUDA does, so the GPU stays awake.
+  Switching backend with `--restart-bridge` (as the model menu, Waybar and
+  the desktop app do) restarts the bridge and closes the device; `backend set`
+  alone only saves the choice for the next bridge start.
+- On a Ryzen 7 5800H / RTX 3060 Laptop, the median for short clips was 137 ms
+  (2B) and 106 ms (Nano) on the NVIDIA GPU, and 693 ms (2B) and 324 ms (Nano)
+  on the Radeon GPU.
+- `doctor --backend cohere --check-model-cache` shows the planned device and
+  whether its file is cached. It plans as the bridge does without `--cpu`.
+
+### tstt
+
+The `tstt` backend runs NVIDIA's parakeet-tdt_ctc-110m (English, int8) with
+[tstt](https://github.com/spelabs-ai/tstt) on the CPU only. It never opens an
+NVIDIA device.
+
+- On first use, the app downloads the pinned tstt v0.2.0 release (the static
+  `tstt-linux-x86_64` program, the 117 MB `accurate.q8.tstt` model, and its
+  license file) into `$XDG_CACHE_HOME/local-ai-dictation/tstt/v0.2.0/` (or
+  `~/.cache/...`) and checks each file's SHA256. No compiler is needed. Only
+  Linux x86_64 is supported.
+- Each recording runs the program once, on up to eight threads. A run that
+  takes longer than 20 seconds is stopped and fails with an error that names
+  the recording.
+- Licenses: the tstt engine is MIT. The model is NVIDIA's work under
+  CC-BY-4.0; its license file stays next to the model in the cache.
 
 ### Willow Voice cloud
 
@@ -321,10 +373,10 @@ The GUI displays the running backend, bridge command, session state,
 transcription history, errors, and a model switch control that cycles:
 
 ```text
-Whisper → Parakeet Ultra → Parakeet Redux → Bark 3.0 → Bark 3.0 Pro → Willow Voice → Whisper
+Whisper → Parakeet Ultra → Parakeet Redux → Bark 3.0 → Bark 3.0 Pro → Cohere 2 → Cohere 2 Nano → tstt → Willow Voice → Whisper
 ```
 
-Switching backend restarts the bridge so local model VRAM is released. The GUI
+Switching backend from the GUI restarts the bridge so local model VRAM is released. The GUI
 subscribes to `/events` using Server-Sent Events rather than polling bridge
 state.
 
@@ -473,7 +525,8 @@ Behavior:
   the bridge one time. Only the selected model loads. If you press Escape or
   select the current backend, nothing changes.
 - Display: `󰍬 Whisper`, `󰍬 Parakeet Ultra`, `󰍬 Parakeet Redux`,
-  `󰍬 Bark 3.0`, `󰍬 Bark 3.0 Pro`, or `󰍬 Willow`.
+  `󰍬 Bark 3.0`, `󰍬 Bark 3.0 Pro`, `󰍬 Cohere 2`, `󰍬 Cohere 2 Nano`,
+  `󰍬 tstt`, or `󰍬 Willow`.
 - Successful completion: copy the transcript, then ask Hyprland to paste into
   the focused application directly from the bridge; Waybar remains the fallback.
 - The paste key depends on the window class of the focused app:
@@ -504,7 +557,7 @@ The selected backend stays active after logout or reboot.
 so each step loads a model:
 
 ```text
-Whisper → Parakeet Ultra → Parakeet Redux → Bark 3.0 → Bark 3.0 Pro → Willow → Whisper
+Whisper → Parakeet Ultra → Parakeet Redux → Bark 3.0 → Bark 3.0 Pro → Cohere 2 → Cohere 2 Nano → tstt → Willow → Whisper
 ```
 
 ## Omarchy and other Hyprland distributions
@@ -571,7 +624,9 @@ and transport security.
   Parakeet TDT runtime. Before an upgrade, repeat GPU/CPU inference and a cached,
   network-traced run to verify that the direct path still avoids telemetry.
 - Willow uses cloud processing and does not consume local model VRAM.
-- Switching backend restarts the bridge and releases the previous local model.
+- Switching backend with `--restart-bridge` (the menu, Waybar and the desktop
+  app use it) restarts the bridge and releases the previous local model.
+  `backend set` without the flag only saves the choice.
 - The Willow session refreshes without the official Willow application being
   installed.
 - Removing the canonical Willow session signs this application out locally but

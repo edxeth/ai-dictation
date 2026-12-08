@@ -8,6 +8,9 @@ export const BACKEND_LABELS = {
   "parakeet-redux": "Parakeet Redux",
   bark: "Bark 3.0",
   "bark-pro": "Bark 3.0 Pro",
+  cohere: "Cohere 2",
+  "cohere-nano": "Cohere 2 Nano",
+  tstt: "tstt",
   willow: "Willow Voice",
 } as const;
 

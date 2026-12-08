@@ -6,7 +6,14 @@ from local_ai_dictation import cli
 from local_ai_dictation.config import resolve_config
 from local_ai_dictation.dictation import build_parser
 
-_NEW_KESTREL_BACKENDS = ["parakeet-redux", "bark", "bark-pro"]
+_NEW_LOCAL_BACKENDS = [
+    "parakeet-redux",
+    "bark",
+    "bark-pro",
+    "cohere",
+    "cohere-nano",
+    "tstt",
+]
 
 
 def _parse(argv: list[str]):
@@ -39,7 +46,7 @@ def test_willow_backend_is_accepted_from_environment(tmp_path):
     assert config.backend == "willow"
 
 
-@pytest.mark.parametrize("backend", _NEW_KESTREL_BACKENDS)
+@pytest.mark.parametrize("backend", _NEW_LOCAL_BACKENDS)
 def test_new_local_backends_are_accepted_from_every_source(tmp_path, backend):
     config_path = tmp_path / "config.toml"
     config_path.write_text(f'backend = "{backend}"\n', encoding="utf-8")
@@ -72,7 +79,7 @@ def test_new_local_backends_are_accepted_from_every_source(tmp_path, backend):
         ["dictation", "--backend"],
     ],
 )
-@pytest.mark.parametrize("backend", _NEW_KESTREL_BACKENDS)
+@pytest.mark.parametrize("backend", _NEW_LOCAL_BACKENDS)
 def test_every_backend_option_offers_the_new_local_backends(argv, backend):
     namespace = cli.build_parser().parse_args([*argv, backend])
 

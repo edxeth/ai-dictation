@@ -22,13 +22,28 @@ from local_ai_dictation.types import DictationConfig
 GGUF_ENV_KEYS = ("TRANSCRIBE_BACKENDS", "VK_DRIVER_FILES")
 
 
+class FakeOutputTruncated(RuntimeError):
+    """Mirrors transcribe_cpp.OutputTruncated: the partial text rides along."""
+
+    def __init__(self, message: str, partial_text: str | None) -> None:
+        super().__init__(message)
+        self.partial_result = (
+            None if partial_text is None else SimpleNamespace(text=partial_text)
+        )
+
+
 class FakeSession:
     def __init__(self) -> None:
         self.inputs: list[np.ndarray] = []
+        self.run_options: list[dict] = []
+        self.fail_run: Exception | None = None
         self.closed = False
 
-    def run(self, pcm):
+    def run(self, pcm, **options):
         self.inputs.append(np.array(pcm, copy=True))
+        self.run_options.append(options)
+        if self.fail_run is not None:
+            raise self.fail_run
         return SimpleNamespace(text="Run the focused tests.")
 
     def close(self) -> None:
@@ -57,6 +72,8 @@ def _device(kind: str, description: str):
 
 class FakeTranscribeCpp:
     """Records the process environment each native entry point observed."""
+
+    OutputTruncated = FakeOutputTruncated
 
     def __init__(self, devices, *, fail_load: Exception | None = None) -> None:
         self.devices = devices
@@ -99,7 +116,14 @@ def downloads(monkeypatch):
     return requests
 
 
-def _install(monkeypatch, fake: FakeTranscribeCpp, *, radv_driver: Path | None):
+def _install(
+    monkeypatch,
+    fake: FakeTranscribeCpp,
+    *,
+    radv_driver: Path | None,
+    nvidia_driver: Path | None = None,
+    nvidia_loaded: bool = False,
+):
     def import_transcribe_cpp():
         fake.snapshot("import")
         return fake
@@ -110,6 +134,15 @@ def _install(monkeypatch, fake: FakeTranscribeCpp, *, radv_driver: Path | None):
         "RADV_DRIVER_FILE",
         radv_driver if radv_driver is not None else Path("/missing/radeon_icd.json"),
     )
+    monkeypatch.setattr(
+        gguf_module,
+        "NVIDIA_DRIVER_FILE",
+        nvidia_driver
+        if nvidia_driver is not None
+        else Path("/missing/nvidia_icd.json"),
+    )
+    # /proc/modules is the host's; the tests choose whether the module is loaded.
+    monkeypatch.setattr(gguf_module, "nvidia_driver_loaded", lambda: nvidia_loaded)
     for key in GGUF_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
 
@@ -118,6 +151,16 @@ def _radv_driver(tmp_path: Path) -> Path:
     driver = tmp_path / "radeon_icd.json"
     driver.write_text("{}", encoding="utf-8")
     return driver
+
+
+def _nvidia_driver(tmp_path: Path) -> Path:
+    driver = tmp_path / "nvidia_icd.json"
+    driver.write_text("{}", encoding="utf-8")
+    return driver
+
+
+RADEON = ("vulkan", "AMD Radeon Graphics (RADV RENOIR)")
+NVIDIA = ("vulkan", "NVIDIA GeForce RTX 3060 Laptop GPU")
 
 
 def _write_wav(path: Path, frames: bytes, *, rate: int, channels: int, width: int = 2):
@@ -141,6 +184,90 @@ def test_backend_environment_limits_vulkan_to_radv_when_its_driver_is_installed(
     assert gguf_module.backend_environment(tmp_path / "absent.json") == {
         "TRANSCRIBE_BACKENDS": "cpu"
     }
+
+
+# The NVIDIA driver joins RADV only when the caller passes it, and is skipped
+# when its file is missing.
+def test_backend_environment_lists_the_nvidia_driver_only_when_passed(tmp_path):
+    radv = _radv_driver(tmp_path)
+    nvidia = _nvidia_driver(tmp_path)
+
+    assert gguf_module.backend_environment(radv, nvidia) == {
+        "TRANSCRIBE_BACKENDS": "vulkan",
+        "VK_DRIVER_FILES": f"{radv}{os.pathsep}{nvidia}",
+    }
+    assert gguf_module.backend_environment(tmp_path / "absent.json", nvidia) == {
+        "TRANSCRIBE_BACKENDS": "vulkan",
+        "VK_DRIVER_FILES": str(nvidia),
+    }
+    assert gguf_module.backend_environment(radv, tmp_path / "absent.json") == {
+        "TRANSCRIBE_BACKENDS": "vulkan",
+        "VK_DRIVER_FILES": str(radv),
+    }
+
+
+# A bridge may load Ultra first and Cohere on the NVIDIA GPU later; the first
+# import must then list both drivers, and Ultra must still pick the Radeon.
+def test_ultra_lists_nvidia_for_later_loads_but_runs_on_the_radeon(
+    monkeypatch, tmp_path, downloads
+):
+    radv = _radv_driver(tmp_path)
+    nvidia = _nvidia_driver(tmp_path)
+    fake = FakeTranscribeCpp(
+        [_device(*NVIDIA), _device(*RADEON), _device("cpu", "CPU")]
+    )
+    _install(
+        monkeypatch, fake, radv_driver=radv, nvidia_driver=nvidia, nvidia_loaded=True
+    )
+
+    engine = gguf_module.load_engine(cpu=False)
+
+    assert fake.environments["import"] == {
+        "TRANSCRIBE_BACKENDS": "vulkan",
+        "VK_DRIVER_FILES": f"{radv}{os.pathsep}{nvidia}",
+    }
+    (model,) = fake.models
+    assert model.device.description == RADEON[1]
+    assert model.path == Path("/hf-cache/parakeet-ultra-Q8_0.gguf")
+    assert engine._device == "igpu"
+
+
+# The app's cpu setting keeps the NVIDIA driver out, as before this change.
+def test_ultra_with_the_cpu_setting_keeps_the_nvidia_driver_out(
+    monkeypatch, tmp_path, downloads
+):
+    radv = _radv_driver(tmp_path)
+    fake = FakeTranscribeCpp([_device(*RADEON), _device("cpu", "CPU")])
+    _install(
+        monkeypatch,
+        fake,
+        radv_driver=radv,
+        nvidia_driver=_nvidia_driver(tmp_path),
+        nvidia_loaded=True,
+    )
+
+    gguf_module.load_engine(cpu=True)
+
+    assert fake.environments["import"]["VK_DRIVER_FILES"] == str(radv)
+
+
+# Ultra never runs on the NVIDIA GPU, even when it is the only Vulkan device.
+def test_ultra_with_only_an_nvidia_vulkan_device_runs_on_the_cpu(
+    monkeypatch, tmp_path, downloads
+):
+    fake = FakeTranscribeCpp([_device(*NVIDIA), _device("cpu", "CPU")])
+    _install(
+        monkeypatch,
+        fake,
+        radv_driver=None,
+        nvidia_driver=_nvidia_driver(tmp_path),
+        nvidia_loaded=True,
+    )
+
+    engine = gguf_module.load_engine(cpu=False)
+
+    assert fake.models[0].device.kind == "cpu"
+    assert engine._device == "cpu"
 
 
 def test_igpu_load_applies_the_backend_environment_before_import_and_restores_it(
@@ -360,6 +487,43 @@ def test_ultra_on_the_cpu_runs_on_transcribe_cpp_through_the_dictation_batch_pat
         Path(path).unlink()
 
 
+# F2/F3: a truncated decode keeps its partial text, reports the cut on the
+# unsilenced status stream, and the result keeps its device and the cut.
+def test_truncated_decode_reaches_the_dictation_result_and_status_unsilenced(
+    monkeypatch,
+):
+    dictation = importlib.import_module("local_ai_dictation.dictation")
+    session = FakeSession()
+    session.fail_run = FakeOutputTruncated(
+        "output truncated (status 18)", "The words before the cut"
+    )
+    engine = gguf_module.GgufEngine(
+        FakeModel("unused.gguf", device=None),
+        session,
+        device="dgpu",
+        truncated_error=FakeOutputTruncated,
+    )
+    monkeypatch.setattr(dictation, "spinner_animation", lambda *args, **kwargs: None)
+    monkeypatch.setattr(dictation, "has_probable_speech", lambda *args, **kwargs: True)
+    status = io.StringIO()
+
+    # debug=False silences stderr during inference, as a normal bridge does.
+    result, path, _, _ = dictation._transcribe_once(
+        DictationConfig(backend="cohere", debug=False),
+        engine,
+        b"\x00\x10" * 1600,
+        16000,
+        status_stream=status,
+    )
+    Path(path).unlink()
+
+    assert result.text == "The words before the cut"
+    assert result.device == "dgpu"
+    assert result.metadata["backend"] == "cohere"
+    assert result.metadata["truncated"] == "output truncated (status 18)"
+    assert "output truncated (status 18)" in status.getvalue()
+
+
 def _cache_lookup(cached: set[str]):
     from huggingface_hub.errors import LocalEntryNotFoundError
 
@@ -388,7 +552,7 @@ def test_cache_check_reports_the_igpu_file_without_loading_the_library(
     monkeypatch.setattr(
         gguf_module, "_hf_hub_download", _cache_lookup({"parakeet-ultra-Q8_0.gguf"})
     )
-    monkeypatch.setattr(gguf_module, "_library_installed", lambda: True)
+    monkeypatch.setattr(gguf_module, "library_installed", lambda: True)
 
     pin = "a1539be1b849ea7463b88343e5277b373d0c4ea9"
     assert gguf_module.check_model_cache() == {
@@ -409,7 +573,7 @@ def test_cache_check_reports_a_missing_cpu_file_and_a_missing_library(monkeypatc
     monkeypatch.setattr(
         gguf_module, "_hf_hub_download", _cache_lookup({"parakeet-ultra-Q8_0.gguf"})
     )
-    monkeypatch.setattr(gguf_module, "_library_installed", lambda: False)
+    monkeypatch.setattr(gguf_module, "library_installed", lambda: False)
 
     status = gguf_module.check_model_cache()
 

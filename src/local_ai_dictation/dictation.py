@@ -41,6 +41,7 @@ from local_ai_dictation.backend_state import (
     BACKEND_LABELS,
     BACKEND_ORDER,
     KESTREL_BACKENDS,
+    MODEL_ENGINE_BACKENDS,
 )
 from local_ai_dictation.config import resolve_config
 from local_ai_dictation.errors import (
@@ -331,7 +332,7 @@ def _load_runtime_dependencies(backend: str, debug: bool):
     if not debug:
         _silence_start()
     try:
-        if backend in KESTREL_BACKENDS:
+        if backend in MODEL_ENGINE_BACKENDS:
             runtime_module = importlib.import_module("local_ai_dictation.model")
         elif backend == "whisper":
             runtime_module = importlib.import_module("faster_whisper")
@@ -830,8 +831,10 @@ def _load_model(
                     compute_type=compute_type,
                     model_id=WHISPER_MODEL_ID,
                 )
-            elif config.backend in KESTREL_BACKENDS:
+            elif config.backend in MODEL_ENGINE_BACKENDS:
                 model = runtime_module.load_engine(config)
+                # Cohere's "dgpu" is the NVIDIA GPU over Vulkan, not CUDA:
+                # torch holds none of its memory.
                 use_cuda = model._device == "cuda"
             elif config.backend == "willow":
                 model = runtime_module.WillowEngine.from_config(config)
@@ -881,25 +884,46 @@ def _transcribe_once(
     spinner_thread.start()
 
     infer_ctx = nullcontext() if config.debug else _silence_context()
+    succeeded = False
     try:
         with infer_ctx:
             result = model.transcribe([temp_path])
+        device = None
+        metadata: dict[str, Any] = {"backend": config.backend}
         if isinstance(result, list) and result:
             first = result[0]
             transcript_text = getattr(
                 first, "text", first if isinstance(first, str) else str(first)
             )
+            if isinstance(first, TranscriptionResult):
+                device = first.device
+                metadata.update(first.metadata)
         else:
             transcript_text = str(result)
         transcription = TranscriptionResult(
-            text=transcript_text, metadata={"backend": config.backend}
+            text=transcript_text, device=device, metadata=metadata
         )
-        return transcription, temp_path, start, time.perf_counter()
+        succeeded = True
     except Exception as exc:
         raise ModelError(MODEL_TRANSCRIBE_FAILED, str(exc)) from exc
     finally:
         stop_spinner.set()
         spinner_thread.join()
+        if not succeeded:
+            # The caller never receives the path of a failed run.
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
+    truncated = metadata.get("truncated")
+    if truncated:
+        # Printed after the silenced inference, so the user sees it.
+        print(
+            f"⚠️ Transcript cut short ({truncated}); kept the text decoded so far",
+            file=status_stream or _status_stream(config),
+            flush=True,
+        )
+    return transcription, temp_path, start, time.perf_counter()
 
 
 def _run_bridge_controlled_dictation(
@@ -1012,7 +1036,7 @@ def run_dictation(args: argparse.Namespace) -> int:
 
     if config.backend == "whisper":
         print("🚀 LOCAL AI DICTATION · WHISPER DISTIL LARGE V3.5", file=status_stream)
-    elif config.backend in KESTREL_BACKENDS:
+    elif config.backend in MODEL_ENGINE_BACKENDS:
         label = BACKEND_LABELS[config.backend].upper()
         print(f"🚀 LOCAL AI DICTATION · {label}", file=status_stream)
     else:

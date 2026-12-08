@@ -10,6 +10,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import wave
 from pathlib import Path
 from typing import Any
 
@@ -131,9 +132,20 @@ def _wait_for_json(url: str, predicate, *, timeout: float = 3.0) -> dict[str, An
 
 
 def test_bridge_start_rejects_double_start():
+    # The model load blocks until the second start was tried, so the session is
+    # still "starting" then. Without the block, a loaded machine let the worker
+    # reach "recording" first, and the test failed about 1 run in 7.
+    release_load = threading.Event()
+
+    def _blocking_model_loader(
+        config, _runtime_module, torch_module, *, status_stream=None
+    ):
+        release_load.wait(timeout=5.0)
+        return object(), False, 0.0, 0.0
+
     controller = DictationBridgeController(
         runtime_loader=_runtime_loader,
-        model_loader=_make_model_loader(),
+        model_loader=_blocking_model_loader,
         recorder=_recorder,
         transcriber=_transcriber,
         transcript_timeout=1.0,
@@ -148,6 +160,7 @@ def test_bridge_start_rejects_double_start():
     except BridgeStateError as exc:
         assert "starting" in str(exc)
     finally:
+        release_load.set()
         controller.shutdown()
 
 
@@ -902,8 +915,19 @@ def test_bridge_does_not_apply_willow_deadline_to_whisper(monkeypatch):
     controller.shutdown()
 
 
-@pytest.mark.parametrize("backend", ["parakeet", "parakeet-redux", "bark", "bark-pro"])
-def test_bridge_warms_every_local_kestrel_model(monkeypatch, backend):
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "parakeet",
+        "parakeet-redux",
+        "bark",
+        "bark-pro",
+        "cohere",
+        "cohere-nano",
+        "tstt",
+    ],
+)
+def test_bridge_warms_every_local_model_engine(monkeypatch, backend):
     warmed = []
     monkeypatch.setattr(
         "local_ai_dictation.model.warmup", lambda model: warmed.append(model)
@@ -1905,3 +1929,388 @@ def test_non_streaming_bridge_records_at_model_rate_without_format_lookup(
 
     assert rates == [16000]
     assert lookups == []
+
+
+def _wait_for_state(controller, state: str, timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while controller.get_session_payload()["state"] != state:
+        assert time.monotonic() < deadline, f"bridge never reached {state}"
+        time.sleep(0.01)
+
+
+def _immediate_recorder(
+    config,
+    pyaudio_module,
+    sample_rate=16000,
+    *,
+    stop_requested=None,
+    status_stream=None,
+):
+    if status_stream is not None:
+        status_stream.write("🎤 Recording...\n")
+    return b"\x00\x10" * 1600
+
+
+class _CutShortEngine:
+    _device = "dgpu"
+
+    def transcribe(self, audio):
+        return [
+            TranscriptionResult(
+                text="The words before the cut",
+                device="dgpu",
+                metadata={"truncated": "output truncated (status 18)"},
+            )
+        ]
+
+
+# F2/F3: through the real batch transcriber, history keeps the engine's device
+# and the cut, and the bridge's status payload shows the cut to the user.
+def test_bridge_history_keeps_device_and_reports_a_cut_short_transcript(
+    monkeypatch,
+):
+    dictation = importlib.import_module("local_ai_dictation.dictation")
+    monkeypatch.setattr(dictation, "spinner_animation", lambda *args, **kwargs: None)
+    monkeypatch.setattr(dictation, "has_probable_speech", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        bridge_module, "capture_sample_rate_for", lambda *args, **kwargs: 16000
+    )
+    controller = DictationBridgeController(
+        backend="cohere",
+        runtime_loader=_runtime_loader,
+        model_loader=lambda *args, **kwargs: (_CutShortEngine(), False, 0.0, 0.0),
+        recorder=_immediate_recorder,
+    )
+
+    controller.start_session()
+    assert controller._session_finished.wait(timeout=3)
+    payload = controller.get_session_payload()
+    controller.shutdown()
+
+    assert payload["state"] == "idle"
+    (item,) = payload["history"]
+    assert item["payload"]["device"] == "dgpu"
+    assert item["payload"]["metadata"]["backend"] == "cohere"
+    assert item["payload"]["metadata"]["truncated"] == "output truncated (status 18)"
+    assert any(
+        "output truncated (status 18)" in line for line in payload["stderr_tail"]
+    )
+
+
+# F4: after stop reports a timeout, a late result is dropped: no copy, no
+# paste, no history, and the state stays in error.
+def test_bridge_drops_a_result_that_finishes_after_stop_timed_out(monkeypatch):
+    monkeypatch.setattr(
+        bridge_module, "capture_sample_rate_for", lambda *args, **kwargs: 16000
+    )
+    release = threading.Event()
+    clipboard = _ClipboardSuccess()
+    pastes: list[int] = []
+
+    def slow_transcriber(config, model, audio_data, sample_rate, *, status_stream=None):
+        assert release.wait(timeout=3)
+        return TranscriptionResult(text="late transcript", device="cpu"), "", 0.0, 0.0
+
+    controller = DictationBridgeController(
+        backend="tstt",
+        runtime_loader=_make_runtime_loader(clipboard),
+        model_loader=_make_model_loader(),
+        recorder=_recorder,
+        transcriber=slow_transcriber,
+        paste_notifier=lambda: pastes.append(1) or True,
+        transcript_timeout=0.05,
+    )
+    controller.start_session()
+    _wait_for_state(controller, "recording")
+
+    with pytest.raises(TimeoutError):
+        controller.stop_session()
+    release.set()
+    assert controller._session_finished.wait(timeout=3)
+    payload = controller.get_session_payload()
+    controller.shutdown()
+
+    assert clipboard.calls == []
+    assert pastes == []
+    assert payload["history"] == []
+    assert payload["state"] == "error"
+    assert payload["last_error"] == "Timed out waiting for session to stop"
+
+
+def _write_silent_wav(path: Path) -> Path:
+    with wave.open(str(path), "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(16000)
+        wav_file.writeframes(b"\0\0" * 1600)
+    return path
+
+
+def _wait_for_pid(marker: Path, timeout: float = 5.0) -> int:
+    deadline = time.monotonic() + timeout
+    while not marker.exists() or not marker.read_text().strip():
+        assert time.monotonic() < deadline, "the CLI never started"
+        time.sleep(0.01)
+    return int(marker.read_text())
+
+
+def _process_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+# F5: shutdown (the SIGTERM path of --restart-bridge) ends a running tstt CLI,
+# killing it when it ignores SIGTERM, before the restart's SIGKILL would orphan
+# it, and the failed inference delivers nothing.
+def test_bridge_shutdown_kills_a_running_tstt_child(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        bridge_module, "capture_sample_rate_for", lambda *args, **kwargs: 16000
+    )
+    tstt_module = importlib.import_module("local_ai_dictation.tstt")
+    monkeypatch.setattr(tstt_module, "_CLOSE_GRACE_S", 0.3)
+    marker = tmp_path / "cli.pid"
+    binary = tmp_path / "fake-tstt"
+    binary.write_text(
+        f"#!/bin/sh\ntrap '' TERM\necho $$ > '{marker}'\nexec sleep 30\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    engine = tstt_module.TsttEngine(binary, tmp_path / "model", threads=1)
+    wav = _write_silent_wav(tmp_path / "speech.wav")
+    clipboard = _ClipboardSuccess()
+
+    def transcriber(config, model, audio_data, sample_rate, *, status_stream=None):
+        return model.transcribe([str(wav)])[0], "", 0.0, 0.0
+
+    controller = DictationBridgeController(
+        backend="tstt",
+        runtime_loader=_make_runtime_loader(clipboard),
+        model_loader=lambda *args, **kwargs: (engine, False, 0.0, 0.0),
+        recorder=_immediate_recorder,
+        transcriber=transcriber,
+    )
+    controller.start_session()
+    pid = _wait_for_pid(marker)
+
+    started = time.monotonic()
+    controller.shutdown()
+
+    assert time.monotonic() - started < 2.0
+    assert not _process_exists(pid)
+    assert controller._session_finished.wait(timeout=2)
+    assert clipboard.calls == []
+    assert controller.get_session_payload()["state"] == "stopped"
+
+
+class _BlockedKestrelRuntime:
+    """Kestrel runtime whose inference runs until the test releases it."""
+
+    def __init__(self) -> None:
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.closed: list[str] = []
+
+    def forward(self, *args):
+        self.started.set()
+        assert self.release.wait(timeout=10)
+        return [{"text": "finished"}]
+
+    def shutdown(self) -> None:
+        self.closed.append("runtime")
+
+
+class _BlockedGgufSession(_BlockedKestrelRuntime):
+    """transcribe.cpp model and session whose run blocks until released."""
+
+    def run(self, pcm, **options):
+        self.started.set()
+        assert self.release.wait(timeout=10)
+        return type("Result", (), {"text": "finished"})()
+
+    def close(self) -> None:
+        self.closed.append("native")
+
+
+def _blocked_kestrel_engine(blocker):
+    return importlib.import_module("local_ai_dictation.model").ParakeetTdtEngine(
+        blocker, device="cpu"
+    )
+
+
+def _blocked_gguf_engine(blocker):
+    return importlib.import_module("local_ai_dictation.gguf").GgufEngine(
+        blocker, blocker, device="cpu"
+    )
+
+
+# F9: SIGTERM shutdown is bounded while an in-process engine (Kestrel or
+# transcribe.cpp) is inside a slow inference: it neither waits for the
+# inference lock nor frees the engine under it, and the late result is not
+# copied, pasted or recorded.
+@pytest.mark.parametrize(
+    "make_engine",
+    [_blocked_kestrel_engine, _blocked_gguf_engine],
+    ids=["kestrel", "gguf"],
+)
+def test_bridge_shutdown_does_not_wait_for_a_native_inference(
+    monkeypatch, tmp_path, make_engine
+):
+    monkeypatch.setattr(
+        bridge_module, "capture_sample_rate_for", lambda *args, **kwargs: 16000
+    )
+    monkeypatch.setattr(bridge_module, "SHUTDOWN_JOIN_S", 0.2)
+    blocker = _BlockedGgufSession()
+    engine = make_engine(blocker)
+    wav = _write_silent_wav(tmp_path / "speech.wav")
+    clipboard = _ClipboardSuccess()
+    pastes: list[int] = []
+
+    def transcriber(config, model, audio_data, sample_rate, *, status_stream=None):
+        return model.transcribe([str(wav)])[0], "", 0.0, 0.0
+
+    controller = DictationBridgeController(
+        backend="parakeet",
+        runtime_loader=_make_runtime_loader(clipboard),
+        model_loader=lambda *args, **kwargs: (engine, False, 0.0, 0.0),
+        recorder=_immediate_recorder,
+        transcriber=transcriber,
+        paste_notifier=lambda: pastes.append(1) or True,
+    )
+    controller.start_session()
+    assert blocker.started.wait(timeout=3)
+
+    shutdown_done = threading.Event()
+    threading.Thread(
+        target=lambda: (controller.shutdown(), shutdown_done.set()), daemon=True
+    ).start()
+    try:
+        assert shutdown_done.wait(timeout=2), "shutdown waited for the inference"
+        assert blocker.closed == []
+    finally:
+        blocker.release.set()
+    assert controller._session_finished.wait(timeout=3)
+    payload = controller.get_session_payload()
+
+    assert clipboard.calls == []
+    assert pastes == []
+    assert payload["history"] == []
+    assert payload["state"] == "stopped"
+
+
+# F4: once stop_session has reported its timeout, a recorder that returns late
+# changes nothing: no inference runs, the timeout error stays, nothing is
+# delivered, and the next start is accepted. An empty recording after an
+# earlier empty one takes the bridge's shorter idle path, so it is covered too.
+@pytest.mark.parametrize(
+    ("audio", "after_empty_session"),
+    [(b"\x00\x10" * 1600, False), (b"", False), (b"", True)],
+    ids=["audio", "empty", "empty-after-empty"],
+)
+def test_bridge_ignores_a_recorder_that_returns_after_stop_timed_out(
+    monkeypatch, audio, after_empty_session
+):
+    monkeypatch.setattr(
+        bridge_module, "capture_sample_rate_for", lambda *args, **kwargs: 16000
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    transcribed: list[bytes] = []
+    clipboard = _ClipboardSuccess()
+    pastes: list[int] = []
+
+    recordings: list[int] = []
+
+    def late_recorder(
+        config, pyaudio_module, sample_rate=16000, *, stop_requested=None, **kwargs
+    ):
+        recordings.append(1)
+        if after_empty_session and len(recordings) == 1:
+            return b""
+        entered.set()
+        assert release.wait(timeout=5)
+        return audio
+
+    def transcriber(config, model, audio_data, sample_rate, *, status_stream=None):
+        transcribed.append(audio_data)
+        return TranscriptionResult(text="late", device="cpu"), "", 0.0, 0.0
+
+    controller = DictationBridgeController(
+        backend="tstt",
+        runtime_loader=_make_runtime_loader(clipboard),
+        model_loader=_make_model_loader(),
+        recorder=late_recorder,
+        transcriber=transcriber,
+        paste_notifier=lambda: pastes.append(1) or True,
+        transcript_timeout=0.05,
+    )
+    if after_empty_session:
+        controller.start_session()
+        assert controller._session_finished.wait(timeout=3)
+        assert controller.get_session_payload()["state"] == "idle"
+    history_before = controller.get_session_payload()["history"]
+    controller.start_session()
+    assert entered.wait(timeout=3)
+    with pytest.raises(TimeoutError):
+        controller.stop_session()
+
+    release.set()
+    assert controller._session_finished.wait(timeout=3)
+    payload = controller.get_session_payload()
+
+    assert payload["state"] == "error"
+    assert payload["last_error"] == "Timed out waiting for session to stop"
+    assert payload["history"] == history_before
+    assert transcribed == []
+    assert clipboard.calls == []
+    assert pastes == []
+    assert controller.start_session()["state"] in {"starting", "recording"}
+    controller.shutdown()
+
+
+# F4: an inference that fails after stop_session reported its timeout does
+# not replace the timeout error the client was given.
+def test_bridge_keeps_the_timeout_error_when_a_late_inference_fails(monkeypatch):
+    monkeypatch.setattr(
+        bridge_module, "capture_sample_rate_for", lambda *args, **kwargs: 16000
+    )
+    release = threading.Event()
+
+    def failing_transcriber(
+        config, model, audio_data, sample_rate, *, status_stream=None
+    ):
+        assert release.wait(timeout=3)
+        raise bridge_module.ModelError("MODEL_TRANSCRIBE_FAILED", "tstt timed out")
+
+    controller = DictationBridgeController(
+        backend="tstt",
+        runtime_loader=_runtime_loader,
+        model_loader=_make_model_loader(),
+        recorder=_recorder,
+        transcriber=failing_transcriber,
+        transcript_timeout=0.05,
+    )
+    controller.start_session()
+    _wait_for_state(controller, "recording")
+    with pytest.raises(TimeoutError):
+        controller.stop_session()
+
+    release.set()
+    assert controller._session_finished.wait(timeout=3)
+    payload = controller.get_session_payload()
+    controller.shutdown()
+
+    assert payload["state"] == "error"
+    assert payload["last_error"] == "Timed out waiting for session to stop"
+    assert payload["last_error_code"] is None
+
+
+# F4: tstt's own run timeout fires while the bridge still waits for the stop,
+# with 10 s left for capture teardown and WAV preparation, so a hung CLI ends
+# as an error the client is told about instead of as an abandoned session.
+def test_tstt_run_timeout_ends_inside_the_bridge_stop_wait():
+    tstt_module = importlib.import_module("local_ai_dictation.tstt")
+
+    assert tstt_module.RUN_TIMEOUT_S + 10 <= bridge_module.SESSION_STOP_WAIT_S

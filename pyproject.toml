@@ -12,7 +12,7 @@ license = "MIT"
 authors = [{ name = "AI Dictation" }]
 dependencies = [
   "kestrel==0.9.1",
-  "transcribe-cpp==0.4.1",
+  "transcribe-cpp==0.6.0",
   "huggingface-hub>=0.20",
   "torch>=2.4",
   "faster-whisper",

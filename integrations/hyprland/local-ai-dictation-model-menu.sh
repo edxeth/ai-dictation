@@ -12,14 +12,17 @@ CLI="${LOCAL_AI_DICTATION_CLI:-$HOME/.local/bin/local-ai-dictation}"
 
 # Keys, order and labels match BACKEND_LABELS in
 # src/local_ai_dictation/backend_state.py.
-keys=(whisper parakeet parakeet-redux bark bark-pro willow)
-labels=("Whisper" "Parakeet Ultra" "Parakeet Redux" "Bark 3.0" "Bark 3.0 Pro" "Willow")
+keys=(whisper parakeet parakeet-redux bark bark-pro cohere cohere-nano tstt willow)
+labels=("Whisper" "Parakeet Ultra" "Parakeet Redux" "Bark 3.0" "Bark 3.0 Pro" "Cohere 2" "Cohere 2 Nano" "tstt" "Willow")
 hints=(
   "Distil large-v3.5"
   "25 languages"
   "25 languages · less accurate"
   "English · less accurate"
   "English · most accurate"
+  "English · GPU over Vulkan"
+  "English · smaller and faster"
+  "English · CPU only"
   "Cloud"
 )
 

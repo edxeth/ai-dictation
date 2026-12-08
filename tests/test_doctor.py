@@ -496,3 +496,89 @@ def test_missing_kestrel_ultra_cache_still_fails_while_cuda_runs_ultra(monkeypat
     assert {issue["code"] for issue in report.status["issues"]} == {
         "MODEL_CACHE_MISSING"
     }
+
+
+_COHERE_DGPU = {
+    "runtime": "transcribe.cpp",
+    "device": "dgpu",
+    "model_id": "handy-computer/cohere-transcribe-2.0-gguf",
+    "revision": "c5ee570b152bafdede71a08da15a10526d889209",
+    "file": "cohere-transcribe-2.0-Q8_0.gguf",
+    "cache_present": True,
+    "cache_path": "/tmp/cohere-transcribe-2.0-Q8_0.gguf",
+    "import_ready": True,
+}
+
+
+# Requirement: the doctor checks the Cohere model the backend key names, plans
+# the device as the bridge does by default (NVIDIA allowed), and does not ask
+# for CUDA, which Cohere does not use.
+@pytest.mark.parametrize(
+    ("backend", "repo_id"),
+    [
+        ("cohere", "handy-computer/cohere-transcribe-2.0-gguf"),
+        ("cohere-nano", "handy-computer/cohere-transcribe-2.0-nano-gguf"),
+    ],
+)
+def test_doctor_checks_the_selected_cohere_model_without_requiring_cuda(
+    monkeypatch, capsys, backend, repo_id
+):
+    _stub_ready_runtime(monkeypatch)
+    _stub_cuda_unavailable(monkeypatch)
+    planned = []
+
+    def check(model, *, cpu):
+        planned.append((model.repo_id, cpu))
+        return {**_COHERE_DGPU, "model_id": model.repo_id}
+
+    monkeypatch.setattr("local_ai_dictation.cohere.check_model_cache", check)
+
+    report = collect_doctor_report(True, backend=backend)
+    main(["doctor", "--check-model-cache", "--backend", backend])
+
+    assert planned == [(repo_id, False), (repo_id, False)]
+    assert report.model["checked"] is True
+    assert report.model["backend"] == backend
+    assert report.status["issues"] == []
+    assert (
+        "engine: transcribe.cpp on dgpu file=cohere-transcribe-2.0-Q8_0.gguf"
+        in capsys.readouterr().out.splitlines()
+    )
+
+
+# Requirement: a missing Cohere file names the file for the planned device and
+# how to download it at the pinned revision.
+def test_missing_cohere_file_fails_with_its_download_command(monkeypatch):
+    _stub_ready_runtime(monkeypatch)
+    monkeypatch.setattr(
+        "local_ai_dictation.cohere.check_model_cache",
+        lambda model, *, cpu: {**_COHERE_DGPU, "cache_present": False},
+    )
+
+    report = collect_doctor_report(True, backend="cohere")
+
+    (issue,) = report.status["issues"]
+    assert issue["code"] == "MODEL_CACHE_MISSING"
+    assert "cohere-transcribe-2.0-Q8_0.gguf" in issue["message"]
+    assert issue["remediation"] == (
+        "Download it with: hf download handy-computer/cohere-transcribe-2.0-gguf "
+        "cohere-transcribe-2.0-Q8_0.gguf "
+        "--revision c5ee570b152bafdede71a08da15a10526d889209"
+    )
+
+
+# Requirement: tstt runs on the CPU only, so missing CUDA is no issue; a
+# missing release cache fails and names the cache directory.
+def test_tstt_doctor_reports_its_cache_without_requiring_cuda(monkeypatch, tmp_path):
+    _stub_ready_runtime(monkeypatch)
+    _stub_cuda_unavailable(monkeypatch)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+
+    report = collect_doctor_report(True, backend="tstt")
+
+    release = tmp_path / "local-ai-dictation" / "tstt" / "v0.2.0"
+    assert report.model["cache_present"] is False
+    assert report.model["device"] == "cpu"
+    (issue,) = report.status["issues"]
+    assert issue["code"] == "MODEL_CACHE_MISSING"
+    assert str(release) in issue["message"]

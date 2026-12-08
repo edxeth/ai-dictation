@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 
 from local_ai_dictation.backend_state import BACKEND_LABELS
+from local_ai_dictation.bridge import DictationBridgeController
+from local_ai_dictation.types import TranscriptionResult
 
 ROOT = Path(__file__).resolve().parents[1]
 STATUS_SCRIPT = ROOT / "integrations/waybar/local-ai-dictation-status.py"
@@ -297,6 +299,9 @@ def test_waybar_switch_preserves_the_key_restarts_bridge_and_names_ultra(tmp_pat
         ("parakeet-redux", "Parakeet Redux"),
         ("bark", "Bark 3.0"),
         ("bark-pro", "Bark 3.0 Pro"),
+        ("cohere", "Cohere 2"),
+        ("cohere-nano", "Cohere 2 Nano"),
+        ("tstt", "tstt"),
     ],
 )
 def test_waybar_switch_names_the_new_local_models(tmp_path, after, label):
@@ -447,6 +452,9 @@ def test_model_menu_lists_every_backend_and_switches_straight_to_the_pick(tmp_pa
         "󰍬 Parakeet Redux · 25 languages · less accurate",
         "󰍬 Bark 3.0 · English · less accurate",
         "󰍬 Bark 3.0 Pro · English · most accurate",
+        "󰍬 Cohere 2 · English · GPU over Vulkan",
+        "󰍬 Cohere 2 Nano · English · smaller and faster",
+        "󰍬 tstt · English · CPU only",
     ]
     # One direct switch: a single restart that loads only the chosen model.
     assert _calls(tmp_path, "cli") == ["backend set bark-pro --restart-bridge"]
@@ -586,3 +594,35 @@ def test_model_menu_reports_a_missing_picker(tmp_path, pickers, env, message):
     assert message in _calls(tmp_path, "notify-send")[-1]
     assert _calls(tmp_path, "cli") == []
     assert _calls(tmp_path, "pkill") == []
+
+
+# F2: the tooltip warns when the last transcript was cut off and still shows
+# the partial text; a complete transcript gets no warning.
+@pytest.mark.parametrize("cut_off", [True, False])
+def test_waybar_tooltip_warns_when_the_last_transcript_was_cut_off(tmp_path, cut_off):
+    controller = DictationBridgeController(backend="cohere")
+    controller._model_loaded = True
+    controller._complete_session(
+        TranscriptionResult(
+            text="partial words",
+            device="dgpu",
+            metadata=(
+                {"backend": "cohere", "truncated": "output truncated (status 18)"}
+                if cut_off
+                else {"backend": "cohere"}
+            ),
+        )
+    )
+    payload = controller.health_payload()
+    controller.shutdown()
+
+    status = _run_status(tmp_path, payload, "cohere")
+
+    tooltip_lines = status["tooltip"].splitlines()
+    assert "partial words" in tooltip_lines
+    warnings = [line for line in tooltip_lines if "cut off" in line]
+    if cut_off:
+        assert len(warnings) == 1
+        assert "end may be missing" in warnings[0]
+    else:
+        assert warnings == []

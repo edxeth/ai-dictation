@@ -524,3 +524,52 @@ def test_dictation_loads_every_local_backend_through_the_kestrel_adapter(
     assert (
         configurations[0].model == model_module.KESTREL_MODELS[backend].runtime_model_id
     )
+
+
+# Requirement: Cohere and tstt load through model.load_engine without Kestrel,
+# Cohere with the model its key names and the user's cpu setting; Cohere's
+# NVIDIA-over-Vulkan device ("dgpu") is not CUDA.
+@pytest.mark.parametrize(
+    ("backend", "cpu", "expected"),
+    [
+        ("cohere", False, ("Cohere Transcribe 2", False)),
+        ("cohere", True, ("Cohere Transcribe 2", True)),
+        ("cohere-nano", False, ("Cohere Transcribe 2 Nano", False)),
+        ("tstt", False, ("tstt",)),
+    ],
+)
+def test_dictation_loads_cohere_and_tstt_without_kestrel(
+    monkeypatch, backend, cpu, expected
+):
+    dictation = importlib.import_module("local_ai_dictation.dictation")
+    cohere = importlib.import_module("local_ai_dictation.cohere")
+    tstt = importlib.import_module("local_ai_dictation.tstt")
+    loads = []
+    engine = SimpleNamespace(_device="dgpu" if backend != "tstt" else "cpu")
+
+    def load_cohere(model, *, cpu):
+        loads.append((model.name, cpu))
+        return engine
+
+    def load_tstt():
+        loads.append(("tstt",))
+        return engine
+
+    def no_kestrel():
+        raise AssertionError("Kestrel must not load for " + backend)
+
+    monkeypatch.setattr(cohere, "load_engine", load_cohere)
+    monkeypatch.setattr(tstt, "load_engine", load_tstt)
+    monkeypatch.setattr(model_module, "_load_runtime_dependencies", no_kestrel)
+    monkeypatch.setattr(dictation, "spinner_animation", lambda *args, **kwargs: None)
+
+    loaded, use_cuda, _, _ = dictation._load_model(
+        DictationConfig(backend=backend, cpu=cpu, debug=True),
+        model_module,
+        object(),
+        status_stream=io.StringIO(),
+    )
+
+    assert loaded is engine
+    assert loads == [expected]
+    assert use_cuda is False

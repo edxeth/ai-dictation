@@ -40,7 +40,9 @@ notify_willow_session_expired() {
 }
 
 health_curl_max_time="${LOCAL_AI_DICTATION_HEALTH_CURL_MAX_TIME:-2}"
-toggle_curl_max_time="${LOCAL_AI_DICTATION_TOGGLE_CURL_MAX_TIME:-25}"
+# Longer than the bridge's own stop wait (30 s plus about 1 s), so the
+# client always gets the bridge's answer instead of timing out first.
+toggle_curl_max_time="${LOCAL_AI_DICTATION_TOGGLE_CURL_MAX_TIME:-40}"
 
 send_toggle() {
   curl_status=0
@@ -83,6 +85,26 @@ wait_for_ready_bridge() {
 # inside strings, so transcript text in other responses cannot match.
 model_loading_body='^\{"error": *"invalid_state", *"detail": *"Model is still loading'
 
+# Exit 0 when the response holds a transcript that was cut off and finished
+# after this key press ($1, epoch seconds). Older transcripts stay in the
+# payload as last_transcript, so the completion time decides.
+transcript_cut_off_since() {
+  python3 -c '
+import json, sys
+try:
+    session = json.load(sys.stdin)
+    transcript = session.get("last_transcript") or {}
+    cut_off = (transcript.get("metadata") or {}).get("truncated")
+    completed_at = session.get("last_completed_at")
+    fresh = completed_at is not None and float(completed_at) >= float(sys.argv[1])
+except (ValueError, TypeError, AttributeError):
+    sys.exit(1)
+sys.exit(0 if cut_off and fresh else 1)
+' "$1"
+}
+
+pressed_at="$(date +%s.%N)"
+
 # Send the toggle first: speech often starts right after the key press, and
 # every check before the request delays the start of recording. Wait and
 # resend only when the bridge is not running (curl status 7) or answered
@@ -110,4 +132,9 @@ if [ "$curl_status" -ne 0 ]; then
   fi
   printf '%s\n' "$response" >&2
   exit 1
+fi
+
+if command -v notify-send >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 \
+  && printf '%s' "$response" | transcript_cut_off_since "$pressed_at"; then
+  notify-send "AI Dictation" "The text was cut off, so the end may be missing." >/dev/null 2>&1 || true
 fi

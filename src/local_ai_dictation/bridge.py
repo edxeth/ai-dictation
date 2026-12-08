@@ -21,7 +21,7 @@ from local_ai_dictation.audio import (
     list_input_devices,
     resample_pcm16_mono,
 )
-from local_ai_dictation.backend_state import KESTREL_BACKENDS, get_backend
+from local_ai_dictation.backend_state import MODEL_ENGINE_BACKENDS, get_backend
 from local_ai_dictation.capture_keep_ready import CaptureKeepReady
 from local_ai_dictation.dictation import (
     _load_model,
@@ -48,6 +48,12 @@ HYPRCTL_TIMEOUT_SECONDS = 0.25
 WILLOW_STREAMING_RETRY_LIMIT = 2
 WILLOW_STREAMING_RETRY_DELAYS_S = (1.0, 2.0)
 WILLOW_FINALIZE_DEADLINE_S = 20.0
+# How long stop_session waits for the session to finish before it reports a
+# timeout and abandons the session.
+SESSION_STOP_WAIT_S = 30.0
+# How long shutdown waits for the session worker before it leaves it to exit
+# with the process.
+SHUTDOWN_JOIN_S = 5.0
 _WILLOW_RETRYABLE_MARKERS = (
     "handshake",
     "timed out",
@@ -336,6 +342,12 @@ class DictationBridgeController:
         self._event_version = 0
         self._runtime_ready = threading.Event()
         self._session_finished = threading.Event()
+        # Set when stop_session reported a timeout or shutdown began: from then
+        # on the session's worker changes no state and delivers nothing (see
+        # _session_live_locked). Set by the worker once it starts delivering:
+        # stop then waits for the delivery instead of reporting a timeout.
+        self._session_abandoned = False
+        self._session_delivering = False
         self._stop_requested = threading.Event()
         self._shutdown_requested = threading.Event()
         self._session_thread: threading.Thread | None = None
@@ -390,7 +402,7 @@ class DictationBridgeController:
                 self._stderr_tail = self._stderr_tail[-self._stderr_tail_limit :]
             if text == "🎤 Recording...":
                 self._recording_started_at = time.time()
-                if self._state == "starting":
+                if self._state == "starting" and self._session_live_locked():
                     self._state = "recording"
                     should_notify = True
         if should_echo:
@@ -455,7 +467,7 @@ class DictationBridgeController:
 
             if self.backend == "whisper":
                 from local_ai_dictation.whisper import warmup as warmup_model
-            elif self.backend in KESTREL_BACKENDS:
+            elif self.backend in MODEL_ENGINE_BACKENDS:
                 from local_ai_dictation.model import warmup as warmup_model
             else:
                 return
@@ -488,6 +500,41 @@ class DictationBridgeController:
             self._warmup_thread.start()
         self._notify_status()
 
+    def _session_live_locked(self) -> bool:
+        """True while the session's worker may still change the bridge's state.
+
+        Call with the lock held, and make the change under that same lock.
+        """
+        return not self._session_abandoned
+
+    def _set_session_state_unless_abandoned(self, state: str) -> bool:
+        with self._lock:
+            if not self._session_live_locked():
+                return False
+            self._state = state
+        self._notify_status()
+        return True
+
+    def _set_session_error_unless_abandoned(
+        self, message: str, code: str | None
+    ) -> None:
+        with self._lock:
+            if not self._session_live_locked():
+                return
+            self._last_error = message
+            self._last_error_code = code
+            self._state = "error"
+            self._started_at = None
+        self._notify_status()
+
+    def _set_session_stopped_unless_abandoned(self) -> None:
+        with self._lock:
+            if not self._session_live_locked():
+                return
+            self._state = "stopped"
+            self._started_at = None
+        self._notify_status()
+
     def _complete_session(self, transcription: TranscriptionResult) -> None:
         payload = json.loads(render_transcription(transcription, "json"))
         completed_at = time.time()
@@ -497,6 +544,8 @@ class DictationBridgeController:
             "payload": payload,
         }
         with self._lock:
+            if not self._session_live_locked():
+                return
             self._last_transcript = payload
             self._last_completed_at = completed_at
             self._last_error = None
@@ -509,6 +558,8 @@ class DictationBridgeController:
     def _complete_cancelled_before_recording(self) -> None:
         should_notify = False
         with self._lock:
+            if not self._session_live_locked():
+                return
             if self._last_transcript and self._last_transcript.get("metadata", {}).get(
                 "cancelled_before_recording"
             ):
@@ -569,9 +620,8 @@ class DictationBridgeController:
             return
 
         self._append_diagnostic("🎤 Recording...")
-        with self._lock:
-            self._state = "recording"
-        self._notify_status()
+        if not self._set_session_state_unless_abandoned("recording"):
+            return
 
         while (
             not self._stop_requested.is_set() and not self._shutdown_requested.is_set()
@@ -579,27 +629,22 @@ class DictationBridgeController:
             time.sleep(0.01)
 
         if self._shutdown_requested.is_set():
-            with self._lock:
-                self._state = "stopped"
-                self._started_at = None
-            self._notify_status()
+            self._set_session_stopped_unless_abandoned()
             return
 
-        with self._lock:
-            self._state = "transcribing"
-        self._notify_status()
+        if not self._set_session_state_unless_abandoned("transcribing"):
+            return
         self._append_diagnostic("🤖 Generating...")
 
         if not self._wait_for_e2e_delay(self._e2e_stop_delay_ms):
             if self._shutdown_requested.is_set():
-                with self._lock:
-                    self._state = "stopped"
-                    self._started_at = None
-                self._notify_status()
+                self._set_session_stopped_unless_abandoned()
                 return
 
         if self.clipboard:
             with self._lock:
+                if not self._session_live_locked():
+                    return
                 self._clipboard_copied_at = time.time()
 
         self._complete_session(
@@ -659,9 +704,8 @@ class DictationBridgeController:
                 self._complete_cancelled_before_recording()
                 return
 
-            with self._lock:
-                self._state = "recording"
-            self._notify_status()
+            if not self._set_session_state_unless_abandoned("recording"):
+                return
 
             session_ended = getattr(streaming_session, "ended_while_streaming", None)
 
@@ -689,10 +733,7 @@ class DictationBridgeController:
             )
 
             if self._shutdown_requested.is_set():
-                with self._lock:
-                    self._state = "stopped"
-                    self._started_at = None
-                self._notify_status()
+                self._set_session_stopped_unless_abandoned()
                 return
 
             if not audio_data:
@@ -706,9 +747,10 @@ class DictationBridgeController:
                     capture_sample_rate,
                 )
 
-            with self._lock:
-                self._state = "transcribing"
-            self._notify_status()
+            # A recorder that returns after the stop timed out must not start
+            # an inference for a session that nobody waits for.
+            if not self._set_session_state_unless_abandoned("transcribing"):
+                return
 
             infer_audio_data = (
                 resample_pcm16_mono(audio_data, capture_sample_rate, 16000)
@@ -818,25 +860,26 @@ class DictationBridgeController:
                     16000,
                     status_stream=self._diagnostic_stream,
                 )
+            with self._lock:
+                abandoned = self._session_abandoned
+                self._session_delivering = not abandoned
+            if abandoned:
+                # During shutdown nobody reads it, and printing while the
+                # interpreter exits can abort the process.
+                if not self._shutdown_requested.is_set():
+                    self._append_diagnostic(
+                        "Dropped a transcript that finished after the stop timed out"
+                    )
+                return
             if self._copy_to_clipboard(transcription):
                 self._dispatch_paste(transcription)
             self._complete_session(transcription)
         except ModelError as exc:
             self._append_diagnostic(f"Session error: {exc}")
-            with self._lock:
-                self._last_error = str(exc)
-                self._last_error_code = exc.code
-                self._state = "error"
-                self._started_at = None
-            self._notify_status()
+            self._set_session_error_unless_abandoned(str(exc), exc.code)
         except Exception as exc:  # pragma: no cover - defensive runtime guard
             self._append_diagnostic(f"Session error: {exc}")
-            with self._lock:
-                self._last_error = str(exc)
-                self._last_error_code = None
-                self._state = "error"
-                self._started_at = None
-            self._notify_status()
+            self._set_session_error_unless_abandoned(str(exc), None)
         finally:
             if streaming_session is not None:
                 streaming_session.cancel()
@@ -918,15 +961,34 @@ class DictationBridgeController:
         os.chmod(path, 0o600)
 
     def shutdown(self) -> None:
+        """Stop the bridge within a bounded time; the running session is abandoned.
+
+        Its result is dropped unless its delivery to the clipboard had begun.
+
+        Only out-of-process work is stopped: an engine's abort() ends its
+        child (tstt's CLI), which the restart's SIGKILL would orphan. An
+        in-process engine (Kestrel, transcribe.cpp) is left to process exit:
+        its close() waits for a running inference and would free the engine
+        under it.
+        """
+        with self._lock:
+            # Before the stop events, so a worker that sees them is abandoned.
+            self._session_abandoned = True
+            streaming_session = self._active_streaming_session
+            model = self._model
         self._shutdown_requested.set()
         self._stop_requested.set()
-        with self._lock:
-            streaming_session = self._active_streaming_session
         if streaming_session is not None:
             streaming_session.cancel()
+        abort = getattr(model, "abort", None)
+        if callable(abort):
+            try:
+                abort()
+            except Exception as exc:
+                self._append_diagnostic(f"Model abort failed: {exc}")
         thread = self._session_thread
         if thread is not None and thread.is_alive():
-            thread.join(timeout=5)
+            thread.join(timeout=SHUTDOWN_JOIN_S)
         with self._lock:
             self._state = "stopped"
             self._started_at = None
@@ -944,6 +1006,8 @@ class DictationBridgeController:
                 )
             self._stop_requested.clear()
             self._session_finished.clear()
+            self._session_abandoned = False
+            self._session_delivering = False
             self._state = "starting"
             self._started_at = time.time()
             self._recording_started_at = None
@@ -976,7 +1040,7 @@ class DictationBridgeController:
 
         thread = self._session_thread
         if thread is not None:
-            thread.join(timeout=min(self._transcript_timeout, 30.0))
+            thread.join(timeout=min(self._transcript_timeout, SESSION_STOP_WAIT_S))
         if not self._session_finished.is_set():
             with self._lock:
                 streaming_session = self._active_streaming_session
@@ -986,11 +1050,19 @@ class DictationBridgeController:
                 thread.join(timeout=1.0)
         if not self._session_finished.is_set():
             with self._lock:
-                self._state = "error"
-                self._last_error = "Timed out waiting for session to stop"
-                self._last_error_code = None
-            self._notify_status()
-            raise TimeoutError(self._last_error)
+                delivering = self._session_delivering
+                if not delivering:
+                    self._session_abandoned = True
+                    self._state = "error"
+                    self._last_error = "Timed out waiting for session to stop"
+                    self._last_error_code = None
+            if not delivering:
+                self._notify_status()
+                raise TimeoutError("Timed out waiting for session to stop")
+            # The text is already on its way to the clipboard; report that
+            # instead of a failure.
+            if thread is not None:
+                thread.join(timeout=5.0)
         return self.get_session_payload()
 
     def toggle_session(self) -> dict[str, Any]:

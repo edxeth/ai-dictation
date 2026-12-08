@@ -16,11 +16,18 @@ BACKEND_LABELS = {
     "parakeet-redux": "Parakeet Redux",
     "bark": "Bark 3.0",
     "bark-pro": "Bark 3.0 Pro",
+    "cohere": "Cohere 2",
+    "cohere-nano": "Cohere 2 Nano",
+    "tstt": "tstt",
     "willow": "Willow",
 }
 BACKEND_ORDER = tuple(BACKEND_LABELS)
 # Local Parakeet TDT checkpoints served by the Kestrel runtime (model.py).
 KESTREL_BACKENDS = frozenset({"parakeet", "parakeet-redux", "bark", "bark-pro"})
+# Cohere Transcribe models on transcribe.cpp (cohere.py).
+COHERE_BACKENDS = frozenset({"cohere", "cohere-nano"})
+# Local backends that model.load_engine loads and model.warmup warms.
+MODEL_ENGINE_BACKENDS = KESTREL_BACKENDS | COHERE_BACKENDS | {"tstt"}
 _VALID_BACKENDS = set(BACKEND_ORDER)
 
 

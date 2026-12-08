@@ -27,6 +27,9 @@ BACKEND_LABELS = {
     "parakeet-redux": "Parakeet Redux",
     "bark": "Bark 3.0",
     "bark-pro": "Bark 3.0 Pro",
+    "cohere": "Cohere 2",
+    "cohere-nano": "Cohere 2 Nano",
+    "tstt": "tstt",
     "willow": "Willow",
 }
 START_CUE = ASSET_DIR / "session-start.wav"
@@ -230,9 +233,12 @@ def classify(payload: dict[str, object] | None) -> tuple[str, str, str, str]:
     model_loaded = bool(bridge.get("model_loaded"))
     last_error = session.get("last_error")
     transcript = None
+    cut_off = False
     last_transcript = session.get("last_transcript")
     if isinstance(last_transcript, dict):
         transcript = str(last_transcript.get("transcript") or "").strip() or None
+        metadata = last_transcript.get("metadata")
+        cut_off = isinstance(metadata, dict) and bool(metadata.get("truncated"))
 
     if state == "recording":
         return (
@@ -270,7 +276,12 @@ def classify(payload: dict[str, object] | None) -> tuple[str, str, str, str]:
     if model_loaded:
         tooltip = f"{running_text} ready\nLeft click: record\nRight click: switch model"
         if transcript:
-            tooltip = f"{running_text} ready\nLast transcript:\n{transcript}"
+            warning = (
+                "Warning: the text was cut off, so the end may be missing.\n"
+                if cut_off
+                else ""
+            )
+            tooltip = f"{running_text} ready\n{warning}Last transcript:\n{transcript}"
         return ("idle", module_text, f"{running_text} ready", tooltip)
     if preferred == "willow":
         return (

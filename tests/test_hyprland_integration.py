@@ -11,6 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from local_ai_dictation.bridge import DictationBridgeController
+from local_ai_dictation.types import TranscriptionResult
+
 ROOT = Path(__file__).resolve().parents[1]
 TOGGLE_SCRIPT = ROOT / "integrations" / "hyprland" / "local-ai-dictation-toggle.sh"
 
@@ -519,3 +522,106 @@ def test_hyprland_toggle_does_not_resend_when_transcript_quotes_warmup_error(
         thread.join(timeout=1)
 
     assert state.toggle_requests == 1
+
+
+class _StopResponseHandler(BaseHTTPRequestHandler):
+    """Answers the toggle with the real bridge's session payload."""
+
+    def do_POST(self) -> None:  # noqa: N802 - stdlib handler interface
+        controller = self.server.controller
+        if self.server.finish_on_stop is not None:
+            controller._complete_session(self.server.finish_on_stop)
+        body = json.dumps(controller.get_session_payload()).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+
+_CUT_OFF = TranscriptionResult(
+    text="The words before the cut",
+    device="dgpu",
+    metadata={"backend": "cohere", "truncated": "output truncated (status 18)"},
+)
+_COMPLETE = TranscriptionResult(
+    text="All the words", device="dgpu", metadata={"backend": "cohere"}
+)
+
+
+# F2: a hotkey stop whose transcript was cut off tells the user once that the
+# end may be missing. A cut-off transcript from an earlier press (still in the
+# payload as last_transcript and in history) and a complete one stay silent.
+@pytest.mark.parametrize(
+    ("earlier", "on_stop", "notified"),
+    [
+        pytest.param(None, _CUT_OFF, True, id="cut-off-now"),
+        pytest.param(_CUT_OFF, _COMPLETE, False, id="complete-after-cut-off"),
+        pytest.param(_CUT_OFF, None, False, id="cut-off-from-earlier-press"),
+    ],
+)
+def test_hyprland_toggle_notifies_when_the_stopped_transcript_was_cut_off(
+    tmp_path: Path, earlier, on_stop, notified
+):
+    controller = DictationBridgeController(backend="cohere")
+    if earlier is not None:
+        controller._complete_session(earlier)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _StopResponseHandler)
+    server.controller = controller
+    server.finish_on_stop = on_stop
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    notify_stub = stub_bin / "notify-send"
+    notify_stub.write_text(
+        '#!/bin/bash\nprintf \'%s\\n\' "$*" >> "$STUB_LOG/notify-send.args"\n',
+        encoding="utf-8",
+    )
+    notify_stub.chmod(0o755)
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "HOME": str(tmp_path / "home"),
+            "PATH": f"{stub_bin}:/bin",
+            "XDG_STATE_HOME": str(tmp_path / "state"),
+            "STUB_LOG": str(tmp_path),
+            "LOCAL_AI_DICTATION_BRIDGE_URL": f"http://127.0.0.1:{server.server_address[1]}",
+            "LOCAL_AI_DICTATION_BRIDGE_LAUNCHER": str(tmp_path / "missing-bridge"),
+        }
+    )
+
+    try:
+        result = subprocess.run(
+            ["/bin/bash", str(TOGGLE_SCRIPT)],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=1)
+        controller.shutdown()
+
+    assert result.returncode == 0, result.stderr
+    notify_log = tmp_path / "notify-send.args"
+    notifications = (
+        notify_log.read_text(encoding="utf-8").splitlines()
+        if notify_log.exists()
+        else []
+    )
+    if notified:
+        assert len(notifications) == 1
+        assert "cut off" in notifications[0]
+        assert "end may be missing" in notifications[0]
+    else:
+        assert notifications == []
