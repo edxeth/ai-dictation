@@ -7,9 +7,21 @@ All notable changes to AI Dictation are recorded here. Versions follow [Semantic
 ### New Features
 
 - **Faster recording start**: recording begins about 50 ms after Super+R instead of 155-250 ms, so your first words are no longer cut. See [Arch Linux + Hyprland + Waybar](https://github.com/edxeth/ai-dictation/blob/main/README.md#arch-linux--hyprland--waybar).
+- **Three new local models**: Cohere 2 and Cohere 2 Nano on the NVIDIA or Radeon GPU, and tstt on the CPU. See [Cohere 2 and Cohere 2 Nano](https://github.com/edxeth/ai-dictation/blob/main/README.md#cohere-2-and-cohere-2-nano) and [tstt](https://github.com/edxeth/ai-dictation/blob/main/README.md#tstt).
 - **Per-app paste keys**: set the auto-paste key for each app with `LOCAL_AI_DICTATION_PASTE_SHORTCUTS`, with built-in defaults for terminals and Emacs. See [Waybar configuration](https://github.com/edxeth/ai-dictation/blob/main/README.md#waybar-configuration).
 
 ### Added
+
+#### Cohere 2, Cohere 2 Nano and tstt backends
+Refs: `38594a1`
+
+Added three English backends: `cohere` (Cohere 2), `cohere-nano` (Cohere 2 Nano) and `tstt`. They come after Bark 3.0 Pro and before Willow in the model menu, the switch order and the desktop app. Saved selections of the other backends stay valid.
+
+- Cohere 2 and Cohere 2 Nano run on `transcribe-cpp`, now 0.6.0, with the clean transcript style. They use the NVIDIA GPU over Vulkan when its driver is loaded, else the Radeon GPU, else eight CPU threads; `--cpu` keeps them off the NVIDIA GPU. On an RTX 3060 Laptop the median for short clips was 137 ms (Cohere 2) and 106 ms (Nano). The first load downloads the pinned GGUF file, 0.5 to 2.4 GB. The weights are Apache-2.0. If a transcript is cut off, the text is still pasted, and the hotkey notification, the Waybar tooltip and the desktop history say so.
+- tstt runs NVIDIA's parakeet-tdt_ctc-110m on the CPU only and never opens the NVIDIA GPU. The first load downloads the pinned tstt v0.2.0 program and its 117 MB model, and checks their SHA256 at every load. The engine is MIT; the model is CC-BY-4.0 by NVIDIA. A run that takes over 20 seconds is stopped with an error that names the recording.
+- `doctor --backend cohere --check-model-cache` (or `cohere-nano`, `tstt`) shows the engine, its device and whether its files are cached. For these backends, doctor no longer warns that CUDA is unavailable.
+
+Copy the updated Waybar and Hyprland scripts to see the new models in the menu.
 
 #### Set the paste key for each app
 Refs: `afbf1b9`
