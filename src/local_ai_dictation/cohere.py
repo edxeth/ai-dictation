@@ -9,6 +9,7 @@ measurements are on branch prototype/cohere-tstt-bench.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,6 +18,11 @@ from local_ai_dictation.errors import MODEL_IMPORT_FAILED, ModelError
 
 # English, as for Whisper; "clean" drops fillers and repetitions.
 RUN_OPTIONS = {"language": "en", "transcript_style": "clean"}
+# Result metadata key and value when the NVIDIA GPU had too little free memory
+# and the model runs on the Radeon or the CPU instead.
+DEVICE_FALLBACK_KEY = "device_fallback"
+NVIDIA_OUT_OF_MEMORY = "nvidia-out-of-memory"
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -60,38 +66,81 @@ def _model_file(model: CohereModel, device: str) -> str:
     }[device]
 
 
+def _open(
+    transcribe_cpp: Any, model: CohereModel, device: str, native_device: Any
+) -> tuple[Any, Any]:
+    """Load ``model``'s file for ``device`` and open its session."""
+    native_model = transcribe_cpp.Model(
+        gguf.resolve_model_file(
+            model.repo_id, _model_file(model, device), model.revision
+        ),
+        device=native_device,
+    )
+    try:
+        session = (
+            native_model.session(n_threads=gguf.CPU_THREADS)
+            if device == "cpu"
+            else native_model.session()
+        )
+    except BaseException:
+        # Free the model's device memory before the caller tries elsewhere.
+        native_model.close()
+        raise
+    return native_model, session
+
+
+def _off_nvidia(devices: gguf.RuntimeDevices) -> tuple[str, Any]:
+    if devices.radeon is not None:
+        return "igpu", devices.radeon
+    return "cpu", gguf.cpu_device(devices)
+
+
 def load_engine(model: CohereModel, *, cpu: bool) -> gguf.GgufEngine:
     """Load ``model`` on the NVIDIA GPU, else the Radeon, else eight CPU threads.
 
     ``cpu`` keeps the model off the NVIDIA GPU, as the app's ``cpu`` setting
     does. The NVIDIA GPU is used only over Vulkan and only when its kernel
-    module is loaded.
+    module is loaded. When the NVIDIA GPU has too little free memory, the
+    model loads on the Radeon (else the CPU) and every result carries
+    ``DEVICE_FALLBACK_KEY``; any other load error fails.
     """
     try:
         with gguf.open_runtime(cpu=cpu) as (transcribe_cpp, devices):
-            if devices.nvidia is not None:
-                device, native_device = "dgpu", devices.nvidia
-            elif devices.radeon is not None:
-                device, native_device = "igpu", devices.radeon
+            result_metadata: dict[str, str] = {}
+            if devices.nvidia is None:
+                device, native_device = _off_nvidia(devices)
+                native_model, session = _open(
+                    transcribe_cpp, model, device, native_device
+                )
             else:
-                device, native_device = "cpu", gguf.cpu_device(devices)
-            native_model = transcribe_cpp.Model(
-                gguf.resolve_model_file(
-                    model.repo_id, _model_file(model, device), model.revision
-                ),
-                device=native_device,
-            )
-            session = (
-                native_model.session(n_threads=gguf.CPU_THREADS)
-                if device == "cpu"
-                else native_model.session()
-            )
+                try:
+                    device = "dgpu"
+                    native_model, session = _open(
+                        transcribe_cpp, model, device, devices.nvidia
+                    )
+                except transcribe_cpp.OutOfMemory as exc:
+                    # A failed load returns no handle to free; a failed session
+                    # closed its model in _open. The process keeps the NVIDIA
+                    # driver open; a backend switch restarts the bridge.
+                    device, native_device = _off_nvidia(devices)
+                    _LOGGER.warning(
+                        "%s did not fit in the NVIDIA GPU's free memory (%s); "
+                        "loading it on %s instead",
+                        model.name,
+                        exc,
+                        device,
+                    )
+                    result_metadata[DEVICE_FALLBACK_KEY] = NVIDIA_OUT_OF_MEMORY
+                    native_model, session = _open(
+                        transcribe_cpp, model, device, native_device
+                    )
             return gguf.GgufEngine(
                 native_model,
                 session,
                 device=device,
                 run_options=RUN_OPTIONS,
                 truncated_error=transcribe_cpp.OutputTruncated,
+                result_metadata=result_metadata,
             )
     except Exception as exc:
         raise ModelError(

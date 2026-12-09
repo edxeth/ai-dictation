@@ -32,6 +32,22 @@ class FakeOutputTruncated(RuntimeError):
         )
 
 
+class FakeTranscribeError(RuntimeError):
+    """Mirrors transcribe_cpp.TranscribeError: a message and a native status."""
+
+    def __init__(self, message: str, status: int = 0) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class FakeOutOfMemory(FakeTranscribeError):
+    """Mirrors transcribe_cpp.OutOfMemory (status 7)."""
+
+
+class FakeBackendError(FakeTranscribeError):
+    """Mirrors transcribe_cpp.BackendError, a load failure that is not memory."""
+
+
 class FakeSession:
     def __init__(self) -> None:
         self.inputs: list[np.ndarray] = []
@@ -51,15 +67,18 @@ class FakeSession:
 
 
 class FakeModel:
-    def __init__(self, path, *, device) -> None:
+    def __init__(self, path, *, device, fail_session: Exception | None = None) -> None:
         self.path = Path(path)
         self.device = device
         self.session_options: dict = {}
         self.session_handle = FakeSession()
+        self.fail_session = fail_session
         self.closed = False
 
     def session(self, **options):
         self.session_options = options
+        if self.fail_session is not None:
+            raise self.fail_session
         return self.session_handle
 
     def close(self) -> None:
@@ -74,10 +93,23 @@ class FakeTranscribeCpp:
     """Records the process environment each native entry point observed."""
 
     OutputTruncated = FakeOutputTruncated
+    OutOfMemory = FakeOutOfMemory
 
-    def __init__(self, devices, *, fail_load: Exception | None = None) -> None:
+    def __init__(
+        self,
+        devices,
+        *,
+        fail_load: Exception | None = None,
+        fail_load_on: dict[str, Exception] | None = None,
+        fail_session_on: dict[str, Exception] | None = None,
+    ) -> None:
         self.devices = devices
         self.fail_load = fail_load
+        # Keyed by device description: the load on that device raises, and,
+        # as in the binding, no Model object comes back.
+        self.fail_load_on = fail_load_on or {}
+        # Keyed by device description: the model loads, its session() raises.
+        self.fail_session_on = fail_session_on or {}
         self.environments: dict[str, dict[str, str | None]] = {}
         self.models: list[FakeModel] = []
 
@@ -92,7 +124,13 @@ class FakeTranscribeCpp:
         self.snapshot("model")
         if self.fail_load is not None:
             raise self.fail_load
-        model = FakeModel(path, device=device)
+        if device.description in self.fail_load_on:
+            raise self.fail_load_on[device.description]
+        model = FakeModel(
+            path,
+            device=device,
+            fail_session=self.fail_session_on.get(device.description),
+        )
         self.models.append(model)
         return model
 

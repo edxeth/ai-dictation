@@ -234,11 +234,18 @@ def classify(payload: dict[str, object] | None) -> tuple[str, str, str, str]:
     last_error = session.get("last_error")
     transcript = None
     cut_off = False
+    fallback_device = None
     last_transcript = session.get("last_transcript")
     if isinstance(last_transcript, dict):
         transcript = str(last_transcript.get("transcript") or "").strip() or None
         metadata = last_transcript.get("metadata")
-        cut_off = isinstance(metadata, dict) and bool(metadata.get("truncated"))
+        if isinstance(metadata, dict):
+            cut_off = bool(metadata.get("truncated"))
+            # Set by Cohere when the NVIDIA GPU was too full to load it.
+            if metadata.get("device_fallback") == "nvidia-out-of-memory":
+                fallback_device = (
+                    "Radeon" if last_transcript.get("device") == "igpu" else "CPU"
+                )
 
     if state == "recording":
         return (
@@ -281,6 +288,11 @@ def classify(payload: dict[str, object] | None) -> tuple[str, str, str, str]:
                 if cut_off
                 else ""
             )
+            if fallback_device is not None:
+                warning += (
+                    f"Ran on the {fallback_device}: the NVIDIA card did not have "
+                    "enough free memory.\n"
+                )
             tooltip = f"{running_text} ready\n{warning}Last transcript:\n{transcript}"
         return ("idle", module_text, f"{running_text} ready", tooltip)
     if preferred == "willow":

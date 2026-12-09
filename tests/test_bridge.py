@@ -395,6 +395,44 @@ def test_bridge_marks_willow_auth_failure_as_auth_required(monkeypatch):
     controller.shutdown()
 
 
+# Bug (2026-12-09): a load error read "MODEL_IMPORT_FAILED: MODEL_IMPORT_FAILED:
+# Could not load ...". Through the real model loader the code appears once,
+# and an inner code such as WILLOW_AUTH_REQUIRED is kept, not relabelled.
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        ("MODEL_IMPORT_FAILED", "Could not load Cohere Transcribe 2: out of memory"),
+        ("WILLOW_AUTH_REQUIRED", "Willow session required"),
+    ],
+)
+def test_bridge_load_error_names_its_code_once(monkeypatch, code, message):
+    dictation = importlib.import_module("local_ai_dictation.dictation")
+    monkeypatch.setattr(dictation, "spinner_animation", lambda *args, **kwargs: None)
+
+    def load_engine(config):
+        raise bridge_module.ModelError(code, message)
+
+    runtime = type("Runtime", (), {"load_engine": staticmethod(load_engine)})
+    controller = DictationBridgeController(
+        backend="cohere",
+        runtime_loader=lambda _backend, _debug: (
+            runtime,
+            object(),
+            _ClipboardSuccess(),
+            object(),
+        ),
+        transcript_timeout=1.0,
+    )
+    controller.start_model_warmup()
+    assert controller._warmup_thread is not None
+    controller._warmup_thread.join(timeout=2)
+    payload = controller.get_session_payload()
+    controller.shutdown()
+
+    assert payload["last_error"] == f"{code}: {message}"
+    assert payload["last_error_code"] == code
+
+
 def test_bridge_warmup_auth_failure_marks_health_auth_required():
     def model_loader(config, runtime_module, torch_module, *, status_stream=None):
         raise bridge_module.ModelError(

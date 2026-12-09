@@ -841,6 +841,9 @@ def _load_model(
                 use_cuda = False
             else:
                 raise ValueError(f"Unsupported backend: {config.backend}")
+    except ModelError:
+        # Already coded; wrapping it would repeat the code in its message.
+        raise
     except Exception as exc:
         raise ModelError(MODEL_IMPORT_FAILED, str(exc)) from exc
     finally:
@@ -904,6 +907,9 @@ def _transcribe_once(
             text=transcript_text, device=device, metadata=metadata
         )
         succeeded = True
+    except ModelError:
+        # Already coded; wrapping it would repeat the code in its message.
+        raise
     except Exception as exc:
         raise ModelError(MODEL_TRANSCRIBE_FAILED, str(exc)) from exc
     finally:

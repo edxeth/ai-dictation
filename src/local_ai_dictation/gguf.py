@@ -235,11 +235,14 @@ class GgufEngine:
         device: str,
         run_options: Mapping[str, str] | None = None,
         truncated_error: type[BaseException] | None = None,
+        result_metadata: Mapping[str, str] | None = None,
     ) -> None:
         self._model = model
         self._session = session
         self._device = device
         self._run_options = dict(run_options or {})
+        # Added to every result, e.g. why the engine is not on its first device.
+        self._result_metadata = dict(result_metadata or {})
         # transcribe_cpp.OutputTruncated; its partial text is kept.
         self._truncated_error = truncated_error
         # A transcribe.cpp session is not thread-safe; warmup and recording
@@ -277,11 +280,12 @@ class GgufEngine:
                 result, truncated = self._run(pcm, path)
             # Normal dictation silences stderr during inference, so the cut
             # travels in the result for the caller to report.
+            metadata = dict(self._result_metadata)
+            if truncated is not None:
+                metadata["truncated"] = truncated
             transcripts.append(
                 TranscriptionResult(
-                    text=result.text,
-                    device=self._device,
-                    metadata={} if truncated is None else {"truncated": truncated},
+                    text=result.text, device=self._device, metadata=metadata
                 )
             )
         return transcripts

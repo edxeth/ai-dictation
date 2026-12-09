@@ -152,6 +152,8 @@ downloaded on first use:
   is loaded, else on the Radeon GPU through Mesa's `vulkan-radeon`, else on
   eight CPU threads. `--cpu` keeps it off the NVIDIA GPU. Transcripts and
   `doctor` name these devices `dgpu`, `igpu`, and `cpu`.
+- If the NVIDIA GPU has too little free memory for the model, it loads on the
+  Radeon GPU (else the CPU) instead, and the Waybar tooltip says so.
 - While a bridge with a Cohere model runs on the NVIDIA GPU, it keeps the
   NVIDIA device open, as Kestrel on CUDA does, so the GPU stays awake.
   Switching backend with `--restart-bridge` (as the model menu, Waybar and
