@@ -13,14 +13,11 @@ All notable changes to AI Dictation are recorded here. Versions follow [Semantic
 ### Added
 
 #### Cohere 2, Cohere 2 Nano and tstt backends
-Refs: `38594a1`
+Refs: `38594a1`, `d478fb5`
 
-Added three English backends: `cohere` (Cohere 2), `cohere-nano` (Cohere 2 Nano) and `tstt`. They come after Bark 3.0 Pro and before Willow in the model menu, the switch order and the desktop app. Saved selections of the other backends stay valid.
+Added three English backends: `cohere` (Cohere 2), `cohere-nano` (Cohere 2 Nano) and `tstt`. They come after Bark 3.0 Pro in the model menu, the switch order and the desktop app, and saved selections of the other backends stay valid. Cohere 2 and Nano run on `transcribe-cpp`, now 0.6.0: on the NVIDIA GPU when it has enough free memory, else on the Radeon GPU, else on the CPU. The Waybar tooltip says when the NVIDIA GPU was too full. tstt runs on the CPU only and never opens the NVIDIA GPU. The first load downloads the pinned model files, 0.1 to 2.4 GB each; see the README for devices, speeds and licenses.
 
-- Cohere 2 and Cohere 2 Nano run on `transcribe-cpp`, now 0.6.0, with the clean transcript style. They use the NVIDIA GPU over Vulkan when its driver is loaded, else the Radeon GPU, else eight CPU threads; `--cpu` keeps them off the NVIDIA GPU. On an RTX 3060 Laptop the median for short clips was 137 ms (Cohere 2) and 106 ms (Nano). The first load downloads the pinned GGUF file, 0.5 to 2.4 GB. The weights are Apache-2.0. If a transcript is cut off, the text is still pasted, and the hotkey notification, the Waybar tooltip and the desktop history say so.
-- When the NVIDIA GPU has too little free memory for Cohere 2 or Nano, the model loads on the Radeon GPU (else the CPU) instead of failing, and the Waybar tooltip says so. Other load errors still fail, and their error code now appears once instead of twice.
-- tstt runs NVIDIA's parakeet-tdt_ctc-110m on the CPU only and never opens the NVIDIA GPU. The first load downloads the pinned tstt v0.2.0 program and its 117 MB model, and checks their SHA256 at every load. The engine is MIT; the model is CC-BY-4.0 by NVIDIA. A run that takes over 20 seconds is stopped with an error that names the recording.
-- `doctor --backend cohere --check-model-cache` (or `cohere-nano`, `tstt`) shows the engine, its device and whether its files are cached. For these backends, doctor no longer warns that CUDA is unavailable.
+If Cohere cuts a transcript off, the text is still pasted, and the hotkey notification, the Waybar tooltip and the desktop history say so. `doctor --backend cohere --check-model-cache` (or `cohere-nano`, `tstt`) shows the planned device and whether the files are cached.
 
 Copy the updated Waybar and Hyprland scripts to see the new models in the menu.
 
@@ -39,6 +36,11 @@ Added an optional WirePlumber rule, `integrations/wireplumber/50-local-ai-dictat
 This needs WirePlumber 0.5.19 or later, plus `pw-mon` and `setpriv`. Install the rule as the README describes, then restart WirePlumber and the bridge. A microphone that is already asleep when the bridge starts still wakes up once, on the first recording.
 
 ### Fixed
+
+- Fixed a dictation that outlasted the bridge's 30-second stop wait being pasted later, after the hotkey had already reported that the recording was stopped. The bridge now drops such a late result, and the hotkey waits 40 seconds so it reports the bridge's own answer; copy the updated `local-ai-dictation-toggle.sh` to apply that part (`38594a1`).
+- Fixed a failed transcription leaving its recording behind in a temporary file. The bridge now deletes it (`38594a1`).
+- Fixed JSON transcripts and the bridge history leaving out the device that produced the text (`38594a1`).
+- Fixed error messages that repeated their code, such as `MODEL_IMPORT_FAILED: MODEL_IMPORT_FAILED: ...` (`d478fb5`).
 
 #### Auto-paste works in terminals and Emacs
 Refs: `5724997`, `afbf1b9`
