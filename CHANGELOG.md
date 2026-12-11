@@ -2,34 +2,34 @@
 
 All notable changes to AI Dictation are recorded here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.5.0] - 2026-12-11
 
 ### New Features
 
-- **Faster recording start**: recording begins about 50 ms after Super+R instead of 155-250 ms, so your first words are no longer cut. See [Arch Linux + Hyprland + Waybar](https://github.com/edxeth/ai-dictation/blob/main/README.md#arch-linux--hyprland--waybar).
-- **Three new local models**: Cohere 2 and Cohere 2 Nano on the NVIDIA or Radeon GPU, and tstt on the CPU. See [Cohere 2 and Cohere 2 Nano](https://github.com/edxeth/ai-dictation/blob/main/README.md#cohere-2-and-cohere-2-nano) and [tstt](https://github.com/edxeth/ai-dictation/blob/main/README.md#tstt).
-- **Per-app paste keys**: set the auto-paste key for each app with `LOCAL_AI_DICTATION_PASTE_SHORTCUTS`, with built-in defaults for terminals and Emacs. See [Waybar configuration](https://github.com/edxeth/ai-dictation/blob/main/README.md#waybar-configuration).
+- **Faster recording start**: recording begins about 50 ms after Super+R instead of 155-250 ms, so your first words are no longer cut. See [Arch Linux + Hyprland + Waybar](https://github.com/edxeth/ai-dictation/blob/v1.5.0/README.md#arch-linux--hyprland--waybar).
+- **Three new local models**: Cohere 2 and Cohere 2 Nano on the NVIDIA or Radeon GPU, and tstt on the CPU. See [Cohere 2 and Cohere 2 Nano](https://github.com/edxeth/ai-dictation/blob/v1.5.0/README.md#cohere-2-and-cohere-2-nano) and [tstt](https://github.com/edxeth/ai-dictation/blob/v1.5.0/README.md#tstt).
+- **Per-app paste keys**: set the auto-paste key for each app with `LOCAL_AI_DICTATION_PASTE_SHORTCUTS`, with built-in defaults for terminals and Emacs. See [Waybar configuration](https://github.com/edxeth/ai-dictation/blob/v1.5.0/README.md#waybar-configuration).
 
 ### Added
 
 #### Cohere 2, Cohere 2 Nano and tstt backends
-Refs: `38594a1`, `d478fb5`
+Refs: `25009d9`, `b4823f6`
 
 Added three English backends: `cohere` (Cohere 2), `cohere-nano` (Cohere 2 Nano) and `tstt`. They come after Bark 3.0 Pro in the model menu, the switch order and the desktop app, and saved selections of the other backends stay valid. Cohere 2 and Nano run on `transcribe-cpp`, now 0.6.0: on the NVIDIA GPU when it has enough free memory, else on the Radeon GPU, else on the CPU. The Waybar tooltip says when the NVIDIA GPU was too full. tstt runs on the CPU only and never opens the NVIDIA GPU. The first load downloads the pinned model files, 0.1 to 2.4 GB each; see the README for devices, speeds and licenses.
 
 If Cohere cuts a transcript off, the text is still pasted, and the hotkey notification, the Waybar tooltip and the desktop history say so. `doctor --backend cohere --check-model-cache` (or `cohere-nano`, `tstt`) shows the planned device and whether the files are cached.
 
-Copy the updated Waybar and Hyprland scripts to see the new models in the menu.
+Reinstall the dependencies to get `transcribe-cpp` 0.6.0, and copy the updated Waybar and Hyprland scripts to see the new models in the menu.
 
 #### Set the paste key for each app
-Refs: `afbf1b9`
+Refs: `2bdda06`
 
 Added `LOCAL_AI_DICTATION_PASTE_SHORTCUTS`, which sets the auto-paste key for an app by its Hyprland window class. It takes comma-separated `CLASS=MODS+KEY` entries, for example `telega-*=SHIFT+Insert`. Classes match without regard to case, a trailing `*` matches every class with that prefix, and your entries override the built-in defaults.
 
 Set the variable in the environment of both the bridge and the bar. An invalid entry stops the bridge with an error that names the entry, instead of pasting with a wrong key.
 
 #### Keep the microphone ready for dictation
-Refs: `25b7de7`
+Refs: `268588c`
 
 Added an optional WirePlumber rule, `integrations/wireplumber/50-local-ai-dictation-fast-capture.conf`, which keeps ALSA microphones awake while the bridge runs. PipeWire normally puts an idle microphone to sleep after 5 seconds, and waking it delayed the start of each recording by 60-120 ms. With the rule, the microphone stays idle: the device stays open, but no stream runs and no audio is read. When the bridge stops, the normal sleep timeout applies again.
 
@@ -37,20 +37,20 @@ This needs WirePlumber 0.5.19 or later, plus `pw-mon` and `setpriv`. Install the
 
 ### Fixed
 
-- Fixed a dictation that outlasted the bridge's 30-second stop wait being pasted later, after the hotkey had already reported that the recording was stopped. The bridge now drops such a late result, and the hotkey waits 40 seconds so it reports the bridge's own answer; copy the updated `local-ai-dictation-toggle.sh` to apply that part (`38594a1`).
-- Fixed a failed transcription leaving its recording behind in a temporary file. The bridge now deletes it (`38594a1`).
-- Fixed JSON transcripts and the bridge history leaving out the device that produced the text (`38594a1`).
-- Fixed error messages that repeated their code, such as `MODEL_IMPORT_FAILED: MODEL_IMPORT_FAILED: ...` (`d478fb5`).
+- Fixed a dictation that outlasted the bridge's 30-second stop wait being pasted later, after the hotkey had already reported that the recording was stopped. The bridge now drops such a late result, and the hotkey waits 40 seconds so it reports the bridge's own answer; copy the updated `local-ai-dictation-toggle.sh` to apply that part (`25009d9`).
+- Fixed a failed transcription leaving its recording behind in a temporary file. The bridge now deletes it (`25009d9`).
+- Fixed JSON transcripts and the bridge history leaving out the device that produced the text (`25009d9`).
+- Fixed error messages that repeated their code, such as `MODEL_IMPORT_FAILED: MODEL_IMPORT_FAILED: ...` (`b4823f6`).
 
 #### Auto-paste works in terminals and Emacs
-Refs: `5724997`, `afbf1b9`
+Refs: `8af6927`, `2bdda06`
 
 Fixed auto-paste in apps that do not paste text with Ctrl+V. The bridge sent Ctrl+V to every app except Ghostty. In herdr, Ctrl+V pastes only images, and in Emacs it scrolls the page. The transcript reached the clipboard, but nothing appeared in the app.
 
 The bridge and the Waybar fallback now send Ctrl+Shift+V to Ghostty, herdr, kitty, Alacritty, foot, WezTerm, Konsole, GNOME Terminal and Ptyxis, and Shift+Insert to Emacs. Other apps still get Ctrl+V. Restart the bridge and copy the updated Waybar script to apply the fix.
 
 #### Speech right after the hotkey is recorded
-Refs: `25b7de7`
+Refs: `268588c`
 
 Fixed lost first words when speech starts right after the hotkey. Recording began 155-250 ms after the key press, so words spoken within that time were missing from the transcript. With the WirePlumber rule above, recording now begins about 50 ms after the press.
 
@@ -252,6 +252,7 @@ Local models run a warmup inference before they accept recordings. Hyprland past
 - Fixed sessions under WSLg failing with a misleading PortAudio "no default output device" error. The bridge now retries with a concrete input device (`5bcb3cf`).
 - Fixed Linux capture losing the last words before stop, and recording cues playing twice (`b452ff0`).
 
+[1.5.0]: https://github.com/edxeth/ai-dictation/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/edxeth/ai-dictation/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/edxeth/ai-dictation/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/edxeth/ai-dictation/compare/v1.2.0...v1.2.1
