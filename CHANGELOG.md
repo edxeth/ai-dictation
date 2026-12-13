@@ -2,6 +2,19 @@
 
 All notable changes to AI Dictation are recorded here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+#### Recording cues and clipped words on Linux
+Refs: `a524185`
+
+The recording indicator and start sound could tell you to speak before the microphone was ready. They now wait for the first audio samples. Pressing `Super+R` again before then cancels the recording without sending late audio to Willow.
+
+To avoid cutting off your last word, the default Linux recorder now captures about 150 ms after you press stop, extending to 600 ms if it detects speech. Willow receives that extra audio too.
+
+Restart the bridge and copy the updated `integrations/waybar/local-ai-dictation-status.py` to your bar’s scripts directory to get the new cue timing.
+
 ## [1.5.0] - 2026-12-11
 
 ### New Features
