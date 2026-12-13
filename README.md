@@ -521,7 +521,12 @@ Add `custom/local_ai_dictation` to a Waybar module list. Example styling:
 
 Behavior:
 
-- Left click or `Super+R`: start/stop recording.
+- Left click or `Super+R`: start/stop recording. Wait for the recording
+  color or start sound before speaking. They signal the first microphone
+  samples, not the keypress. No audio from before the keypress is buffered.
+- On manual stop, the default Linux recorder keeps about 150 ms more audio
+  and can extend that to 600 ms if it detects speech. This includes audio
+  sent to Willow. Stopping before the mic is ready cancels the recording.
 - Right click: the picker shows a menu of all backends and marks the current
   backend. If you select a different backend, the app saves it and restarts
   the bridge one time. Only the selected model loads. If you press Escape or

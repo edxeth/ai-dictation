@@ -334,10 +334,7 @@ if isinstance(payload, dict):
             transcript_text = str(last_transcript.get("transcript") or "").strip()
 
 if previous_state != state:
-    if state in {"starting", "recording"} and previous_state not in {
-        "starting",
-        "recording",
-    }:
+    if state == "recording":
         play_cue(START_CUE)
     elif state == "idle" and previous_state in {
         "starting",

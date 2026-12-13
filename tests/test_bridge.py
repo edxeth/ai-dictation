@@ -164,6 +164,38 @@ def test_bridge_start_rejects_double_start():
         controller.shutdown()
 
 
+def test_bridge_waits_for_microphone_data_before_reporting_recording():
+    opening = threading.Event()
+    ready = threading.Event()
+
+    def delayed_recorder(*args, **kwargs):
+        opening.set()
+        assert ready.wait(timeout=2)
+        return _recorder(*args, **kwargs)
+
+    controller = DictationBridgeController(
+        backend="tstt",
+        runtime_loader=_runtime_loader,
+        model_loader=_make_model_loader(),
+        recorder=delayed_recorder,
+        transcriber=_transcriber,
+        clipboard=False,
+    )
+    for _ in range(2):
+        opening.clear()
+        ready.clear()
+        controller.start_session()
+        try:
+            assert opening.wait(timeout=1)
+            session = controller.get_session_payload()
+            assert session["state"] == "starting"
+            assert session["recording_started_at"] is None
+        finally:
+            ready.set()
+        _wait_for_state(controller, "recording")
+        controller.stop_session()
+
+
 def test_bridge_stop_during_model_load_cancels_cleanly():
     controller = DictationBridgeController(
         runtime_loader=_runtime_loader,
@@ -181,6 +213,44 @@ def test_bridge_stop_during_model_load_cancels_cleanly():
     assert stopped["last_transcript"]["metadata"]["cancelled_before_recording"] is True
 
     controller.shutdown()
+
+
+def test_stop_before_microphone_ready_discards_late_audio():
+    opening = threading.Event()
+    cancelled = threading.Event()
+    sent = []
+
+    class Model:
+        def start_streaming(self):
+            return self
+
+        def send_audio(self, data):
+            sent.append(data)
+
+        def cancel(self):
+            cancelled.set()
+
+    def recorder(*args, stop_requested, status_stream, on_audio_chunk, **kwargs):
+        opening.set()
+        assert cancelled.wait(timeout=1)
+        assert stop_requested()
+        status_stream.write("🎤 Recording...\n")
+        on_audio_chunk(b"late")
+        return b"late"
+
+    controller = DictationBridgeController(
+        backend="willow",
+        runtime_loader=_runtime_loader,
+        model_loader=lambda *args, **kwargs: (Model(), False, 0.0, 0.0),
+        recorder=recorder,
+    )
+    controller.start_session()
+    assert opening.wait(timeout=1)
+    result = controller.stop_session()
+    assert sent == []
+    assert result["state"] == "idle"
+    assert result["recording_started_at"] is None
+    assert result["last_transcript"]["metadata"]["cancelled_before_recording"]
 
 
 def test_bridge_stop_while_willow_handshake_pending_cancels_cleanly():

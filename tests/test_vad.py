@@ -4,6 +4,7 @@ import importlib
 import io
 import signal
 import sys
+import threading
 import time
 from itertools import repeat
 from pathlib import Path
@@ -366,6 +367,65 @@ def test_resolve_input_sample_rate_prefers_pipewire_default_rate_on_linux(monkey
     assert sample_rate == 44100
 
 
+def test_device_read_error_ends_capture_instead_of_retrying_forever(monkeypatch):
+    class BrokenStream(_FakeStream):
+        def read(self, *args, **kwargs):
+            raise OSError("device disconnected")
+
+    stream = BrokenStream([])
+    monkeypatch.setattr(dictation_module.shutil, "which", lambda name: None)
+    with pytest.raises(OSError, match="device disconnected"):
+        dictation_module.record_audio_interruptible(
+            DictationConfig(clipboard=False),
+            _FakePyAudioModule(stream),
+            stop_requested=_ManualStopAfter(1),
+        )
+    assert stream.close_called
+
+
+@pytest.mark.parametrize("speech_ms", [0, 300, 900])
+def test_manual_stop_keeps_a_finishing_word_but_bounds_extra_capture(
+    monkeypatch, speech_ms
+):
+    now = 0
+    status = io.StringIO()
+
+    first_read = []
+
+    class TimedStream(_FakeStream):
+        def read(self, *args, **kwargs):
+            nonlocal now
+            if now == 0:
+                first_read.append(status.getvalue())
+            now += 30
+            return SPEECH_FRAME if now <= speech_ms + 30 else SILENCE_FRAME
+
+    monkeypatch.setattr(
+        audio_module, "build_vad_backend", lambda mode: _FakeVadBackend({SPEECH_FRAME})
+    )
+    monkeypatch.setattr(dictation_module.shutil, "which", lambda name: None)
+    monkeypatch.setattr(dictation_module.time, "monotonic", lambda: now / 1000)
+    streamed = []
+    audio = dictation_module.record_audio_interruptible(
+        DictationConfig(clipboard=False),
+        _FakePyAudioModule(TimedStream([])),
+        stop_requested=lambda: now >= 30,
+        status_stream=status,
+        on_audio_chunk=streamed.append,
+    )
+    assert "Recording" in status.getvalue()
+    assert audio == b"".join(streamed)
+    assert first_read == [""]
+    assert audio.startswith(SPEECH_FRAME * (1 + min(speech_ms, 600) // 30))
+    extra_ms = now - 30
+    if speech_ms == 0:
+        assert 120 <= extra_ms < 200
+    elif speech_ms == 300:
+        assert 300 < extra_ms < 600
+    else:
+        assert 600 <= extra_ms < 650
+
+
 def test_parec_manual_stop_only_drains_one_capture_buffer(monkeypatch):
     dictation_module._shutdown_event.clear()
     clock = {"now": 0.0}
@@ -715,10 +775,89 @@ class _StreamingCaptureProcess:
         return 0
 
 
+def test_capture_ignores_pcm_written_during_process_shutdown(monkeypatch):
+    process = _StreamingCaptureProcess(b"")
+    signalled = threading.Event()
+    ready = threading.Event()
+    streamed = []
+
+    class LateOutput(io.BytesIO):
+        def read(self, size):
+            if not ready.is_set():
+                ready.set()
+                return b"good"
+            if not self.tell():
+                assert signalled.wait(timeout=2)
+            return super().read(size)
+
+    process.stdout = LateOutput(b"late")
+    monkeypatch.setattr(process, "send_signal", lambda _sig: signalled.set())
+    monkeypatch.setattr(
+        dictation_module.subprocess, "Popen", lambda *args, **kwargs: process
+    )
+    result = dictation_module._record_audio_from_process(
+        ["pw-record"],
+        capture_sample_rate=16000,
+        capture_channels=1,
+        sample_rate=16000,
+        stop_requested=ready.is_set,
+        on_audio_chunk=streamed.append,
+    )
+    assert result == b"good"
+    assert b"".join(streamed) == result
+
+
+def test_tiny_pipe_reads_fit_ten_seconds_in_pending_willow_queue(monkeypatch):
+    from local_ai_dictation.willow import WillowStreamingSession
+
+    release = threading.Event()
+    done = threading.Event()
+    pcm = bytes(range(256)) * 1250
+    streamed = []
+
+    class Engine:
+        def _ensure_fresh_session(self):
+            release.wait(timeout=4)
+            raise RuntimeError("offline test")
+
+    class TinyReads(io.BytesIO):
+        def read(self, size):
+            data = super().read(171)
+            if not data:
+                done.set()
+            return data
+
+    process = _StreamingCaptureProcess(b"")
+    process.stdout = TinyReads(pcm)
+    monkeypatch.setattr(
+        dictation_module.subprocess, "Popen", lambda *args, **kwargs: process
+    )
+    session = WillowStreamingSession(Engine())
+
+    def send(data):
+        session.send_audio(data)
+        streamed.append(data)
+
+    try:
+        result = dictation_module._record_audio_from_process(
+            ["pw-record"],
+            capture_sample_rate=16000,
+            capture_channels=1,
+            sample_rate=16000,
+            stop_requested=done.is_set,
+            on_audio_chunk=send,
+        )
+        assert result == pcm == b"".join(streamed)
+    finally:
+        release.set()
+        session.cancel()
+
+
 # Requirement: speech that starts right after the hotkey is captured, so the
 # bridge records through native PipeWire at the model rate, with no format
 # lookup (pactl) before the stream starts.
-def test_recording_prefers_native_pipewire_capture_at_model_rate(monkeypatch):
+@pytest.mark.parametrize("stdbuf", [None, "/usr/bin/stdbuf"])
+def test_recording_prefers_native_pipewire_capture_at_model_rate(monkeypatch, stdbuf):
     dictation_module._shutdown_event.clear()
     pcm = b"\x01\x00" * 512
     commands: list[list[str]] = []
@@ -735,7 +874,8 @@ def test_recording_prefers_native_pipewire_capture_at_model_rate(monkeypatch):
         return (48000, 2)
 
     monkeypatch.setattr(
-        "local_ai_dictation.dictation.shutil.which", lambda name: f"/usr/bin/{name}"
+        "local_ai_dictation.dictation.shutil.which",
+        lambda name: stdbuf if name == "stdbuf" else f"/usr/bin/{name}",
     )
     monkeypatch.setattr("local_ai_dictation.dictation.subprocess.Popen", popen)
     monkeypatch.setattr(
@@ -756,6 +896,9 @@ def test_recording_prefers_native_pipewire_capture_at_model_rate(monkeypatch):
     assert pactl_lookups == []
     assert len(commands) == 1
     command = commands[0]
+    if stdbuf:
+        assert command[:2] == [stdbuf, "-o0"]
+        command = command[2:]
     assert command[0] == "/usr/bin/pw-record"
     assert "--raw" in command
     assert command[command.index("--rate") + 1] == "16000"
@@ -777,7 +920,8 @@ def test_recording_falls_back_to_parec_when_pw_record_exits_before_audio(monkeyp
         return _StreamingCaptureProcess(pcm)
 
     monkeypatch.setattr(
-        "local_ai_dictation.dictation.shutil.which", lambda name: f"/usr/bin/{name}"
+        "local_ai_dictation.dictation.shutil.which",
+        lambda name: f"/usr/bin/{name}" if name in {"pw-record", "parec"} else None,
     )
     monkeypatch.setattr("local_ai_dictation.dictation.subprocess.Popen", popen)
     monkeypatch.setattr(
@@ -826,7 +970,8 @@ def test_recording_does_not_fall_back_after_stop_was_requested(monkeypatch):
         return _ExitedCaptureProcess(1)
 
     monkeypatch.setattr(
-        "local_ai_dictation.dictation.shutil.which", lambda name: f"/usr/bin/{name}"
+        "local_ai_dictation.dictation.shutil.which",
+        lambda name: f"/usr/bin/{name}" if name in {"pw-record", "parec"} else None,
     )
     monkeypatch.setattr("local_ai_dictation.dictation.subprocess.Popen", popen)
     monkeypatch.setattr(
@@ -856,7 +1001,8 @@ def test_recording_reports_capture_command_that_dies_after_audio(monkeypatch):
         return _PcmThenExitProcess(b"\x01\x00" * 512, 3)
 
     monkeypatch.setattr(
-        "local_ai_dictation.dictation.shutil.which", lambda name: f"/usr/bin/{name}"
+        "local_ai_dictation.dictation.shutil.which",
+        lambda name: f"/usr/bin/{name}" if name in {"pw-record", "parec"} else None,
     )
     monkeypatch.setattr("local_ai_dictation.dictation.subprocess.Popen", popen)
 
@@ -887,7 +1033,8 @@ def test_fallback_does_not_open_device_when_stop_arrives_during_probe(monkeypatc
         return (16000, 1)
 
     monkeypatch.setattr(
-        "local_ai_dictation.dictation.shutil.which", lambda name: f"/usr/bin/{name}"
+        "local_ai_dictation.dictation.shutil.which",
+        lambda name: f"/usr/bin/{name}" if name in {"pw-record", "parec"} else None,
     )
     monkeypatch.setattr("local_ai_dictation.dictation.subprocess.Popen", popen)
     monkeypatch.setattr(

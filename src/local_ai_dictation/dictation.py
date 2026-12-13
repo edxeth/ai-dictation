@@ -27,7 +27,6 @@ from local_ai_dictation.audio import (
     VAD_SAMPLE_RATE,
     Pcm16StreamConverter,
     build_vad_backend,
-    downmix_pcm16_to_mono,
     fallback_input_device_id,
     has_probable_speech,
     list_input_devices,
@@ -372,11 +371,40 @@ def _looks_like_missing_default_output_device(exc: Exception) -> bool:
     return "no default output device" in lowered or "default output device" in lowered
 
 
-STOP_CAPTURE_DRAIN_SECONDS = 0.05
+STOP_CAPTURE_DRAIN_SECONDS = 0.15
+MAX_CAPTURE_TAIL_SECONDS = 0.6
 PAREC_LATENCY_MSEC = 40
 PAREC_PROCESS_TIME_MSEC = 20
 PW_RECORD_LATENCY = "10ms"
 PCM_STREAM_CHUNK_SAMPLES = 512
+
+
+class _CaptureTail:
+    """Check only new mono audio after manual stop, never the full recording."""
+
+    def __init__(self, chunks: list[bytes], sample_rate: int):
+        self.chunks = chunks
+        self.sample_rate = sample_rate
+        self.start = len(chunks)
+        now = time.monotonic()
+        self.check_at = now + STOP_CAPTURE_DRAIN_SECONDS
+        self.limit = now + MAX_CAPTURE_TAIL_SECONDS
+
+    def finished(self) -> bool:
+        now = time.monotonic()
+        if now >= self.limit:
+            return True
+        if now < self.check_at:
+            return False
+        # A fresh 150 ms window lets a word span the stop press without
+        # keeping the mic open indefinitely in a noisy room.
+        window = b"".join(self.chunks[self.start :])[
+            -int(self.sample_rate * 0.15) * 2 :
+        ]
+        if not has_probable_speech(window, self.sample_rate, min_voiced_ms=30):
+            return True
+        self.check_at = now + 0.06
+        return False
 
 
 class CaptureStartError(RuntimeError):
@@ -420,14 +448,10 @@ def _record_audio_from_process(
 ) -> bytes | None:
     """Read raw PCM16 from a capture command until a stop is requested.
 
-    After the stop request the loop keeps reading for STOP_CAPTURE_DRAIN_SECONDS
-    so that audio already in the capture pipeline is kept, then interrupts the
-    command.
+    Drain queued audio and allow a bounded extension for a final word.
     """
-    stream_converter = (
-        Pcm16StreamConverter(capture_sample_rate, capture_channels, sample_rate)
-        if on_audio_chunk is not None
-        else None
+    stream_converter = Pcm16StreamConverter(
+        capture_sample_rate, capture_channels, sample_rate
     )
 
     # A fallback that would open the device after the stop press would record
@@ -438,6 +462,8 @@ def _record_audio_from_process(
         command,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        # A buffered read waits for 4096 bytes (128 ms at 16 kHz mono).
+        bufsize=0,
     )
     if process.stdout is None:
         process.kill()
@@ -446,42 +472,57 @@ def _record_audio_from_process(
 
     chunks: list[bytes] = []
     reader_errors: list[Exception] = []
+    tail: _CaptureTail | None = None
+    closed = threading.Event()
 
     def _reader() -> None:
-        while True:
-            data = process.stdout.read(4096)
-            if not data:
-                return
-            chunks.append(data)
-            if on_audio_chunk is not None and stream_converter is not None:
-                try:
-                    converted = stream_converter.convert(data)
-                    if converted:
-                        on_audio_chunk(converted)
-                except Exception as exc:
-                    reader_errors.append(exc)
-                    return
+        pending = bytearray()
+        try:
+            while data := process.stdout.read(4096):
+                if closed.is_set() or (
+                    tail is not None and time.monotonic() >= tail.limit
+                ):
+                    break
+                converted = stream_converter.convert(data)
+                if not converted:
+                    continue
+                if not chunks:
+                    print("🎤 Recording...", file=status_stream, flush=True)
+                chunks.append(converted)
+                if on_audio_chunk is not None:
+                    # Send the first samples immediately. Batch subsequent
+                    # short pipe reads so a pending Willow handshake has the
+                    # same queue headroom as the 512-sample PyAudio path.
+                    pending.extend(converted)
+                    if len(chunks) == 1 or len(pending) >= PCM_STREAM_CHUNK_SAMPLES * 2:
+                        on_audio_chunk(bytes(pending))
+                        pending.clear()
+            if pending and on_audio_chunk is not None:
+                on_audio_chunk(bytes(pending))
+        except Exception as exc:
+            reader_errors.append(exc)
 
     reader_thread = threading.Thread(target=_reader, daemon=True)
     reader_thread.start()
-    print("🎤 Recording...", file=status_stream, flush=True)
 
-    stop_deadline: float | None = None
     exit_status: int | None = None
     try:
         while not _shutdown_event.is_set():
             if reader_errors:
                 break
-            if stop_requested():
-                if stop_deadline is None:
-                    stop_deadline = time.monotonic() + STOP_CAPTURE_DRAIN_SECONDS
-                elif time.monotonic() >= stop_deadline:
-                    break
+            if tail is None and stop_requested():
+                tail = _CaptureTail(chunks, sample_rate)
+            elif tail is not None and tail.finished():
+                break
             exit_status = process.poll()
             if exit_status is not None:
                 break
             time.sleep(0.01)
     finally:
+        # A child can keep writing while we wait for SIGINT or SIGTERM.
+        # Only data already accepted by the reader belongs to this session.
+        if tail is not None or _shutdown_event.is_set():
+            closed.set()
         if process.poll() is None:
             process.send_signal(signal.SIGINT)
             try:
@@ -506,15 +547,8 @@ def _record_audio_from_process(
         raise CaptureInterruptedError(
             f"{command[0]} exited with status {exit_status} during the recording"
         )
-    if stream_converter is not None:
-        stream_converter.finish()
-    audio_data = b"".join(chunks)
-    if not audio_data:
-        return None
-    audio_data = downmix_pcm16_to_mono(audio_data, capture_channels)
-    if capture_sample_rate != sample_rate:
-        audio_data = resample_pcm16_mono(audio_data, capture_sample_rate, sample_rate)
-    return audio_data or None
+    stream_converter.finish()
+    return b"".join(chunks) or None
 
 
 def _record_audio_with_pw_record(
@@ -534,8 +568,13 @@ def _record_audio_with_pw_record(
     pw_record_path = shutil.which("pw-record")
     if pw_record_path is None:
         raise RuntimeError("pw-record is unavailable")
+    # Even with an unbuffered Python pipe, pw-record's own stdio can
+    # hold 4096 bytes before the first write (128 ms at 16 kHz).
+    stdbuf = shutil.which("stdbuf")
+    prefix = [stdbuf, "-o0"] if stdbuf else []
     return _record_audio_from_process(
         [
+            *prefix,
             pw_record_path,
             "--raw",
             "--format",
@@ -725,7 +764,15 @@ def record_audio_interruptible(
                 return None
 
     audio_data: bytes | None = None
-    print("🎤 Recording...", file=status_stream, flush=True)
+    ready = False
+
+    def receive(data: bytes) -> None:
+        nonlocal ready
+        if not ready:
+            print("🎤 Recording...", file=status_stream, flush=True)
+            ready = True
+        if on_audio_chunk is not None:
+            on_audio_chunk(data)
 
     if stop_requested is None:
 
@@ -753,37 +800,28 @@ def record_audio_interruptible(
                     max_silence_ms=config.max_silence_ms,
                     sample_rate=sample_rate,
                     frame_samples=VAD_FRAME_SAMPLES,
-                    on_audio_chunk=on_audio_chunk,
+                    on_audio_chunk=receive,
                 )
             else:
                 frames: list[bytes] = []
-                stop_deadline: float | None = None
+                tail: _CaptureTail | None = None
                 rate_converter = (
                     Pcm16StreamConverter(device_sample_rate, 1, sample_rate)
                     if device_sample_rate != sample_rate
                     else None
                 )
                 while not _shutdown_event.is_set():
-                    if stop_requested():
-                        if stop_deadline is None:
-                            stop_deadline = (
-                                time.monotonic() + STOP_CAPTURE_DRAIN_SECONDS
-                            )
-                        elif time.monotonic() >= stop_deadline:
-                            break
-                    try:
-                        data = stream.read(
-                            frames_per_buffer, exception_on_overflow=False
-                        )
-                    except Exception:
-                        continue
+                    if tail is None and stop_requested():
+                        tail = _CaptureTail(frames, sample_rate)
+                    elif tail is not None and tail.finished():
+                        break
+                    data = stream.read(frames_per_buffer, exception_on_overflow=False)
                     if rate_converter is not None:
                         data = rate_converter.convert(data)
-                        if not data:
-                            continue
+                    if not data:
+                        continue
                     frames.append(data)
-                    if on_audio_chunk is not None:
-                        on_audio_chunk(data)
+                    receive(data)
                 audio_data = b"".join(frames)
         finally:
             stream.stop_stream()

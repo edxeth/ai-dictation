@@ -394,17 +394,25 @@ class DictationBridgeController:
         with self._lock:
             if not text:
                 return
-            if self._stderr_tail and self._stderr_tail[-1] == text:
+            if (
+                text != "🎤 Recording..."
+                and self._stderr_tail
+                and self._stderr_tail[-1] == text
+            ):
                 return
             self._stderr_tail.append(text)
             should_echo = True
             if len(self._stderr_tail) > self._stderr_tail_limit:
                 self._stderr_tail = self._stderr_tail[-self._stderr_tail_limit :]
-            if text == "🎤 Recording...":
+            if (
+                text == "🎤 Recording..."
+                and self._state == "starting"
+                and self._session_live_locked()
+                and not self._stop_requested.is_set()
+            ):
                 self._recording_started_at = time.time()
-                if self._state == "starting" and self._session_live_locked():
-                    self._state = "recording"
-                    should_notify = True
+                self._state = "recording"
+                should_notify = True
         if should_echo:
             print(text, file=sys.stdout, flush=True)
         if should_notify:
@@ -655,6 +663,12 @@ class DictationBridgeController:
             )
         )
 
+    def _stopped_before_ready(self) -> bool:
+        # The first sample and a second keypress can race. Whichever wins
+        # under the lock decides whether the recording may be delivered.
+        with self._lock:
+            return self._stop_requested.is_set() and self._recording_started_at is None
+
     def _session_worker(self) -> None:
         config = self._config()
         temp_path: str | None = None
@@ -691,7 +705,11 @@ class DictationBridgeController:
                 # background (Willow's TLS + protocol handshake, Whisper's
                 # warmup), so capture must never block on wait_ready(). Blocking
                 # here is what previously dropped the first ~2s of speech.
-                on_audio_chunk = streaming_session.send_audio
+                send_audio = streaming_session.send_audio
+
+                def on_audio_chunk(data: bytes) -> None:
+                    if not self._stopped_before_ready():
+                        send_audio(data)
             else:
                 capture_sample_rate = capture_sample_rate_for(
                     config, self._pyaudio_module
@@ -704,9 +722,7 @@ class DictationBridgeController:
                 self._complete_cancelled_before_recording()
                 return
 
-            if not self._set_session_state_unless_abandoned("recording"):
-                return
-
+            # The recorder announces readiness when it receives real samples.
             session_ended = getattr(streaming_session, "ended_while_streaming", None)
 
             def capture_stop_requested() -> bool:
@@ -736,7 +752,7 @@ class DictationBridgeController:
                 self._set_session_stopped_unless_abandoned()
                 return
 
-            if not audio_data:
+            if not audio_data or self._stopped_before_ready():
                 self._complete_cancelled_before_recording()
                 return
 
@@ -1024,20 +1040,18 @@ class DictationBridgeController:
         return payload
 
     def stop_session(self) -> dict[str, Any]:
-        streaming_session: Any | None = None
         with self._lock:
             if self._state not in {"starting", "recording"}:
                 raise BridgeStateError(f"Cannot stop while session is {self._state}")
-            current_state = self._state
             self._stop_requested.set()
-            if current_state == "starting" and not self._model_loaded:
+            if self._state == "starting" and not self._model_loaded:
                 self._complete_cancelled_before_recording()
                 return self.get_session_payload()
-            if current_state == "starting":
-                streaming_session = self._active_streaming_session
-        if streaming_session is not None:
-            streaming_session.cancel()
-
+            opening = (
+                self._active_streaming_session if self._state == "starting" else None
+            )
+        if opening is not None:
+            opening.cancel()
         thread = self._session_thread
         if thread is not None:
             thread.join(timeout=min(self._transcript_timeout, SESSION_STOP_WAIT_S))

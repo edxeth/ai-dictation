@@ -11,6 +11,31 @@ from local_ai_dictation.cli import main
 from local_ai_dictation.types import TranscriptionResult
 
 
+def test_capture_benchmark_preserves_private_sources_with_same_stem(
+    tmp_path, monkeypatch
+):
+    import runpy
+    from pathlib import Path
+
+    import numpy as np
+
+    script = Path(__file__).resolve().parents[1] / "scripts/capture_benchmark.py"
+    prepare = runpy.run_path(str(script))["prepare_clips"]
+    sources = tmp_path / "clips"
+    sources.mkdir()
+    for name in ("voice.wav", "voice.flac"):
+        (sources / name).write_bytes(b"original")
+    monkeypatch.setitem(
+        prepare.__globals__, "decode", lambda _path: np.ones(320, dtype=np.int16)
+    )
+    clips = prepare(sources, tmp_path)
+    assert (sources / "voice.wav").read_bytes() == b"original"
+    assert len({c["name"] for c in clips}) == 2
+    assert len({c["raw"] for c in clips}) == 2
+    for clip in clips:
+        assert Path(clip["raw"]).stat().st_mode & 0o077 == 0
+
+
 class _FakeEngine:
     _device = "cpu"
 

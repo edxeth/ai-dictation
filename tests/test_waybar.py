@@ -62,6 +62,23 @@ def _run_status(
     return json.loads(result.stdout)
 
 
+def test_start_sound_waits_for_recording_and_plays_once(tmp_path):
+    player = tmp_path / "paplay"
+    player.write_text('#!/bin/sh\necho played >> "$LOCAL_AI_DICTATION_ASSET_DIR/log"\n')
+    player.chmod(0o755)
+    (tmp_path / "session-start.wav").touch()
+    env = {"LOCAL_AI_DICTATION_ASSET_DIR": str(tmp_path), "PATH": str(tmp_path)}
+    log = tmp_path / "log"
+    for state in ("starting", "recording", "recording"):
+        payload = {"bridge": {}, "session": {"state": state, "model_loaded": True}}
+        result = _run_status(tmp_path, payload, "willow", env)
+        assert result["class"] == state
+        if state == "starting":
+            assert not log.exists()
+        else:
+            assert log.read_text().splitlines() == ["played"]
+
+
 # Hyprland 0.56 answers `hyprctl eval 'return 1'` with "ok" under the Lua config
 # manager; the legacy manager rejects eval with this message.
 LEGACY_EVAL_REPLY = "eval is only supported with the lua config manager"
