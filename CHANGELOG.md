@@ -2,7 +2,7 @@
 
 All notable changes to AI Dictation are recorded here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.5.1] - 2026-12-13
 
 ### Fixed
 
@@ -265,6 +265,7 @@ Local models run a warmup inference before they accept recordings. Hyprland past
 - Fixed sessions under WSLg failing with a misleading PortAudio "no default output device" error. The bridge now retries with a concrete input device (`5bcb3cf`).
 - Fixed Linux capture losing the last words before stop, and recording cues playing twice (`b452ff0`).
 
+[1.5.1]: https://github.com/edxeth/ai-dictation/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/edxeth/ai-dictation/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/edxeth/ai-dictation/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/edxeth/ai-dictation/compare/v1.2.1...v1.3.0
