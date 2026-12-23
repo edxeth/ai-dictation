@@ -551,6 +551,8 @@ def test_finish_rejects_cancelled_empty_transcript():
     session._finished = threading.Event()
     session._finished.set()
     session._finish_requested = True
+    session._first_audio_at = None
+    session._replay_wait = 0.0
     session._state_lock = threading.Lock()
     session._transcript = ""
     session._error = None
@@ -568,16 +570,102 @@ def test_socket_auth_rejection_is_not_a_transport_failure():
     assert "willow-session login" in error.message
 
 
-def test_wait_for_result_treats_normal_session_close_as_empty_transcript():
-    from websockets.exceptions import ConnectionClosedOK
+def _finish_against(on_audio, on_flush, pcm=b"\x01\x00" * 512, result_timeout=5.0):
+    """Send pcm to a local Willow server, wait for on_audio, and finish."""
+    audio_handled = threading.Event()
 
-    class _NormallyClosedSocket:
-        def recv(self, timeout=None):
-            raise ConnectionClosedOK(None, None)
+    def handler(socket):
+        incoming = WillowProtocol()
+        outgoing = WillowProtocol()
 
-    engine = WillowEngine(access_token="test-token")
+        def reply(key, data):
+            socket.send(outgoing.encode(key, data)[0])
 
-    assert engine._wait_for_result(_NormallyClosedSocket(), WillowProtocol()) == ""
+        while True:
+            envelope = incoming.accept(socket.recv())
+            if envelope is None:
+                continue
+            key = envelope["d"]["key"]
+            if key == "health_packet":
+                reply("health_packet", {"ok": True})
+            elif key == "audio_packet" and not audio_handled.is_set():
+                on_audio(reply)
+                audio_handled.set()
+            elif key == "flush_packet":
+                on_flush(reply)
+                socket.close(code=1000, reason="Session complete")
+                return
+
+    with serve(handler, "127.0.0.1", 0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.socket.getsockname()[1]
+        engine = WillowEngine(
+            access_token="test-token",
+            endpoint=f"ws://127.0.0.1:{port}/transcribe",
+            result_timeout=result_timeout,
+        )
+        session = engine.start_streaming()
+        try:
+            session.send_audio(pcm)
+            assert audio_handled.wait(timeout=2)
+            time.sleep(0.05)
+            return session.finish()
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+
+def _nothing(_reply) -> None:
+    return
+
+
+def _text(text):
+    return lambda reply: reply(
+        "result_actions", [{"type": "paste", "text": text}] if text else []
+    )
+
+
+# A blank result is a failure that the bridge can retry, and the log must tell
+# an explicit empty answer from a close without one. Willow answers noise with
+# result_actions [] and then closes with 1000 "Session complete".
+@pytest.mark.parametrize(
+    ("on_flush", "outcome", "message"),
+    [
+        pytest.param(_text(""), "empty_result", "empty result", id="empty"),
+        pytest.param(_text(" "), "empty_result", "empty result", id="blank"),
+        pytest.param(
+            _nothing, "closed_without_result", "without a result", id="closed"
+        ),
+    ],
+)
+def test_finish_reports_why_no_text_came_back(on_flush, outcome, message):
+    with pytest.raises(ModelError, match="returned no text") as error:
+        _finish_against(_nothing, on_flush)
+
+    assert error.value.outcome == outcome
+    assert message in error.value.message
+
+
+# A result that arrives before the flush covers only part of the recording.
+def test_finish_does_not_return_a_result_from_before_the_flush():
+    assert _finish_against(_text("Partial"), _text("The whole text")) == (
+        "The whole text"
+    )
+
+
+# A replayed recording is sent at once, so Willow still has all of it to
+# transcribe when the result wait starts: the wait grows with the audio.
+def test_finish_waits_longer_for_audio_sent_faster_than_real_time():
+    def slow_result(reply):
+        time.sleep(0.8)
+        _text("Replayed")(reply)
+
+    twenty_seconds = b"\x01\x00" * 16_000 * 20
+    assert (
+        _finish_against(_nothing, slow_result, twenty_seconds, result_timeout=0.3)
+        == "Replayed"
+    )
 
 
 def test_streaming_session_sends_audio_before_flush():
@@ -743,8 +831,8 @@ def test_streaming_session_send_audio_is_silent_after_self_terminated_session(
 
 def test_streaming_session_reports_server_close_during_capture():
     # Willow can close a ready session on its own ("Session complete"). The
-    # bridge must learn this while capture is running, so it stops recording
-    # instead of capturing audio that nothing will transcribe.
+    # bridge must learn this, so that it sends the whole recording to a new
+    # session instead of taking text for the part that Willow heard.
     def handler(socket):
         incoming = WillowProtocol()
         outgoing = WillowProtocol()

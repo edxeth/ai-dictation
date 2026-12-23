@@ -21,6 +21,7 @@ copy_login_command() {
   fi
 }
 
+# $1: where the bridge kept the recording, or empty.
 notify_willow_session_expired() {
   # libnotify >= 0.8 prints the clicked action key on stdout; clicking the
   # action copies the sign-in command straight to the clipboard.
@@ -30,8 +31,8 @@ notify_willow_session_expired() {
     --expire-time 60000 \
     --action "copy=Copy sign-in command" \
     "Willow session expired" \
-    "Sign in again. Click to copy: $login_command" 2>/dev/null)"; then
-    notify-send "AI Dictation" "Willow session expired. Run: $login_command" >/dev/null 2>&1 || true
+    "Sign in again. Click to copy: $login_command${1:+. $1}" 2>/dev/null)"; then
+    notify-send "AI Dictation" "Willow session expired. Run: $login_command${1:+. $1}" >/dev/null 2>&1 || true
     return 0
   fi
   if [ "$action" = "copy" ]; then
@@ -40,9 +41,10 @@ notify_willow_session_expired() {
 }
 
 health_curl_max_time="${LOCAL_AI_DICTATION_HEALTH_CURL_MAX_TIME:-2}"
-# Longer than the bridge's own stop wait (30 s plus about 1 s), so the
-# client always gets the bridge's answer instead of timing out first.
-toggle_curl_max_time="${LOCAL_AI_DICTATION_TOGGLE_CURL_MAX_TIME:-40}"
+# Longer than the bridge's own stop wait (30 s, up to 30 s more to send a long
+# recording to Willow again, about 6 s to deliver), so the client always gets
+# the bridge's answer instead of timing out first.
+toggle_curl_max_time="${LOCAL_AI_DICTATION_TOGGLE_CURL_MAX_TIME:-70}"
 
 send_toggle() {
   curl_status=0
@@ -103,6 +105,24 @@ sys.exit(0 if cut_off and fresh else 1)
 ' "$1"
 }
 
+# Print the error from the bridge's JSON answer, which curl can surround with its
+# own message. Fail when there is none. The rest of the answer holds transcripts,
+# which must not reach the log or a notification.
+bridge_error() {
+  python3 -c '
+import json, sys
+text = sys.stdin.read()
+try:
+    answer, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
+except ValueError:
+    sys.exit(1)
+error = answer.get("last_error") or answer.get("detail") or answer.get("error")
+if not error:
+    sys.exit(1)
+print(" ".join(str(error).split()))
+'
+}
+
 pressed_at="$(date +%s.%N)"
 
 # Send the toggle first: speech often starts right after the key press, and
@@ -115,19 +135,32 @@ if [ "$curl_status" -eq 7 ] || { [ "$curl_status" -eq 22 ] && printf '%s\n' "$re
   send_toggle
 fi
 if [ "$curl_status" -ne 0 ]; then
-  compact_response="${response//$'\n'/ }"
-  printf '%s toggle failed: %s\n' "$(date --iso-8601=seconds)" "$compact_response" >> "$log_file"
+  if [ "$curl_status" -eq 28 ]; then
+    error="The dictation bridge did not answer within $toggle_curl_max_time s. Audio that it captured stays in $log_dir/recordings"
+  elif [ "$curl_status" -ne 22 ]; then
+    error="The dictation bridge did not answer (${response//$'\n'/ }). Audio that it captured stays in $log_dir/recordings"
+  elif ! error="$(printf '%s' "$response" | bridge_error)"; then
+    error="The dictation bridge answered with an error that could not be read"
+  fi
+  printf '%s toggle failed: %s\n' "$(date --iso-8601=seconds)" "$error" >> "$log_file"
   if printf '%s' "$response" | grep -Eq 'still transcribing|still winding down'; then
     printf '%s\n' "$response" >&2
     exit 1
   fi
   if command -v notify-send >/dev/null 2>&1; then
     if printf '%s' "$response" | grep -Eq '"auth_required"[[:space:]]*:[[:space:]]*true'; then
-      notify_willow_session_expired >/dev/null 2>&1 &
-    elif [ "$curl_status" -eq 28 ]; then
-      notify-send "AI Dictation" "The recording took too long and was stopped. Press Super+R to try again, or switch the model." >/dev/null 2>&1 || true
+      # The bridge ends its error with "Recording kept: PATH" when it has audio.
+      kept=""
+      if [[ "$error" == *". Recording "* ]]; then
+        kept="Recording ${error##*. Recording }"
+      fi
+      notify_willow_session_expired "$kept" >/dev/null 2>&1 &
     else
-      notify-send "AI Dictation" "The connection to Willow failed, so the text was not pasted. Press Super+R to try again, or switch the model." >/dev/null 2>&1 || true
+      # Leave out the error code, such as MODEL_TRANSCRIBE_FAILED.
+      if [[ "$error" =~ ^[A-Z_]+:\ (.*)$ ]]; then
+        error="${BASH_REMATCH[1]}"
+      fi
+      notify-send "AI Dictation" "The text was not pasted. $error" >/dev/null 2>&1 || true
     fi
   fi
   printf '%s\n' "$response" >&2

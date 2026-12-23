@@ -36,7 +36,9 @@ from local_ai_dictation.errors import (
     MODEL_IMPORT_FAILED,
     MODEL_TRANSCRIBE_FAILED,
     WILLOW_AUTH_REQUIRED,
+    ClosedWithoutResultError,
     ModelError,
+    NoTextError,
 )
 from local_ai_dictation.types import DictationConfig, TranscriptionResult
 
@@ -62,6 +64,11 @@ DEFAULT_SESSION_PATH = (
     Path.home() / ".local" / "state" / "local-ai-dictation" / "willow-session.json"
 )
 PCM_PACKET_BYTES = 1024
+PCM_BYTES_PER_SECOND = 32_000
+# A replayed recording is sent faster than real time, so its upload and most of
+# its transcription still lie ahead when finish() starts. Extra wait per second
+# of audio sent ahead of real time; 0.1 allows for an uplink of 2.6 Mbit/s.
+REPLAY_WAIT_PER_AUDIO_SECOND = 0.1
 AUDIO_QUEUE_MAX_CHUNKS = 512
 AUDIO_QUEUE_PUT_TIMEOUT = 1.0
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
@@ -672,6 +679,9 @@ class WillowStreamingSession:
         self._socket_lock = threading.Lock()
         self._socket: Any | None = None
         self._finish_requested = False
+        self._audio_bytes = 0
+        self._first_audio_at: float | None = None
+        self._replay_wait = 0.0
         self._transcript: str | None = None
         self._error: ModelError | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -713,6 +723,9 @@ class WillowStreamingSession:
                 # while capture was still feeding it. Drop further audio quietly;
                 # the underlying error surfaces through wait_ready()/finish().
                 return
+            if self._first_audio_at is None:
+                self._first_audio_at = time.monotonic()
+            self._audio_bytes += len(pcm)
         self._enqueue(bytes(pcm), deadline=time.monotonic() + AUDIO_QUEUE_PUT_TIMEOUT)
 
     def ended_while_streaming(self) -> bool:
@@ -720,8 +733,8 @@ class WillowStreamingSession:
 
         Willow may close a live session on its own ("Session complete"), and
         the network may drop it. Audio sent after that point is discarded, so
-        the caller should stop capturing. A handshake failure does not count:
-        the bridge keeps capturing and replays the audio into a new session.
+        the caller must send the whole recording to a new session. A handshake
+        failure does not count: wait_ready() reports it.
         """
         # finish() and cancel() set _finish_requested under this lock before
         # they end the worker, so holding it keeps their ends out of the answer.
@@ -733,8 +746,19 @@ class WillowStreamingSession:
             )
 
     def finish(self) -> str:
+        with self._state_lock:
+            if self._first_audio_at is not None and not self._finish_requested:
+                ahead = (
+                    self._audio_bytes / PCM_BYTES_PER_SECOND
+                    - time.monotonic()
+                    + self._first_audio_at
+                )
+                self._replay_wait = max(0.0, ahead) * REPLAY_WAIT_PER_AUDIO_SECOND
         budget = self._engine._bounded_timeout(
-            self._engine._connect_timeout + self._engine._result_timeout + 2.0
+            self._engine._connect_timeout
+            + self._engine._result_timeout
+            + 2.0
+            + self._replay_wait
         )
         if budget <= 0:
             self.cancel()
@@ -876,11 +900,20 @@ class WillowStreamingSession:
                     )
                 if pending:
                     self._engine._send(socket, protocol, "audio_packet", bytes(pending))
+                self._engine._skip_early_results(socket, protocol)
                 self._engine._send(socket, protocol, "flush_packet", {})
-                self._transcript = self._engine._wait_for_result(socket, protocol)
+                self._transcript = self._engine._wait_for_result(
+                    socket, protocol, self._engine._result_timeout + self._replay_wait
+                )
         except ModelError as exc:
             if not self._cancelled.is_set():
                 self._error = exc
+        except ConnectionClosedOK as exc:
+            if not self._cancelled.is_set():
+                self._error = ClosedWithoutResultError(
+                    MODEL_TRANSCRIBE_FAILED,
+                    f"Willow returned no text: it closed the session without a result ({exc})",
+                )
         except Exception as exc:
             if not self._cancelled.is_set():
                 self._error = _model_error_for_socket_failure(exc)
@@ -1080,30 +1113,47 @@ class WillowEngine:
     ) -> dict[str, Any]:
         while True:
             envelope = self._receive(socket, protocol, timeout)
-            descriptor = envelope.get("d", {})
-            if descriptor.get("key") == "error":
-                raise ModelError(
-                    MODEL_TRANSCRIBE_FAILED,
-                    f"Willow protocol error: {descriptor.get('data')}",
-                )
-            if descriptor.get("key") == key:
+            if self._message_key(envelope) == key:
                 return envelope
 
-    def _wait_for_result(self, socket: Any, protocol: WillowProtocol) -> str:
+    @staticmethod
+    def _message_key(envelope: Mapping[str, Any]) -> Any:
+        """Return the message's key; raise when it reports an error."""
+        descriptor = envelope.get("d", {})
+        if descriptor.get("key") == "error":
+            raise ModelError(
+                MODEL_TRANSCRIBE_FAILED,
+                f"Willow protocol error: {descriptor.get('data')}",
+            )
+        return descriptor.get("key")
+
+    def _skip_early_results(self, socket: Any, protocol: WillowProtocol) -> None:
+        """Drop results that came before the flush: they miss the last audio."""
         while True:
             try:
-                envelope = self._receive(socket, protocol, self._result_timeout)
-            except ConnectionClosedOK:
-                return ""
-            descriptor = envelope.get("d", {})
-            if descriptor.get("key") == "error":
-                raise ModelError(
-                    MODEL_TRANSCRIBE_FAILED,
-                    f"Willow protocol error: {descriptor.get('data')}",
-                )
+                self._message_key(self._receive(socket, protocol, 0))
+            except TimeoutError:
+                return
+
+    def _wait_for_result(
+        self, socket: Any, protocol: WillowProtocol, timeout: float
+    ) -> str:
+        empty_result = False
+        while True:
+            try:
+                envelope = self._receive(socket, protocol, timeout)
+            except (ConnectionClosedOK, TimeoutError) as exc:
+                if empty_result:
+                    raise NoTextError(
+                        MODEL_TRANSCRIBE_FAILED,
+                        "Willow returned no text: it sent an empty result",
+                    ) from exc
+                raise
+            key = self._message_key(envelope)
             transcript = _extract_transcript(envelope)
-            if transcript is not None:
+            if transcript is not None and transcript.strip():
                 return transcript
+            empty_result = empty_result or key in _RESULT_KEYS
 
 
 def load_engine(config: DictationConfig) -> WillowEngine:

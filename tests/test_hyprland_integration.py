@@ -30,7 +30,11 @@ class _FailedToggleHandler(BaseHTTPRequestHandler):
         body = json.dumps(
             {
                 "state": "error",
-                "last_error": "MODEL_TRANSCRIBE_FAILED: Willow result timeout",
+                "last_error": (
+                    "MODEL_TRANSCRIBE_FAILED: Willow result timeout. "
+                    "Recording kept: /state/recordings/dictation-1.wav"
+                ),
+                "history": [{"payload": {"transcript": "private words"}}],
             }
         ).encode("utf-8")
         self.send_response(500)
@@ -59,7 +63,8 @@ class _AuthFailureHandler(BaseHTTPRequestHandler):
                 "state": "error",
                 "last_error": (
                     "WILLOW_AUTH_REQUIRED: Willow session expired. Run `local-ai-dictation willow-session login` "
-                    "(HTTP 400: Invalid Refresh Token)"
+                    "(HTTP 400: Invalid Refresh Token). "
+                    "Recording kept: /state/recordings/dictation-3.wav"
                 ),
                 "last_error_code": "WILLOW_AUTH_REQUIRED",
                 "auth_required": True,
@@ -153,6 +158,9 @@ def test_hyprland_toggle_surfaces_bridge_failure(tmp_path: Path):
     assert "MODEL_TRANSCRIBE_FAILED: Willow result timeout" in result.stderr
     log = (state_home / "local-ai-dictation" / "hotkey.log").read_text(encoding="utf-8")
     assert "MODEL_TRANSCRIBE_FAILED: Willow result timeout" in log
+    assert "/state/recordings/dictation-1.wav" in log
+    # The answer also holds the history; transcripts must not reach the log.
+    assert "private words" not in log
 
 
 def test_hyprland_toggle_waits_for_bridge_warmup(tmp_path: Path):
@@ -312,8 +320,59 @@ def test_hyprland_toggle_health_hang_returns(tmp_path: Path):
     assert accepted.is_set()
 
 
-def test_hyprland_toggle_connection_failure_uses_plain_notification(tmp_path: Path):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _FailedToggleHandler)
+class _StopTimeoutHandler(_FailedToggleHandler):
+    def do_POST(self) -> None:  # noqa: N802 - stdlib handler interface
+        body = json.dumps(
+            {
+                "error": "timeout",
+                "detail": (
+                    "Timed out waiting for session to stop. "
+                    "Recording kept: /state/recordings/dictation-2.wav"
+                ),
+            }
+        ).encode("utf-8")
+        self.send_response(504)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class _CrashingHandler(_FailedToggleHandler):
+    def do_POST(self) -> None:  # noqa: N802 - stdlib handler interface
+        return
+
+
+# The hotkey shows the bridge's own error and where the recording is, without
+# its error code. It once blamed the connection to Willow for every failure.
+@pytest.mark.parametrize(
+    ("handler", "expected"),
+    [
+        pytest.param(
+            _FailedToggleHandler,
+            [
+                "Willow result timeout. Recording kept: /state/recordings/dictation-1.wav"
+            ],
+            id="session-error",
+        ),
+        pytest.param(
+            _StopTimeoutHandler,
+            [
+                "Timed out waiting for session to stop. "
+                "Recording kept: /state/recordings/dictation-2.wav"
+            ],
+            id="stop-timeout",
+        ),
+        pytest.param(
+            _CrashingHandler,
+            ["The dictation bridge did not answer", "/local-ai-dictation/recordings"],
+            id="bridge-died",
+        ),
+    ],
+)
+def test_hyprland_toggle_notifies_with_the_real_error(
+    tmp_path: Path, handler, expected
+):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 
@@ -356,9 +415,10 @@ def test_hyprland_toggle_connection_failure_uses_plain_notification(tmp_path: Pa
 
     assert result.returncode == 1
     notify_args = (tmp_path / "notify-send.args").read_text(encoding="utf-8")
-    assert "The connection to Willow failed, so the text was not pasted." in notify_args
-    assert "Press Super+R to try again, or switch the model." in notify_args
-    assert "schema_version" not in notify_args
+    assert all(part in notify_args for part in expected)
+    assert "MODEL_TRANSCRIBE_FAILED" not in notify_args
+    assert "connection to Willow" not in notify_args
+    assert "private words" not in notify_args
 
 
 def test_hyprland_toggle_auth_failure_notification_copies_login_command(tmp_path: Path):
@@ -443,6 +503,7 @@ def test_hyprland_toggle_auth_failure_notification_copies_login_command(tmp_path
         "Sign in again. Click to copy: local-ai-dictation willow-session login"
         in notify_args
     )
+    assert "Recording kept: /state/recordings/dictation-3.wav" in notify_args
 
 
 class _TranscriptMentionsLoadingHandler(BaseHTTPRequestHandler):

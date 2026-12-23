@@ -435,7 +435,7 @@ def test_run_bridge_toggle_command_posts_to_bridge(monkeypatch, capsys):
         "url": "http://127.0.0.1:8765/session/toggle",
         "method": "POST",
         "body": b"{}",
-        "timeout": 30.0,
+        "timeout": desktop.BRIDGE_TOGGLE_TIMEOUT_S,
     }
     assert capsys.readouterr().out.strip() == "recording"
 

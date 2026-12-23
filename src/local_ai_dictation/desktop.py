@@ -27,6 +27,8 @@ class DesktopAppError(RuntimeError):
 
 DEFAULT_BRIDGE_HOST = "127.0.0.1"
 DEFAULT_BRIDGE_PORT = 8765
+# Longer than the bridge's longest answer to a stop (see bridge.SESSION_STOP_WAIT_S).
+BRIDGE_TOGGLE_TIMEOUT_S = 70.0
 DEFAULT_GUI_SMOKE_TIMEOUT_SECONDS = 120.0
 DEFAULT_GUI_AUTO_EXIT_MS = 1500
 DEFAULT_GUI_E2E_ACTION_TIMEOUT_SECONDS = 10.0
@@ -298,7 +300,7 @@ def run_bridge_toggle_command(namespace: Any) -> int:
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urlopen(request, timeout=30.0) as response:
+        with urlopen(request, timeout=BRIDGE_TOGGLE_TIMEOUT_S) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace").strip()

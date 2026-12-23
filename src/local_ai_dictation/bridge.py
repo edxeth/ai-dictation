@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -21,7 +22,11 @@ from local_ai_dictation.audio import (
     list_input_devices,
     resample_pcm16_mono,
 )
-from local_ai_dictation.backend_state import MODEL_ENGINE_BACKENDS, get_backend
+from local_ai_dictation.backend_state import (
+    BACKEND_LABELS,
+    MODEL_ENGINE_BACKENDS,
+    get_backend,
+)
 from local_ai_dictation.capture_keep_ready import CaptureKeepReady
 from local_ai_dictation.dictation import (
     _load_model,
@@ -36,8 +41,10 @@ from local_ai_dictation.errors import (
     MODEL_TRANSCRIBE_FAILED,
     WILLOW_AUTH_REQUIRED,
     ModelError,
+    NoTextError,
 )
 from local_ai_dictation.output import copy_transcript_to_clipboard, render_transcription
+from local_ai_dictation.recordings import Recording, recordings_dir
 from local_ai_dictation.types import DictationConfig, TranscriptionResult
 
 BRIDGE_SCHEMA_VERSION = 1
@@ -48,8 +55,13 @@ HYPRCTL_TIMEOUT_SECONDS = 0.25
 WILLOW_STREAMING_RETRY_LIMIT = 2
 WILLOW_STREAMING_RETRY_DELAYS_S = (1.0, 2.0)
 WILLOW_FINALIZE_DEADLINE_S = 20.0
+# Most time that a long recording adds to the finalize deadline, because a retry
+# uploads all of it again (willow.REPLAY_WAIT_PER_AUDIO_SECOND per second).
+WILLOW_MAX_REPLAY_WAIT_S = 30.0
 # How long stop_session waits for the session to finish before it reports a
-# timeout and abandons the session.
+# timeout and abandons the session. The replay wait comes on top. Clients of
+# the stop request must wait longer than both plus about 6 s for the delivery:
+# local-ai-dictation-toggle.sh and desktop.BRIDGE_TOGGLE_TIMEOUT_S.
 SESSION_STOP_WAIT_S = 30.0
 # How long shutdown waits for the session worker before it leaves it to exit
 # with the process.
@@ -297,6 +309,7 @@ class DictationBridgeController:
         paste_notifier: Callable[[], bool] | None = None,
         retain_audio: bool = False,
         diagnostic_audio_dir: Path | None = None,
+        recordings_directory: Path | None = None,
         runtime_loader: Callable[
             ..., tuple[Any, Any, Any, Any]
         ] = _load_runtime_dependencies,
@@ -332,6 +345,7 @@ class DictationBridgeController:
             / "local-ai-dictation"
             / "diagnostic-audio"
         )
+        self._recordings_dir = recordings_directory or recordings_dir()
         self._runtime_loader = runtime_loader
         self._model_loader = model_loader
         self._recorder = recorder
@@ -352,6 +366,10 @@ class DictationBridgeController:
         self._shutdown_requested = threading.Event()
         self._session_thread: threading.Thread | None = None
         self._active_streaming_session: Any | None = None
+        # Audio of the current or last session. Its methods can report through
+        # _append_diagnostic, so do not call them with self._lock held.
+        self._recording = Recording(self._recordings_dir, self._append_diagnostic)
+        self._replay_wait_s = 0.0
         self._state = "stopped"
         self._started_at: float | None = None
         self._recording_started_at: float | None = None
@@ -543,7 +561,8 @@ class DictationBridgeController:
             self._started_at = None
         self._notify_status()
 
-    def _complete_session(self, transcription: TranscriptionResult) -> None:
+    def _complete_session(self, transcription: TranscriptionResult) -> bool:
+        """Store the result in the history; False when the session is abandoned."""
         payload = json.loads(render_transcription(transcription, "json"))
         completed_at = time.time()
         history_item = {
@@ -553,7 +572,7 @@ class DictationBridgeController:
         }
         with self._lock:
             if not self._session_live_locked():
-                return
+                return False
             self._last_transcript = payload
             self._last_completed_at = completed_at
             self._last_error = None
@@ -562,6 +581,7 @@ class DictationBridgeController:
             self._started_at = None
             self._history.append(history_item)
         self._notify_status()
+        return True
 
     def _complete_cancelled_before_recording(self) -> None:
         should_notify = False
@@ -587,7 +607,11 @@ class DictationBridgeController:
         )
 
     def _copy_to_clipboard(self, transcription: TranscriptionResult) -> bool:
-        if not self.clipboard or self._pyperclip_module is None:
+        if (
+            not self.clipboard
+            or self._pyperclip_module is None
+            or not transcription.text.strip()
+        ):
             return False
         warning = copy_transcript_to_clipboard(transcription, self._pyperclip_module)
         if warning is not None:
@@ -598,7 +622,7 @@ class DictationBridgeController:
         return True
 
     def _dispatch_paste(self, transcription: TranscriptionResult) -> bool:
-        if self._paste_notifier is None or not transcription.text.strip():
+        if self._paste_notifier is None:
             return False
         try:
             dispatched = self._paste_notifier()
@@ -669,23 +693,56 @@ class DictationBridgeController:
         with self._lock:
             return self._stop_requested.is_set() and self._recording_started_at is None
 
+    def _close_recording(self, recording: Recording, outcome: str, keep: bool) -> None:
+        """Keep or delete the session's audio and log how the session ended."""
+        if not recording.close(keep=keep):
+            return
+        finished_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        line = (
+            f"Session result: time={finished_at} backend={self.backend} "
+            f"{recording.describe()} outcome={outcome} attempts={recording.attempts}"
+        )
+        notice = recording.notice() if keep else None
+        self._append_diagnostic(f"{line}. {notice}" if notice else line)
+
+    @staticmethod
+    def _with_recording_notice(message: str, recording: Recording) -> str:
+        notice = recording.notice()
+        return f"{message.rstrip('.')}. {notice}" if notice else message
+
+    def _require_text(self, text: str) -> None:
+        # Audio that passed the speech check must give text; a blank result
+        # reported as success would lose the dictation unnoticed.
+        if not text.strip():
+            raise NoTextError(
+                MODEL_TRANSCRIBE_FAILED,
+                f"{BACKEND_LABELS[self.backend]} returned no text",
+            )
+
     def _session_worker(self) -> None:
         config = self._config()
+        recording = self._recording
         temp_path: str | None = None
         streaming_session: Any | None = None
+        outcome = "error"
+        # True once the text is stored or there is nothing worth keeping.
+        resolved = False
         try:
             if self._e2e_mode:
                 self._run_e2e_session()
+                outcome, resolved = "e2e", True
                 return
 
             self._ensure_runtime_loaded()
             if self._stop_requested.is_set() or self._shutdown_requested.is_set():
                 self._complete_cancelled_before_recording()
+                outcome, resolved = "cancelled", True
                 return
 
             self._ensure_model_loaded(config)
             if self._stop_requested.is_set() or self._shutdown_requested.is_set():
                 self._complete_cancelled_before_recording()
+                outcome, resolved = "cancelled", True
                 return
 
             if self._pyaudio_module is None:
@@ -697,55 +754,65 @@ class DictationBridgeController:
             start_streaming = getattr(self._model, "start_streaming", None)
             if config.backend in {"whisper", "willow"} and callable(start_streaming):
                 capture_sample_rate = 16000
-                streaming_session = start_streaming()
-                with self._lock:
-                    self._active_streaming_session = streaming_session
                 # The microphone opens immediately. Streaming backends buffer
                 # incoming PCM internally while their readiness completes in the
                 # background (Willow's TLS + protocol handshake, Whisper's
                 # warmup), so capture must never block on wait_ready(). Blocking
                 # here is what previously dropped the first ~2s of speech.
-                send_audio = streaming_session.send_audio
-
-                def on_audio_chunk(data: bytes) -> None:
-                    if not self._stopped_before_ready():
-                        send_audio(data)
+                streaming_session = start_streaming()
+                with self._lock:
+                    self._active_streaming_session = streaming_session
             else:
                 capture_sample_rate = capture_sample_rate_for(
                     config, self._pyaudio_module
                 )
-                on_audio_chunk = None
 
             if self._stop_requested.is_set() or self._shutdown_requested.is_set():
                 if streaming_session is not None:
                     streaming_session.cancel()
                 self._complete_cancelled_before_recording()
+                outcome, resolved = "cancelled", True
                 return
 
             # The recorder announces readiness when it receives real samples.
-            session_ended = getattr(streaming_session, "ended_while_streaming", None)
+            session_ended = getattr(
+                streaming_session, "ended_while_streaming", lambda: False
+            )
+            live_session_lost = False
 
-            def capture_stop_requested() -> bool:
-                if self._stop_requested.is_set() or self._shutdown_requested.is_set():
-                    return True
-                if callable(session_ended) and session_ended():
+            def on_audio_chunk(data: bytes) -> None:
+                nonlocal live_session_lost
+                if self._stopped_before_ready():
+                    return
+                recording.write(data, capture_sample_rate)
+                if streaming_session is None or live_session_lost:
+                    return
+                if session_ended():
+                    live_session_lost = True
                     self._append_diagnostic(
-                        "Willow ended the session; recording stopped"
+                        "Willow ended the session; recording continues"
                     )
-                    return True
-                return False
+                    return
+                try:
+                    streaming_session.send_audio(data)
+                except Exception as exc:
+                    # Willow gets the whole recording again after the stop.
+                    if config.backend != "willow":
+                        raise
+                    live_session_lost = True
+                    self._append_diagnostic(
+                        f"Willow stopped taking audio; recording continues: {exc}"
+                    )
 
             audio_data = self._recorder(
                 config,
                 self._pyaudio_module,
                 sample_rate=capture_sample_rate,
-                stop_requested=capture_stop_requested,
-                status_stream=self._diagnostic_stream,
-                **(
-                    {"on_audio_chunk": on_audio_chunk}
-                    if on_audio_chunk is not None
-                    else {}
+                stop_requested=lambda: (
+                    self._stop_requested.is_set() or self._shutdown_requested.is_set()
                 ),
+                status_stream=self._diagnostic_stream,
+                on_audio_chunk=on_audio_chunk,
             )
 
             if self._shutdown_requested.is_set():
@@ -754,6 +821,7 @@ class DictationBridgeController:
 
             if not audio_data or self._stopped_before_ready():
                 self._complete_cancelled_before_recording()
+                outcome, resolved = "cancelled", True
                 return
 
             if self._retain_audio and len(audio_data) % 2 == 0:
@@ -788,27 +856,43 @@ class DictationBridgeController:
                 streaming_attempt = 0
                 replay_captured_audio = False
                 willow_finalize = config.backend == "willow"
-                finalize_deadline = (
-                    time.monotonic() + WILLOW_FINALIZE_DEADLINE_S
-                    if willow_finalize
-                    else None
+                finalize_deadline = None
+                speech = has_probable_speech(
+                    infer_audio_data, 16000, vad_mode=config.vad_mode
                 )
                 if willow_finalize:
+                    replay_wait = self._willow_replay_wait(infer_audio_data)
+                    with self._lock:
+                        self._replay_wait_s = replay_wait
+                    finalize_deadline = (
+                        time.monotonic() + WILLOW_FINALIZE_DEADLINE_S + replay_wait
+                    )
                     self._set_operation_deadline(finalize_deadline)
                     self._arm_finalize_watchdog(streaming_session, finalize_deadline)
                 try:
+                    if speech and (live_session_lost or session_ended()):
+                        # The live session has only part of the audio, so its
+                        # text would be partial: transcribe it all in a new one.
+                        recording.attempts += 1
+                        streaming_session.cancel()
+                        self._wait_for_streaming_session(streaming_session)
+                        streaming_session = self._start_replay_session(
+                            finalize_deadline
+                        )
+                        replay_captured_audio = True
                     while True:
                         if willow_finalize:
                             self._raise_if_finalize_expired(finalize_deadline)
                         try:
+                            if speech:
+                                recording.attempts += 1
                             streaming_session.wait_ready()
                             if replay_captured_audio:
                                 streaming_session.send_audio(infer_audio_data)
-                            if has_probable_speech(
-                                infer_audio_data, 16000, vad_mode=config.vad_mode
-                            ):
+                            if speech:
                                 self._append_diagnostic("🤖 Generating...")
                                 transcript_text = streaming_session.finish()
+                                self._require_text(transcript_text)
                                 streaming_session = None
                                 transcription = TranscriptionResult(
                                     text=transcript_text,
@@ -835,40 +919,31 @@ class DictationBridgeController:
                             if willow_finalize and self._finalize_expired(
                                 finalize_deadline
                             ):
-                                raise ModelError(
-                                    MODEL_TRANSCRIBE_FAILED,
-                                    "Willow connection failed before the text was ready. Record again, or switch the model.",
-                                ) from exc
+                                self._raise_finalize_failure(exc)
                             if not self._should_retry_streaming_error(
                                 config, exc, streaming_attempt
                             ):
                                 raise
                             streaming_attempt += 1
                             self._append_diagnostic(
-                                f"Willow connection failed; retrying transcription ({streaming_attempt}/{WILLOW_STREAMING_RETRY_LIMIT})"
+                                f"{exc.message}; retrying transcription ({streaming_attempt}/{WILLOW_STREAMING_RETRY_LIMIT})"
                             )
                             streaming_session.cancel()
                             self._wait_for_streaming_session(streaming_session)
                             if not self._sleep_until_retry(
                                 streaming_attempt, finalize_deadline
                             ):
-                                raise ModelError(
-                                    MODEL_TRANSCRIBE_FAILED,
-                                    "Willow connection failed before the text was ready. Record again, or switch the model.",
-                                ) from exc
-                            streaming_session = self._model.start_streaming()
-                            with self._lock:
-                                self._active_streaming_session = streaming_session
-                            if willow_finalize:
-                                self._arm_finalize_watchdog(
-                                    streaming_session, finalize_deadline
-                                )
+                                self._raise_finalize_failure(exc)
+                            streaming_session = self._start_replay_session(
+                                finalize_deadline
+                            )
                             replay_captured_audio = True
                             continue
                 finally:
                     if willow_finalize:
                         self._set_operation_deadline(None)
             else:
+                recording.attempts = 1
                 transcription, temp_path, _infer_start, _infer_end = self._transcriber(
                     config,
                     self._model,
@@ -876,6 +951,10 @@ class DictationBridgeController:
                     16000,
                     status_stream=self._diagnostic_stream,
                 )
+                if transcription.metadata.get("silence_filtered"):
+                    recording.attempts = 0
+                else:
+                    self._require_text(transcription.text)
             with self._lock:
                 abandoned = self._session_abandoned
                 self._session_delivering = not abandoned
@@ -889,19 +968,33 @@ class DictationBridgeController:
                 return
             if self._copy_to_clipboard(transcription):
                 self._dispatch_paste(transcription)
-            self._complete_session(transcription)
-        except ModelError as exc:
+            resolved = self._complete_session(transcription)
+            outcome = (
+                "silence_filtered"
+                if transcription.metadata.get("silence_filtered")
+                else "text"
+            )
+        except Exception as exc:
+            if isinstance(exc, NoTextError):
+                outcome = exc.outcome
             self._append_diagnostic(f"Session error: {exc}")
-            self._set_session_error_unless_abandoned(str(exc), exc.code)
-        except Exception as exc:  # pragma: no cover - defensive runtime guard
-            self._append_diagnostic(f"Session error: {exc}")
-            self._set_session_error_unless_abandoned(str(exc), None)
+            self._set_session_error_unless_abandoned(
+                self._with_recording_notice(str(exc), recording),
+                exc.code if isinstance(exc, ModelError) else None,
+            )
         finally:
             if streaming_session is not None:
                 streaming_session.cancel()
                 self._wait_for_streaming_session(streaming_session)
             with self._lock:
                 self._active_streaming_session = None
+                self._replay_wait_s = 0.0
+                abandoned = self._session_abandoned
+            if abandoned and not resolved:
+                outcome = (
+                    "shutdown" if self._shutdown_requested.is_set() else "stop_timeout"
+                )
+            self._close_recording(recording, outcome, keep=not resolved)
             if temp_path:
                 try:
                     import os
@@ -916,6 +1009,25 @@ class DictationBridgeController:
         wait_finished = getattr(streaming_session, "wait_finished", None)
         if callable(wait_finished):
             wait_finished()
+
+    @staticmethod
+    def _willow_replay_wait(audio_data: bytes) -> float:
+        from local_ai_dictation.willow import (
+            PCM_BYTES_PER_SECOND,
+            REPLAY_WAIT_PER_AUDIO_SECOND,
+        )
+
+        audio_seconds = len(audio_data) / PCM_BYTES_PER_SECOND
+        return min(
+            audio_seconds * REPLAY_WAIT_PER_AUDIO_SECOND, WILLOW_MAX_REPLAY_WAIT_S
+        )
+
+    def _start_replay_session(self, finalize_deadline: float) -> Any:
+        streaming_session = self._model.start_streaming()
+        with self._lock:
+            self._active_streaming_session = streaming_session
+        self._arm_finalize_watchdog(streaming_session, finalize_deadline)
+        return streaming_session
 
     def _set_operation_deadline(self, deadline: float | None) -> None:
         setter = getattr(self._model, "set_operation_deadline", None)
@@ -936,12 +1048,18 @@ class DictationBridgeController:
     def _finalize_expired(self, deadline: float) -> bool:
         return self._shutdown_requested.is_set() or time.monotonic() >= deadline
 
+    @staticmethod
+    def _raise_finalize_failure(cause: ModelError | None) -> None:
+        if isinstance(cause, NoTextError):
+            raise cause
+        raise ModelError(
+            MODEL_TRANSCRIBE_FAILED,
+            "Willow did not return the text in time. Record again, or switch the model.",
+        ) from cause
+
     def _raise_if_finalize_expired(self, deadline: float) -> None:
         if self._finalize_expired(deadline):
-            raise ModelError(
-                MODEL_TRANSCRIBE_FAILED,
-                "Willow connection failed before the text was ready. Record again, or switch the model.",
-            )
+            self._raise_finalize_failure(None)
 
     def _sleep_until_retry(self, attempt: int, deadline: float) -> bool:
         delay = WILLOW_STREAMING_RETRY_DELAYS_S[
@@ -964,6 +1082,8 @@ class DictationBridgeController:
             return False
         if error.code != MODEL_TRANSCRIBE_FAILED:
             return False
+        if isinstance(error, NoTextError):
+            return True
         message = error.message.lower()
         if any(marker in message for marker in _WILLOW_AUTH_REJECTION_MARKERS):
             return False
@@ -1005,6 +1125,8 @@ class DictationBridgeController:
         thread = self._session_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=SHUTDOWN_JOIN_S)
+            # Does nothing when the worker closed it in time.
+            self._close_recording(self._recording, "shutdown", keep=True)
         with self._lock:
             self._state = "stopped"
             self._started_at = None
@@ -1031,6 +1153,7 @@ class DictationBridgeController:
             self._paste_dispatched_at = None
             self._last_error = None
             self._last_error_code = None
+            self._recording = Recording(self._recordings_dir, self._append_diagnostic)
             self._session_thread = threading.Thread(
                 target=self._session_worker, daemon=True
             )
@@ -1055,6 +1178,9 @@ class DictationBridgeController:
         thread = self._session_thread
         if thread is not None:
             thread.join(timeout=min(self._transcript_timeout, SESSION_STOP_WAIT_S))
+            with self._lock:
+                replay_wait = self._replay_wait_s
+            thread.join(timeout=min(self._transcript_timeout, replay_wait))
         if not self._session_finished.is_set():
             with self._lock:
                 streaming_session = self._active_streaming_session
@@ -1063,16 +1189,21 @@ class DictationBridgeController:
             if thread is not None:
                 thread.join(timeout=1.0)
         if not self._session_finished.is_set():
+            recording = self._recording
+            message = self._with_recording_notice(
+                "Timed out waiting for session to stop", recording
+            )
             with self._lock:
                 delivering = self._session_delivering
                 if not delivering:
                     self._session_abandoned = True
                     self._state = "error"
-                    self._last_error = "Timed out waiting for session to stop"
+                    self._last_error = message
                     self._last_error_code = None
             if not delivering:
+                self._close_recording(recording, "stop_timeout", keep=True)
                 self._notify_status()
-                raise TimeoutError("Timed out waiting for session to stop")
+                raise TimeoutError(message)
             # The text is already on its way to the clipboard; report that
             # instead of a failure.
             if thread is not None:
@@ -1359,6 +1490,7 @@ def build_bridge_controller_from_namespace(
             / "local-ai-dictation"
             / "diagnostic-audio"
         ),
+        recordings_directory=recordings_dir(source_env),
     )
 
 

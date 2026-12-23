@@ -465,7 +465,8 @@ When the Willow session expires, the hotkey script sends a critical
 the notification's action copies `local-ai-dictation willow-session login`
 to the clipboard so the sign-in command can be pasted straight into a terminal
 (requires libnotify >= 0.8, a notification daemon with action support such as
-dunst, and wl-clipboard or xclip).
+dunst, and wl-clipboard or xclip). Every other failure shows the bridge's own
+error and the path of the kept recording.
 
 ### Waybar configuration
 
@@ -605,6 +606,28 @@ Hyprland and Waybar files are Linux-desktop examples, not requirements for WSL.
 Use Windows shortcuts, tray controls, or another client that calls the same
 bridge endpoints.
 
+## Recover a failed dictation
+
+While you record, the bridge writes the audio to
+`~/.local/state/local-ai-dictation/recordings/` (or under `$XDG_STATE_HOME`).
+It deletes the file when the text is stored or when it heard only silence. After
+an error, a blank result, a timeout, a restart or a crash the file stays, and the
+error message gives its path. The 20 newest files are kept.
+
+Transcribe a kept recording again with any backend:
+
+```bash
+local-ai-dictation benchmark --backend willow --runs 1 --fixture ~/.local/state/local-ai-dictation/recordings/dictation-….wav
+```
+
+The text is on the `transcript:` line. The command leaves the file in place;
+delete it when you have the text.
+
+If Willow ends a session while you still speak, recording continues, and the
+bridge sends the whole recording to a new session when you stop. For each session
+the bridge writes one `Session result` line to its output with the time, audio
+length and level, backend, outcome and number of attempts, but no text.
+
 ## Bridge API
 
 The bridge binds to localhost by default and exposes:
@@ -638,10 +661,11 @@ and transport security.
   installed.
 - Removing the canonical Willow session signs this application out locally but
   does not delete the Willow account.
-- The bridge does not retain recordings by default. Set
-  `LOCAL_AI_DICTATION_RETAIN_AUDIO=1` only for explicit diagnostics; retained
-  WAV files are stored under the app's private state directory with mode
-  `0600`.
+- The bridge deletes a recording once its text is stored, and keeps it when the
+  dictation fails (see [Recover a failed dictation](#recover-a-failed-dictation)).
+  Set `LOCAL_AI_DICTATION_RETAIN_AUDIO=1` only for explicit diagnostics: it also
+  keeps the last capture of a successful dictation. All WAV files are stored
+  under the app's private state directory with mode `0600`.
 - Willow requests send active transcription audio to Willow's service.
 
 ## Verification

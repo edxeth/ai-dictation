@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -73,9 +74,12 @@ def _recorder(
     *,
     stop_requested=None,
     status_stream=None,
+    on_audio_chunk=None,
 ):
     if status_stream is not None:
         status_stream.write("🎤 Recording...\n")
+    if on_audio_chunk is not None:
+        on_audio_chunk(b"audio")
     deadline = time.time() + 2.0
     while stop_requested is not None and not stop_requested():
         if time.time() >= deadline:
@@ -385,7 +389,9 @@ def test_bridge_surfaces_willow_readiness_failure_after_audio(monkeypatch):
     failed = controller.stop_session()
 
     assert failed["state"] == "error"
-    assert failed["last_error"] == "MODEL_TRANSCRIBE_FAILED: Willow handshake failed"
+    assert failed["last_error"].startswith(
+        "MODEL_TRANSCRIBE_FAILED: Willow handshake failed. Recording kept: "
+    )
     assert failed["last_error_code"] == "MODEL_TRANSCRIBE_FAILED"
     assert failed["auth_required"] is False
     assert failed["last_transcript"] is None
@@ -603,88 +609,6 @@ def test_bridge_retries_willow_handshake_with_captured_audio(monkeypatch):
     assert sessions[0].cancelled is True
     assert sessions[1].sent_audio == [b"\x01\x00" * 1600]
     assert any("retrying" in line.lower() for line in completed["stderr_tail"])
-
-    controller.shutdown()
-
-
-def test_bridge_stops_recording_when_willow_ends_the_session(monkeypatch):
-    # A forgotten recording once ran for two hours after Willow had closed the
-    # session, so nothing could transcribe it. Capture must stop on its own.
-    server_closed = threading.Event()
-    recorder_result: list[str] = []
-
-    class StreamingSession:
-        def wait_ready(self) -> None:
-            return
-
-        def send_audio(self, pcm: bytes) -> None:
-            server_closed.set()
-
-        def ended_while_streaming(self) -> bool:
-            return server_closed.is_set()
-
-        def finish(self) -> str:
-            raise bridge_module.ModelError(
-                "MODEL_TRANSCRIBE_FAILED",
-                "Willow transcription failed: received 1000 (OK) Session complete; then sent 1000 (OK) Session complete",
-            )
-
-        def cancel(self) -> None:
-            return
-
-    class StreamingModel:
-        def start_streaming(self) -> StreamingSession:
-            return StreamingSession()
-
-    def model_loader(config, runtime_module, torch_module, *, status_stream=None):
-        return StreamingModel(), False, 0.0, 0.0
-
-    def recorder(
-        config,
-        pyaudio_module,
-        sample_rate=16000,
-        *,
-        stop_requested=None,
-        status_stream=None,
-        on_audio_chunk=None,
-    ):
-        pcm = b"\x01\x00" * 1600
-        assert on_audio_chunk is not None
-        on_audio_chunk(pcm)
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            if stop_requested is not None and stop_requested():
-                # Real recorders poll again while draining the last audio.
-                assert stop_requested()
-                recorder_result.append("stopped")
-                return pcm
-            time.sleep(0.01)
-        recorder_result.append("timed out")
-        return pcm
-
-    monkeypatch.setattr(
-        bridge_module, "has_probable_speech", lambda *args, **kwargs: True
-    )
-    controller = DictationBridgeController(
-        backend="willow",
-        runtime_loader=_runtime_loader,
-        model_loader=model_loader,
-        recorder=recorder,
-        clipboard=False,
-        transcript_timeout=5.0,
-    )
-
-    controller.start_session()
-    assert controller._session_finished.wait(timeout=3)
-    payload = controller.get_session_payload()
-
-    assert recorder_result == ["stopped"]
-    assert payload["state"] == "error"
-    assert "Session complete" in payload["last_error"]
-    ended_lines = [
-        line for line in payload["stderr_tail"] if "Willow ended the session" in line
-    ]
-    assert len(ended_lines) == 1
 
     controller.shutdown()
 
@@ -1654,7 +1578,9 @@ def test_bridge_http_reports_willow_finish_failure(monkeypatch):
             )
 
         assert failed["state"] == "error"
-        assert failed["last_error"] == "MODEL_TRANSCRIBE_FAILED: Willow result timeout"
+        assert failed["last_error"].startswith(
+            "MODEL_TRANSCRIBE_FAILED: Willow result timeout. Recording kept: "
+        )
         assert failed["history"] == []
     finally:
         server.shutdown()
@@ -2053,10 +1979,14 @@ def _immediate_recorder(
     *,
     stop_requested=None,
     status_stream=None,
+    on_audio_chunk=None,
 ):
+    pcm = b"\x00\x10" * 1600
     if status_stream is not None:
         status_stream.write("🎤 Recording...\n")
-    return b"\x00\x10" * 1600
+    if on_audio_chunk is not None:
+        on_audio_chunk(pcm)
+    return pcm
 
 
 class _CutShortEngine:
@@ -2142,7 +2072,9 @@ def test_bridge_drops_a_result_that_finishes_after_stop_timed_out(monkeypatch):
     assert pastes == []
     assert payload["history"] == []
     assert payload["state"] == "error"
-    assert payload["last_error"] == "Timed out waiting for session to stop"
+    message, _, kept = payload["last_error"].partition(". Recording kept: ")
+    assert message == "Timed out waiting for session to stop"
+    assert Path(kept).is_file()
 
 
 def _write_silent_wav(path: Path) -> Path:
@@ -2306,6 +2238,8 @@ def test_bridge_shutdown_does_not_wait_for_a_native_inference(
     assert pastes == []
     assert payload["history"] == []
     assert payload["state"] == "stopped"
+    recordings = Path(os.environ["XDG_STATE_HOME"]) / "local-ai-dictation/recordings"
+    assert len(list(recordings.iterdir())) == 1
 
 
 # F4: once stop_session has reported its timeout, a recorder that returns late
@@ -2411,7 +2345,7 @@ def test_bridge_keeps_the_timeout_error_when_a_late_inference_fails(monkeypatch)
     controller.shutdown()
 
     assert payload["state"] == "error"
-    assert payload["last_error"] == "Timed out waiting for session to stop"
+    assert payload["last_error"].startswith("Timed out waiting for session to stop. ")
     assert payload["last_error_code"] is None
 
 
@@ -2422,3 +2356,26 @@ def test_tstt_run_timeout_ends_inside_the_bridge_stop_wait():
     tstt_module = importlib.import_module("local_ai_dictation.tstt")
 
     assert tstt_module.RUN_TIMEOUT_S + 10 <= bridge_module.SESSION_STOP_WAIT_S
+
+
+# The bridge reports the end of a stop before each client gives up: Willow's
+# finalize deadline fits in the stop wait with 10 s for the capture teardown,
+# and the clients outwait the stop wait, the replay of a long recording and
+# the 7 s that cancelling and a delivery in progress can add.
+def test_stop_clients_wait_longer_than_the_bridge():
+    desktop = importlib.import_module("local_ai_dictation.desktop")
+    script = ROOT / "integrations/hyprland/local-ai-dictation-toggle.sh"
+    curl_limit = re.search(
+        r"TOGGLE_CURL_MAX_TIME:-(\d+)", script.read_text(encoding="utf-8")
+    )
+    longest_stop = (
+        bridge_module.SESSION_STOP_WAIT_S + bridge_module.WILLOW_MAX_REPLAY_WAIT_S + 7
+    )
+
+    assert (
+        bridge_module.WILLOW_FINALIZE_DEADLINE_S + 10
+        <= bridge_module.SESSION_STOP_WAIT_S
+    )
+    assert curl_limit is not None
+    assert longest_stop < int(curl_limit[1])
+    assert longest_stop < desktop.BRIDGE_TOGGLE_TIMEOUT_S

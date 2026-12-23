@@ -52,3 +52,15 @@ class AudioError(AppError):
 
 class ModelError(AppError):
     pass
+
+
+class NoTextError(ModelError):
+    """The backend answered with no text for audio that passed the speech check."""
+
+    outcome = "empty_result"
+
+
+class ClosedWithoutResultError(NoTextError):
+    """The backend closed the session normally without sending a result."""
+
+    outcome = "closed_without_result"
