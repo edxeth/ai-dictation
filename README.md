@@ -611,26 +611,28 @@ bridge endpoints.
 ## Recover a dictation
 
 While you record, the bridge writes the audio to
-`~/.local/state/local-ai-dictation/recordings/` (or under `$XDG_STATE_HOME`).
-**This audio stays on disk, also after a successful dictation**, because a
+`/tmp/local-ai-dictation-<your user ID>/` (or under `$TMPDIR`).
+**This audio stays there, also after a successful dictation**, because a
 transcript can miss a part without any error. Only a recording in which the
 bridge heard no speech is deleted. The newest 20 of each kind stay:
 
 | Directory | Recordings |
 | --- | --- |
-| `recordings/` | Failed, timed out, interrupted, or with text that is known to be incomplete |
-| `recordings/blank/` | The model returned no text, often because of noise |
-| `recordings/delivered/` | Text delivered |
+| the folder itself | Failed, timed out, interrupted, or with text that is known to be incomplete |
+| `blank/` | The model returned no text, often because of noise |
+| `delivered/` | Text delivered |
 
-A minute of audio takes about 2 MB. The files are readable only by you. To
-remove them, delete the directory. The error message gives the path of a failed
-recording. When the bridge knows that delivered text is incomplete, or that it
+A reboot usually clears `/tmp`, and the system can delete old files there
+earlier, so copy a recording that you want to keep. Where `/tmp` is in memory,
+the recordings use memory. A minute of audio takes about 2 MB. The files are
+readable only by you. To remove them, delete the directory. The error message
+gives the path of a failed recording. When the bridge knows that delivered text is incomplete, or that it
 could not save all the audio, a warning says so.
 
 Transcribe a kept recording again with any backend:
 
 ```bash
-local-ai-dictation benchmark --backend willow --runs 1 --fixture ~/.local/state/local-ai-dictation/recordings/dictation-….wav
+local-ai-dictation benchmark --backend willow --runs 1 --fixture /tmp/local-ai-dictation-$UID/dictation-….wav
 ```
 
 The text is on the `transcript:` line. The command leaves the file in place;

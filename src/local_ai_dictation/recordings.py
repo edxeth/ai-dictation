@@ -1,4 +1,4 @@
-"""Captured dictation audio on disk, so a failed transcription never loses it."""
+"""Captured dictation audio in files, so a failed transcription never loses it."""
 
 from __future__ import annotations
 
@@ -29,9 +29,14 @@ _FULL_SCALE = 32768
 
 
 def recordings_dir(env: Mapping[str, str] | None = None) -> Path:
+    """The user's folder for recordings, which may vanish at a reboot.
+
+    Other users can write to the temporary directory too, so the folder has the
+    user ID in its name, and saving fails when another user owns it.
+    local-ai-dictation-toggle.sh names the same folder.
+    """
     source = os.environ if env is None else env
-    state_home = source.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
-    return Path(state_home) / "local-ai-dictation" / "recordings"
+    return Path(source.get("TMPDIR") or "/tmp") / f"local-ai-dictation-{os.getuid()}"
 
 
 def _dbfs(level: float) -> float:

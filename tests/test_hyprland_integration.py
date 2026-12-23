@@ -364,7 +364,10 @@ class _CrashingHandler(_FailedToggleHandler):
         ),
         pytest.param(
             _CrashingHandler,
-            ["The dictation bridge did not answer", "/local-ai-dictation/recordings"],
+            [
+                "The dictation bridge did not answer",
+                f"stays in /tmp/local-ai-dictation-{os.getuid()}",
+            ],
             id="bridge-died",
         ),
     ],
@@ -387,6 +390,7 @@ def test_hyprland_toggle_notifies_with_the_real_error(
 
     state_home = tmp_path / "state"
     env = os.environ.copy()
+    env.pop("TMPDIR")  # the default folder is /tmp
     env.update(
         {
             "HOME": str(tmp_path / "home"),

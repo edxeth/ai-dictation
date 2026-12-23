@@ -2238,7 +2238,7 @@ def test_bridge_shutdown_does_not_wait_for_a_native_inference(
     assert pastes == []
     assert payload["history"] == []
     assert payload["state"] == "stopped"
-    recordings = Path(os.environ["XDG_STATE_HOME"]) / "local-ai-dictation/recordings"
+    recordings = Path(os.environ["TMPDIR"]) / f"local-ai-dictation-{os.getuid()}"
     assert len(list(recordings.iterdir())) == 1
 
 

@@ -5,6 +5,8 @@ bridge_url="${LOCAL_AI_DICTATION_BRIDGE_URL:-http://127.0.0.1:8765}"
 bridge_launcher="${LOCAL_AI_DICTATION_BRIDGE_LAUNCHER:-$HOME/.local/bin/local-ai-dictation-bridge}"
 log_dir="${XDG_STATE_HOME:-$HOME/.local/state}/local-ai-dictation"
 log_file="$log_dir/hotkey.log"
+# The bridge keeps the audio here (recordings_dir in recordings.py).
+recordings_dir="${TMPDIR:-/tmp}/local-ai-dictation-$UID"
 login_command='local-ai-dictation willow-session login'
 
 mkdir -p "$log_dir"
@@ -168,9 +170,9 @@ if [ "$curl_status" -eq 28 ]; then
 fi
 if [ "$curl_status" -ne 0 ]; then
   if [ "$curl_status" -eq 28 ]; then
-    error="The dictation bridge did not answer within $toggle_curl_max_time s. Audio that it captured stays in $log_dir/recordings"
+    error="The dictation bridge did not answer within $toggle_curl_max_time s. Audio that it captured stays in $recordings_dir"
   elif [ "$curl_status" -ne 22 ]; then
-    error="The dictation bridge did not answer (${response//$'\n'/ }). Audio that it captured stays in $log_dir/recordings"
+    error="The dictation bridge did not answer (${response//$'\n'/ }). Audio that it captured stays in $recordings_dir"
   elif ! error="$(printf '%s' "$response" | bridge_error)"; then
     error="The dictation bridge answered with an error that could not be read"
   fi

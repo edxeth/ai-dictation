@@ -34,8 +34,7 @@ CHUNK = b"\x00\x40\x00\xc0" * 800
 
 def _recordings(group: str = ".") -> list[Path]:
     """The unresolved recordings, or those in the group's subdirectory."""
-    state = Path(os.environ["XDG_STATE_HOME"])
-    directory = state / "local-ai-dictation" / "recordings" / group
+    directory = Path(os.environ["TMPDIR"]) / f"local-ai-dictation-{os.getuid()}" / group
     return sorted(path for path in directory.glob("*") if path.is_file())
 
 
@@ -357,10 +356,10 @@ def test_a_killed_bridge_leaves_a_recording_that_can_be_transcribed(monkeypatch)
             for index in range(10):
                 on_audio_chunk(bytes([index, 0]) * 1600)
             # Another thread saves the audio; a WAV header is 44 bytes.
-            state = Path(os.environ["XDG_STATE_HOME"])
+            folder = Path(os.environ["TMPDIR"])
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline and [
-                path.stat().st_size for path in state.rglob("*.wav")
+                path.stat().st_size for path in folder.rglob("*.wav")
             ] != [44 + 32000]:
                 time.sleep(0.01)
             os.kill(os.getpid(), signal.SIGKILL)
@@ -526,7 +525,7 @@ def test_a_willow_result_with_only_unreadable_parts_is_a_failure(
     ],
 )
 def test_each_group_of_recordings_keeps_its_own_newest(make_bridge, transcriber, group):
-    directory = Path(os.environ["XDG_STATE_HOME"]) / "local-ai-dictation/recordings"
+    directory = Path(os.environ["TMPDIR"]) / f"local-ai-dictation-{os.getuid()}"
     yesterday = time.time() - 86400
     old = {}
     for name in (".", "blank", "delivered"):
@@ -945,7 +944,7 @@ def test_a_full_disk_does_not_stop_the_dictation(make_bridge, monkeypatch):
 
 
 def test_an_unusable_recordings_directory_does_not_stop_the_dictation(make_bridge):
-    blocker = Path(os.environ["XDG_STATE_HOME"]) / "local-ai-dictation"
+    blocker = Path(os.environ["TMPDIR"]) / f"local-ai-dictation-{os.getuid()}"
     blocker.write_text("a file where the directory belongs")
     bridge = make_bridge("tstt", transcriber=_raise("out of memory"))
 
@@ -957,7 +956,7 @@ def test_an_unusable_recordings_directory_does_not_stop_the_dictation(make_bridg
 # Requirement: only the 20 newest kept recordings stay, and the active one is
 # never deleted, also when the clock went back and every other file is newer.
 def test_old_recordings_are_deleted_but_never_the_active_one(make_bridge):
-    directory = Path(os.environ["XDG_STATE_HOME"]) / "local-ai-dictation/recordings"
+    directory = Path(os.environ["TMPDIR"]) / f"local-ai-dictation-{os.getuid()}"
     directory.mkdir(parents=True)
     tomorrow = time.time() + 86400
     old = [directory / f"dictation-old-{index:02}.wav" for index in range(25)]

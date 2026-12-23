@@ -16,6 +16,7 @@ pytest = importlib.import_module("pytest")
 def force_offline_test_environment(monkeypatch, tmp_path_factory) -> None:
     """Keep the automated test suite deterministic, offline and out of the user's state."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state")))
+    monkeypatch.setenv("TMPDIR", str(tmp_path_factory.mktemp("tmp")))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.delenv("PULSE_SERVER", raising=False)
 
