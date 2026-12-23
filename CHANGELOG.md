@@ -2,6 +2,39 @@
 
 All notable changes to AI Dictation are recorded here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+#### Recordings are kept so you can recover a dictation
+Refs: `51440bf`, `b43ce91`, `f575264`
+
+The bridge now writes the audio of every dictation to a private folder, `/tmp/local-ai-dictation-<your user ID>/` (or under `$TMPDIR`), while you speak. It keeps the newest 20 failed or incomplete recordings, the newest 20 without text in `blank/`, and the newest 20 successful ones in `delivered/`. Successful ones stay because Willow can leave out part of a long dictation without reporting an error. Audio in which the bridge hears no speech is still deleted.
+
+Transcribe a kept file again with `local-ai-dictation benchmark --backend willow --runs 1 --fixture FILE.wav`. A reboot usually clears `/tmp`, so copy a recording that you want to keep. See [Recover a dictation](README.md#recover-a-dictation).
+
+### Fixed
+
+- Fixed a stalled Willow connection that could hang the stop and block new recordings (`b43ce91`).
+- Fixed the next `Super+R` hiding a failure that happened while you were recording. It now shows the error first, and the press after that records (`b43ce91`).
+- Fixed the hotkey script writing transcripts to `hotkey.log` when a toggle failed (`51440bf`).
+
+#### Blank dictations no longer pass as successful
+Refs: `51440bf`
+
+When a model returned no text, the bridge reported success, showed nothing and discarded the audio. A blank Willow result is now retried up to two times. If there is still no text, with any model, you see an error with the path of the recording. Blank text no longer replaces your clipboard.
+
+The hotkey notification now shows the bridge's own error instead of always blaming the connection to Willow.
+
+#### Long Willow dictations survive a dropped connection
+Refs: `51440bf`, `01c6ba3`
+
+When Willow ended a session early, recording stopped too. Recording now continues until you stop it, and the bridge then sends the whole recording to a new session.
+
+Retries sent the audio all at once, and Willow could then return only the beginning of a long recording as if it were complete. The bridge now sends at most 8 seconds of audio per second, so a 6-minute recording takes about 50 seconds to send again. Time limits for Willow grow with the length of the recording.
+
+Restart the bridge, and copy the updated `local-ai-dictation-toggle.sh` and `local-ai-dictation-status.py` to your Hyprland and bar scripts directories to apply these fixes.
+
 ## [1.5.1] - 2026-12-13
 
 ### Fixed
