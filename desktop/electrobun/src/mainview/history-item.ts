@@ -55,9 +55,12 @@ export function renderHistoryItem(item: TranscriptHistoryItem, isCopied: boolean
     transcript ||
     (cancelled ? "Cancelled before recording started." : "No transcript text was returned.");
   const device = payload.device ? ` · ${escapeHtml(String(payload.device))}` : "";
-  // The engine stopped decoding early; the text is kept but its end may be missing.
-  const cutOff = payload.metadata?.truncated
-    ? `<div class="history-flag" title="The text was cut off, so the end may be missing.">Cut off, end may be missing</div>`
+  // The bridge knows that text or audio of this dictation may be missing, and
+  // its warning says where the recording is.
+  const warning = payload.metadata?.warning;
+  const flag = payload.metadata?.truncated ? "Cut off, end may be missing" : warning;
+  const cutOff = flag
+    ? `<div class="history-flag" title="${escapeHtml(String(warning ?? "The text was cut off, so the end may be missing."))}">${escapeHtml(String(flag))}</div>`
     : "";
   const copyAction = transcript
     ? `<button class="history-copy secondary ${isCopied ? "is-copied" : ""}" data-id="${escapeHtml(item.id)}" data-copy="${encodeURIComponent(transcript)}" aria-label="${isCopied ? "Copied" : "Copy transcript"}" title="${isCopied ? "Copied" : "Copy transcript"}">${renderHistoryActionIcon(isCopied)}</button>`

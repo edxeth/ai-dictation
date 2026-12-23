@@ -29,6 +29,15 @@ describe("history item", () => {
     expect(html).toContain('data-copy="The%20words%20before%20the%20cut"');
   });
 
+  test("shows the bridge's warning about missing text", () => {
+    const html = renderHistoryItem(
+      historyItem({ backend: "willow", warning: "Text may be missing. Recording kept: /a<b.wav" }),
+      false,
+    );
+
+    expect(html).toContain(">Text may be missing. Recording kept: /a&lt;b.wav</div>");
+  });
+
   test("does not mark a complete transcript", () => {
     const html = renderHistoryItem(historyItem({ backend: "cohere" }), false);
 

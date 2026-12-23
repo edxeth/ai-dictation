@@ -608,23 +608,35 @@ _CUT_OFF = TranscriptionResult(
     device="dgpu",
     metadata={"backend": "cohere", "truncated": "output truncated (status 18)"},
 )
+_UNREADABLE_PART = TranscriptionResult(
+    text="Some of the words",
+    device="cloud",
+    metadata={
+        "backend": "willow",
+        "warning": "Text may be missing. Recording kept: /state/dictation-4.wav",
+    },
+)
 _COMPLETE = TranscriptionResult(
     text="All the words", device="dgpu", metadata={"backend": "cohere"}
 )
 
 
-# F2: a hotkey stop whose transcript was cut off tells the user once that the
-# end may be missing. A cut-off transcript from an earlier press (still in the
-# payload as last_transcript and in history) and a complete one stay silent.
+# F2: a hotkey stop whose transcript is incomplete tells the user once, with the
+# bridge's warning when there is one. An incomplete transcript from an earlier
+# press (still in the payload as last_transcript and in history) and a complete
+# one stay silent.
 @pytest.mark.parametrize(
     ("earlier", "on_stop", "notified"),
     [
-        pytest.param(None, _CUT_OFF, True, id="cut-off-now"),
-        pytest.param(_CUT_OFF, _COMPLETE, False, id="complete-after-cut-off"),
-        pytest.param(_CUT_OFF, None, False, id="cut-off-from-earlier-press"),
+        pytest.param(None, _CUT_OFF, "end may be missing", id="cut-off-now"),
+        pytest.param(
+            None, _UNREADABLE_PART, "kept: /state/dictation-4.wav", id="warning-now"
+        ),
+        pytest.param(_CUT_OFF, _COMPLETE, None, id="complete-after-cut-off"),
+        pytest.param(_CUT_OFF, None, None, id="cut-off-from-earlier-press"),
     ],
 )
-def test_hyprland_toggle_notifies_when_the_stopped_transcript_was_cut_off(
+def test_hyprland_toggle_notifies_when_the_stopped_transcript_is_incomplete(
     tmp_path: Path, earlier, on_stop, notified
 ):
     controller = DictationBridgeController(backend="cohere")
@@ -682,7 +694,6 @@ def test_hyprland_toggle_notifies_when_the_stopped_transcript_was_cut_off(
     )
     if notified:
         assert len(notifications) == 1
-        assert "cut off" in notifications[0]
-        assert "end may be missing" in notifications[0]
+        assert notified in notifications[0]
     else:
         assert notifications == []

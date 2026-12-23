@@ -4,6 +4,10 @@ import base64
 import hashlib
 import io
 import json
+import os
+import socket
+import ssl
+import subprocess
 import threading
 import time
 import wave
@@ -540,6 +544,65 @@ def test_streaming_session_finish_unblocks_when_full_queue_is_cancelled(monkeypa
 
     assert finisher.is_alive() is False
     assert finish_errors
+
+
+@pytest.fixture(params=["ws", "wss"])
+def stalled_willow(request, tmp_path, monkeypatch):
+    """The endpoint of a server that stops reading after the handshake."""
+    tls = None
+    if request.param == "wss":
+        certificate, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes"]
+            + ["-keyout", str(key), "-out", str(certificate), "-days", "2"]
+            + ["-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"],
+            check=True,
+            capture_output=True,
+        )
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(certificate, key)
+        monkeypatch.setenv("SSL_CERT_FILE", str(certificate))
+    test_over = threading.Event()
+
+    def handler(connection):
+        connection.recv()
+        connection.send(WillowProtocol().encode("health_packet", {})[0])
+        # The library reads a few messages ahead, then nothing more.
+        test_over.wait(timeout=60)
+
+    with serve(handler, "127.0.0.1", 0, ssl=tls) as server:
+        server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.socket.getsockname()[1]
+        yield f"{request.param}://127.0.0.1:{port}/transcribe"
+        test_over.set()
+
+
+# A connection that stops moving data without closing blocks the send. The
+# library's close() waits for that send, so cancel() once hung for minutes, and
+# with it the stop, its watchdog and the next key press.
+def test_cancel_ends_a_session_that_is_blocked_in_a_send(stalled_willow, monkeypatch):
+    monkeypatch.setattr(willow_module, "AUDIO_QUEUE_PUT_TIMEOUT", 0.3)
+    session = WillowEngine(
+        access_token="test-token", endpoint=stalled_willow
+    ).start_streaming()
+    session.wait_ready()
+    noise = os.urandom(32_000)  # The connection compresses anything simpler.
+    with pytest.raises(ModelError, match="Timed out queueing Willow audio"):
+        for _ in range(2000):
+            session.send_audio(noise)
+
+    # The worker, the watchdog and the stop can all cancel at once.
+    cancels = [threading.Thread(target=session.cancel, daemon=True) for _ in range(3)]
+    started = time.monotonic()
+    for thread in cancels:
+        thread.start()
+    for thread in cancels:
+        thread.join(timeout=max(0, started + 5 - time.monotonic()))
+
+    assert not any(thread.is_alive() for thread in cancels)
+    with pytest.raises(ModelError, match="cancelled"):
+        session.finish()
 
 
 def test_finish_rejects_cancelled_empty_transcript():

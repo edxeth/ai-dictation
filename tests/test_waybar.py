@@ -613,21 +613,33 @@ def test_model_menu_reports_a_missing_picker(tmp_path, pickers, env, message):
     assert _calls(tmp_path, "pkill") == []
 
 
-# F2: the tooltip warns when the last transcript was cut off and still shows
+# F2: the tooltip warns when the last transcript is incomplete and still shows
 # the partial text; a complete transcript gets no warning.
-@pytest.mark.parametrize("cut_off", [True, False])
-def test_waybar_tooltip_warns_when_the_last_transcript_was_cut_off(tmp_path, cut_off):
+@pytest.mark.parametrize(
+    ("metadata", "warning"),
+    [
+        (
+            {"truncated": "output truncated (status 18)"},
+            "Warning: the text was cut off, so the end may be missing.",
+        ),
+        (
+            {"warning": "Text may be missing. Recording kept: /state/dictation-4.wav"},
+            "Warning: Text may be missing. Recording kept: /state/dictation-4.wav",
+        ),
+        ({}, None),
+    ],
+    ids=["cut-off", "warning", "complete"],
+)
+def test_waybar_tooltip_warns_when_the_last_transcript_is_incomplete(
+    tmp_path, metadata, warning
+):
     controller = DictationBridgeController(backend="cohere")
     controller._model_loaded = True
     controller._complete_session(
         TranscriptionResult(
             text="partial words",
             device="dgpu",
-            metadata=(
-                {"backend": "cohere", "truncated": "output truncated (status 18)"}
-                if cut_off
-                else {"backend": "cohere"}
-            ),
+            metadata={"backend": "cohere", **metadata},
         )
     )
     payload = controller.health_payload()
@@ -637,9 +649,5 @@ def test_waybar_tooltip_warns_when_the_last_transcript_was_cut_off(tmp_path, cut
 
     tooltip_lines = status["tooltip"].splitlines()
     assert "partial words" in tooltip_lines
-    warnings = [line for line in tooltip_lines if "cut off" in line]
-    if cut_off:
-        assert len(warnings) == 1
-        assert "end may be missing" in warnings[0]
-    else:
-        assert warnings == []
+    warnings = [line for line in tooltip_lines if "arning" in line]
+    assert warnings == ([warning] if warning else [])

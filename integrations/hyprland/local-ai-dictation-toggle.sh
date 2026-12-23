@@ -87,21 +87,27 @@ wait_for_ready_bridge() {
 # inside strings, so transcript text in other responses cannot match.
 model_loading_body='^\{"error": *"invalid_state", *"detail": *"Model is still loading'
 
-# Exit 0 when the response holds a transcript that was cut off and finished
-# after this key press ($1, epoch seconds). Older transcripts stay in the
-# payload as last_transcript, so the completion time decides.
-transcript_cut_off_since() {
+# Print the bridge's warning about a transcript that finished after this key
+# press ($1, epoch seconds), such as missing text; fail when there is none.
+# Older transcripts stay in the payload as last_transcript, so the completion
+# time decides.
+transcript_warning_since() {
   python3 -c '
 import json, sys
 try:
     session = json.load(sys.stdin)
     transcript = session.get("last_transcript") or {}
-    cut_off = (transcript.get("metadata") or {}).get("truncated")
+    metadata = transcript.get("metadata") or {}
+    warning = metadata.get("warning")
+    if not warning and metadata.get("truncated"):
+        warning = "The text was cut off, so the end may be missing."
     completed_at = session.get("last_completed_at")
     fresh = completed_at is not None and float(completed_at) >= float(sys.argv[1])
 except (ValueError, TypeError, AttributeError):
     sys.exit(1)
-sys.exit(0 if cut_off and fresh else 1)
+if not warning or not fresh:
+    sys.exit(1)
+print(warning)
 ' "$1"
 }
 
@@ -168,6 +174,6 @@ if [ "$curl_status" -ne 0 ]; then
 fi
 
 if command -v notify-send >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 \
-  && printf '%s' "$response" | transcript_cut_off_since "$pressed_at"; then
-  notify-send "AI Dictation" "The text was cut off, so the end may be missing." >/dev/null 2>&1 || true
+  && warning="$(printf '%s' "$response" | transcript_warning_since "$pressed_at")"; then
+  notify-send "AI Dictation" "$warning" >/dev/null 2>&1 || true
 fi

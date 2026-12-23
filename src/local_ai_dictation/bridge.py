@@ -44,7 +44,13 @@ from local_ai_dictation.errors import (
     NoTextError,
 )
 from local_ai_dictation.output import copy_transcript_to_clipboard, render_transcription
-from local_ai_dictation.recordings import Recording, recordings_dir
+from local_ai_dictation.recordings import (
+    BLANK,
+    DELIVERED,
+    UNRESOLVED,
+    Recording,
+    recordings_dir,
+)
 from local_ai_dictation.types import DictationConfig, TranscriptionResult
 
 BRIDGE_SCHEMA_VERSION = 1
@@ -379,6 +385,9 @@ class DictationBridgeController:
         self._last_transcript: dict[str, Any] | None = None
         self._last_error: str | None = None
         self._last_error_code: str | None = None
+        # A session failed before the user stopped it, so no request has
+        # returned the error yet. The next stop or toggle returns it.
+        self._error_unseen = False
         self._stderr_tail: list[str] = []
         self._history: list[dict[str, Any]] = []
 
@@ -549,6 +558,7 @@ class DictationBridgeController:
                 return
             self._last_error = message
             self._last_error_code = code
+            self._error_unseen = not self._stop_requested.is_set()
             self._state = "error"
             self._started_at = None
         self._notify_status()
@@ -693,16 +703,25 @@ class DictationBridgeController:
         with self._lock:
             return self._stop_requested.is_set() and self._recording_started_at is None
 
-    def _close_recording(self, recording: Recording, outcome: str, keep: bool) -> None:
-        """Keep or delete the session's audio and log how the session ended."""
-        if not recording.close(keep=keep):
+    def _close_recording(
+        self, recording: Recording, outcome: str, group: str | None
+    ) -> None:
+        """File or delete the session's audio and log how the session ended."""
+        with self._lock:
+            abandoned = self._session_abandoned
+        if abandoned and group in {BLANK, UNRESOLVED}:
+            group = UNRESOLVED
+            outcome = (
+                "shutdown" if self._shutdown_requested.is_set() else "stop_timeout"
+            )
+        if not recording.close(group):
             return
         finished_at = datetime.now().astimezone().isoformat(timespec="seconds")
         line = (
             f"Session result: time={finished_at} backend={self.backend} "
             f"{recording.describe()} outcome={outcome} attempts={recording.attempts}"
         )
-        notice = recording.notice() if keep else None
+        notice = recording.notice() if group is not None else None
         self._append_diagnostic(f"{line}. {notice}" if notice else line)
 
     @staticmethod
@@ -725,24 +744,24 @@ class DictationBridgeController:
         temp_path: str | None = None
         streaming_session: Any | None = None
         outcome = "error"
-        # True once the text is stored or there is nothing worth keeping.
-        resolved = False
+        # Where the recording goes; None when there is nothing worth keeping.
+        group: str | None = UNRESOLVED
         try:
             if self._e2e_mode:
                 self._run_e2e_session()
-                outcome, resolved = "e2e", True
+                outcome, group = "e2e", None
                 return
 
             self._ensure_runtime_loaded()
             if self._stop_requested.is_set() or self._shutdown_requested.is_set():
                 self._complete_cancelled_before_recording()
-                outcome, resolved = "cancelled", True
+                outcome, group = "cancelled", None
                 return
 
             self._ensure_model_loaded(config)
             if self._stop_requested.is_set() or self._shutdown_requested.is_set():
                 self._complete_cancelled_before_recording()
-                outcome, resolved = "cancelled", True
+                outcome, group = "cancelled", None
                 return
 
             if self._pyaudio_module is None:
@@ -771,7 +790,7 @@ class DictationBridgeController:
                 if streaming_session is not None:
                     streaming_session.cancel()
                 self._complete_cancelled_before_recording()
-                outcome, resolved = "cancelled", True
+                outcome, group = "cancelled", None
                 return
 
             # The recorder announces readiness when it receives real samples.
@@ -821,7 +840,7 @@ class DictationBridgeController:
 
             if not audio_data or self._stopped_before_ready():
                 self._complete_cancelled_before_recording()
-                outcome, resolved = "cancelled", True
+                outcome, group = "cancelled", None
                 return
 
             if self._retain_audio and len(audio_data) % 2 == 0:
@@ -891,8 +910,20 @@ class DictationBridgeController:
                                 streaming_session.send_audio(infer_audio_data)
                             if speech:
                                 self._append_diagnostic("🤖 Generating...")
-                                transcript_text = streaming_session.finish()
+                                try:
+                                    transcript_text = streaming_session.finish()
+                                finally:
+                                    for line in getattr(
+                                        streaming_session, "result_log", ()
+                                    ):
+                                        self._append_diagnostic(
+                                            f"Willow result: {line}"
+                                        )
                                 self._require_text(transcript_text)
+                                metadata = {"backend": config.backend}
+                                warning = getattr(streaming_session, "warning", None)
+                                if warning is not None:
+                                    metadata["warning"] = warning
                                 streaming_session = None
                                 transcription = TranscriptionResult(
                                     text=transcript_text,
@@ -901,7 +932,7 @@ class DictationBridgeController:
                                         if config.backend == "willow"
                                         else getattr(self._model, "_device", None)
                                     ),
-                                    metadata={"backend": config.backend},
+                                    metadata=metadata,
                                 )
                             else:
                                 streaming_session.cancel()
@@ -968,16 +999,32 @@ class DictationBridgeController:
                 return
             if self._copy_to_clipboard(transcription):
                 self._dispatch_paste(transcription)
-            resolved = self._complete_session(transcription)
-            outcome = (
-                "silence_filtered"
-                if transcription.metadata.get("silence_filtered")
-                else "text"
-            )
+            metadata = transcription.metadata
+            if metadata.get("truncated"):
+                metadata["warning"] = "The text was cut off, so the end may be missing."
+            if metadata.get("silence_filtered"):
+                outcome, group = "silence_filtered", None
+            elif "warning" in metadata:
+                outcome = "incomplete_text"
+            else:
+                outcome, group = "text", DELIVERED
+            self._close_recording(recording, outcome, group)
+            # Clients show the warning with the text.
+            if "warning" in metadata:
+                metadata["warning"] = self._with_recording_notice(
+                    metadata["warning"], recording
+                )
+            elif group is not None and not recording.saved:
+                metadata["warning"] = recording.notice()
+            self._complete_session(transcription)
         except Exception as exc:
             if isinstance(exc, NoTextError):
                 outcome = exc.outcome
+                # Noise is the usual cause of an explicit empty answer.
+                if outcome == NoTextError.outcome:
+                    group = BLANK
             self._append_diagnostic(f"Session error: {exc}")
+            self._close_recording(recording, outcome, group)
             self._set_session_error_unless_abandoned(
                 self._with_recording_notice(str(exc), recording),
                 exc.code if isinstance(exc, ModelError) else None,
@@ -989,12 +1036,8 @@ class DictationBridgeController:
             with self._lock:
                 self._active_streaming_session = None
                 self._replay_wait_s = 0.0
-                abandoned = self._session_abandoned
-            if abandoned and not resolved:
-                outcome = (
-                    "shutdown" if self._shutdown_requested.is_set() else "stop_timeout"
-                )
-            self._close_recording(recording, outcome, keep=not resolved)
+            # Does nothing when the text or the error was reported above.
+            self._close_recording(recording, outcome, group)
             if temp_path:
                 try:
                     import os
@@ -1126,7 +1169,7 @@ class DictationBridgeController:
         if thread is not None and thread.is_alive():
             thread.join(timeout=SHUTDOWN_JOIN_S)
             # Does nothing when the worker closed it in time.
-            self._close_recording(self._recording, "shutdown", keep=True)
+            self._close_recording(self._recording, "shutdown", UNRESOLVED)
         with self._lock:
             self._state = "stopped"
             self._started_at = None
@@ -1153,6 +1196,7 @@ class DictationBridgeController:
             self._paste_dispatched_at = None
             self._last_error = None
             self._last_error_code = None
+            self._error_unseen = False
             self._recording = Recording(self._recordings_dir, self._append_diagnostic)
             self._session_thread = threading.Thread(
                 target=self._session_worker, daemon=True
@@ -1164,6 +1208,9 @@ class DictationBridgeController:
 
     def stop_session(self) -> dict[str, Any]:
         with self._lock:
+            if self._error_unseen:
+                self._error_unseen = False
+                return self.get_session_payload()
             if self._state not in {"starting", "recording"}:
                 raise BridgeStateError(f"Cannot stop while session is {self._state}")
             self._stop_requested.set()
@@ -1190,18 +1237,19 @@ class DictationBridgeController:
                 thread.join(timeout=1.0)
         if not self._session_finished.is_set():
             recording = self._recording
-            message = self._with_recording_notice(
-                "Timed out waiting for session to stop", recording
-            )
             with self._lock:
                 delivering = self._session_delivering
                 if not delivering:
                     self._session_abandoned = True
+            if not delivering:
+                self._close_recording(recording, "stop_timeout", UNRESOLVED)
+                message = self._with_recording_notice(
+                    "Timed out waiting for session to stop", recording
+                )
+                with self._lock:
                     self._state = "error"
                     self._last_error = message
                     self._last_error_code = None
-            if not delivering:
-                self._close_recording(recording, "stop_timeout", keep=True)
                 self._notify_status()
                 raise TimeoutError(message)
             # The text is already on its way to the clipboard; report that
@@ -1213,7 +1261,8 @@ class DictationBridgeController:
     def toggle_session(self) -> dict[str, Any]:
         with self._lock:
             state = self._state
-        if state in {"starting", "recording"}:
+            error_unseen = self._error_unseen
+        if state in {"starting", "recording"} or error_unseen:
             return self.stop_session()
         if state == "transcribing":
             raise BridgeStateError("Session is still transcribing")

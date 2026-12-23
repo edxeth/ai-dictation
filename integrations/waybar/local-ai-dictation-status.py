@@ -233,14 +233,17 @@ def classify(payload: dict[str, object] | None) -> tuple[str, str, str, str]:
     model_loaded = bool(bridge.get("model_loaded"))
     last_error = session.get("last_error")
     transcript = None
-    cut_off = False
+    warning = ""
     fallback_device = None
     last_transcript = session.get("last_transcript")
     if isinstance(last_transcript, dict):
         transcript = str(last_transcript.get("transcript") or "").strip() or None
         metadata = last_transcript.get("metadata")
         if isinstance(metadata, dict):
-            cut_off = bool(metadata.get("truncated"))
+            if metadata.get("warning"):
+                warning = f"Warning: {metadata['warning']}\n"
+            elif metadata.get("truncated"):
+                warning = "Warning: the text was cut off, so the end may be missing.\n"
             # Set by Cohere when the NVIDIA GPU was too full to load it.
             if metadata.get("device_fallback") == "nvidia-out-of-memory":
                 fallback_device = (
@@ -283,11 +286,6 @@ def classify(payload: dict[str, object] | None) -> tuple[str, str, str, str]:
     if model_loaded:
         tooltip = f"{running_text} ready\nLeft click: record\nRight click: switch model"
         if transcript:
-            warning = (
-                "Warning: the text was cut off, so the end may be missing.\n"
-                if cut_off
-                else ""
-            )
             if fallback_device is not None:
                 warning += (
                     f"Ran on the {fallback_device}: the NVIDIA card did not have "

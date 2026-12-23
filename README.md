@@ -466,7 +466,9 @@ the notification's action copies `local-ai-dictation willow-session login`
 to the clipboard so the sign-in command can be pasted straight into a terminal
 (requires libnotify >= 0.8, a notification daemon with action support such as
 dunst, and wl-clipboard or xclip). Every other failure shows the bridge's own
-error and the path of the kept recording.
+error and the path of the kept recording. When a recording fails before you stop
+it, for example because the microphone disappears, the next `Super+R` shows that
+error, and the one after it records again.
 
 ### Waybar configuration
 
@@ -606,13 +608,24 @@ Hyprland and Waybar files are Linux-desktop examples, not requirements for WSL.
 Use Windows shortcuts, tray controls, or another client that calls the same
 bridge endpoints.
 
-## Recover a failed dictation
+## Recover a dictation
 
 While you record, the bridge writes the audio to
 `~/.local/state/local-ai-dictation/recordings/` (or under `$XDG_STATE_HOME`).
-It deletes the file when the text is stored or when it heard only silence. After
-an error, a blank result, a timeout, a restart or a crash the file stays, and the
-error message gives its path. The 20 newest files are kept.
+**This audio stays on disk, also after a successful dictation**, because a
+transcript can miss a part without any error. Only a recording in which the
+bridge heard no speech is deleted. The newest 20 of each kind stay:
+
+| Directory | Recordings |
+| --- | --- |
+| `recordings/` | Failed, timed out, interrupted, or with text that is known to be incomplete |
+| `recordings/blank/` | The model returned no text, often because of noise |
+| `recordings/delivered/` | Text delivered |
+
+A minute of audio takes about 2 MB. The files are readable only by you. To
+remove them, delete the directory. The error message gives the path of a failed
+recording. When the bridge knows that delivered text is incomplete, or that it
+could not save all the audio, a warning says so.
 
 Transcribe a kept recording again with any backend:
 
@@ -626,7 +639,8 @@ delete it when you have the text.
 If Willow ends a session while you still speak, recording continues, and the
 bridge sends the whole recording to a new session when you stop. For each session
 the bridge writes one `Session result` line to its output with the time, audio
-length and level, backend, outcome and number of attempts, but no text.
+length and level, backend, outcome and number of attempts, but no text. For each
+Willow answer a `Willow result` line gives the action types and text lengths.
 
 ## Bridge API
 
@@ -661,11 +675,11 @@ and transport security.
   installed.
 - Removing the canonical Willow session signs this application out locally but
   does not delete the Willow account.
-- The bridge deletes a recording once its text is stored, and keeps it when the
-  dictation fails (see [Recover a failed dictation](#recover-a-failed-dictation)).
-  Set `LOCAL_AI_DICTATION_RETAIN_AUDIO=1` only for explicit diagnostics: it also
-  keeps the last capture of a successful dictation. All WAV files are stored
-  under the app's private state directory with mode `0600`.
+- The bridge keeps the audio of recent dictations on disk, also of successful
+  ones (see [Recover a dictation](#recover-a-dictation)). Set
+  `LOCAL_AI_DICTATION_RETAIN_AUDIO=1` only for explicit diagnostics: it also
+  keeps the last capture as the microphone and as the model received it. All WAV
+  files are stored under the app's private state directory with mode `0600`.
 - Willow requests send active transcription audio to Willow's service.
 
 ## Verification

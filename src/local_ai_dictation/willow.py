@@ -12,7 +12,9 @@ import hashlib
 import json
 import os
 import queue
+import re
 import secrets
+import socket as socket_module
 import sys
 import tempfile
 import threading
@@ -20,7 +22,7 @@ import time
 import wave
 import webbrowser
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 from urllib.error import HTTPError
@@ -74,6 +76,10 @@ AUDIO_QUEUE_PUT_TIMEOUT = 1.0
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 _RESULT_KEYS = {"dictation_result", "result_actions"}
 _TEXT_ACTION_TYPES = {"paste", "save"}
+# An action type that may be logged; anything else could hold dictated text.
+_LOGGABLE_ACTION_TYPE = re.compile(r"[A-Za-z][A-Za-z_-]{0,31}")
+# How long cancel() waits for a polite close, and then for a forced one.
+CANCEL_WAIT_S = 1.0
 
 
 @dataclass(frozen=True)
@@ -634,7 +640,17 @@ class WillowProtocol:
         return envelope
 
 
-def _extract_transcript(envelope: Mapping[str, Any]) -> str | None:
+@dataclass(frozen=True)
+class _Result:
+    text: str
+    # Action types and text lengths, never text.
+    summary: str
+    # Willow sent a part that this client cannot read.
+    incomplete: bool
+
+
+def _read_result(envelope: Mapping[str, Any]) -> _Result | None:
+    """Return the result in the message; None when it is another message."""
     descriptor = envelope.get("d")
     if not isinstance(descriptor, dict) or descriptor.get("key") not in _RESULT_KEYS:
         return None
@@ -650,15 +666,26 @@ def _extract_transcript(envelope: Mapping[str, Any]) -> str | None:
     ):
         actions = data["result"]["actions"]
     else:
-        actions = []
-    texts = [
-        action["text"]
-        for action in actions
-        if isinstance(action, dict)
-        and action.get("type") in _TEXT_ACTION_TYPES
-        and isinstance(action.get("text"), str)
-    ]
-    return "".join(texts) if texts else None
+        # An unknown layout counts as one unreadable action.
+        actions = [data] if data else []
+    texts: list[str] = []
+    parts: list[str] = []
+    for action in actions:
+        fields = action if isinstance(action, dict) else {}
+        kind, text = fields.get("type"), fields.get("text")
+        if not isinstance(kind, str) or not _LOGGABLE_ACTION_TYPE.fullmatch(kind):
+            kind = "unknown"
+        part = f"{kind}:{len(text) if isinstance(text, str) else 'no text'}"
+        if kind in _TEXT_ACTION_TYPES and isinstance(text, str):
+            texts.append(text)
+        else:
+            part += " (skipped)"
+        parts.append(part)
+    return _Result(
+        text="".join(texts),
+        summary=", ".join(parts) or "no actions",
+        incomplete=len(texts) < len(actions),
+    )
 
 
 _STREAM_FINISH = object()
@@ -684,6 +711,10 @@ class WillowStreamingSession:
         self._replay_wait = 0.0
         self._transcript: str | None = None
         self._error: ModelError | None = None
+        # One line per result that Willow sent, without its text.
+        self.result_log: list[str] = []
+        # Set when the text of finish() is known to be incomplete.
+        self.warning: str | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -789,6 +820,7 @@ class WillowStreamingSession:
         return self._transcript or ""
 
     def cancel(self) -> None:
+        """End the session within 2 * CANCEL_WAIT_S, also when a send is blocked."""
         with self._state_lock:
             self._finish_requested = True
         self._cancelled.set()
@@ -800,11 +832,25 @@ class WillowStreamingSession:
             socket = self._socket
         if socket is None:
             return
+
+        def close() -> None:
+            try:
+                socket.close()
+            except Exception:
+                pass
+
+        # close() waits for a send in progress, which can block for minutes on a
+        # connection that stopped moving data. Shutting the TCP socket down ends
+        # that send. SSLSocket.shutdown() would first drop the encryption, and
+        # the blocked send could then go on in plain text.
+        threading.Thread(target=close, daemon=True).start()
+        if self._finished.wait(timeout=CANCEL_WAIT_S):
+            return
         try:
-            socket.close()
-        except Exception:
-            pass
-        self._finished.wait(timeout=1.0)
+            socket_module.socket.shutdown(socket.socket, socket_module.SHUT_RDWR)
+        except OSError:
+            pass  # Closed meanwhile.
+        self._finished.wait(timeout=CANCEL_WAIT_S)
 
     def _open_socket_until_cancelled(self) -> Any:
         holder: dict[str, Any] = {}
@@ -900,11 +946,20 @@ class WillowStreamingSession:
                     )
                 if pending:
                     self._engine._send(socket, protocol, "audio_packet", bytes(pending))
-                self._engine._skip_early_results(socket, protocol)
+                self._engine._skip_early_results(socket, protocol, self.result_log)
                 self._engine._send(socket, protocol, "flush_packet", {})
-                self._transcript = self._engine._wait_for_result(
-                    socket, protocol, self._engine._result_timeout + self._replay_wait
+                result = self._engine._wait_for_result(
+                    socket,
+                    protocol,
+                    self._engine._result_timeout + self._replay_wait,
+                    self.result_log,
                 )
+                if result.incomplete:
+                    self.warning = (
+                        "Willow sent a part that could not be read, "
+                        "so text may be missing."
+                    )
+                self._transcript = result.text
         except ModelError as exc:
             if not self._cancelled.is_set():
                 self._error = exc
@@ -999,7 +1054,10 @@ class WillowEngine:
     def transcribe_pcm(self, pcm: bytes) -> str:
         session = self.start_streaming()
         session.send_audio(pcm)
-        return session.finish()
+        text = session.finish()
+        if session.warning is not None:
+            print(session.warning, "; ".join(session.result_log), file=sys.stderr)
+        return text
 
     def start_streaming(self) -> WillowStreamingSession:
         return WillowStreamingSession(self)
@@ -1127,33 +1185,49 @@ class WillowEngine:
             )
         return descriptor.get("key")
 
-    def _skip_early_results(self, socket: Any, protocol: WillowProtocol) -> None:
+    def _skip_early_results(
+        self, socket: Any, protocol: WillowProtocol, log: list[str]
+    ) -> None:
         """Drop results that came before the flush: they miss the last audio."""
         while True:
             try:
-                self._message_key(self._receive(socket, protocol, 0))
+                envelope = self._receive(socket, protocol, 0)
             except TimeoutError:
                 return
+            self._message_key(envelope)
+            result = _read_result(envelope)
+            if result is not None:
+                log.append(f"{result.summary}; dropped, it came before the end")
 
     def _wait_for_result(
-        self, socket: Any, protocol: WillowProtocol, timeout: float
-    ) -> str:
+        self, socket: Any, protocol: WillowProtocol, timeout: float, log: list[str]
+    ) -> _Result:
         empty_result = False
+        incomplete = False
         while True:
             try:
                 envelope = self._receive(socket, protocol, timeout)
             except (ConnectionClosedOK, TimeoutError) as exc:
+                if incomplete:
+                    raise ModelError(
+                        MODEL_TRANSCRIBE_FAILED,
+                        "Willow sent a result that could not be read",
+                    ) from exc
                 if empty_result:
                     raise NoTextError(
                         MODEL_TRANSCRIBE_FAILED,
                         "Willow returned no text: it sent an empty result",
                     ) from exc
                 raise
-            key = self._message_key(envelope)
-            transcript = _extract_transcript(envelope)
-            if transcript is not None and transcript.strip():
-                return transcript
-            empty_result = empty_result or key in _RESULT_KEYS
+            self._message_key(envelope)
+            result = _read_result(envelope)
+            if result is None:
+                continue
+            log.append(result.summary)
+            incomplete = incomplete or result.incomplete
+            if result.text.strip():
+                return replace(result, incomplete=incomplete)
+            empty_result = True
 
 
 def load_engine(config: DictationConfig) -> WillowEngine:
