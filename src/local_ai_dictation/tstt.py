@@ -47,10 +47,12 @@ CPU_THREADS = 8
 # The CLI reads 16 kHz PCM16 WAV only and does not resample.
 MODEL_SAMPLE_RATE = 16000
 _DOWNLOAD_TIMEOUT_S = 60
-# Leaves 10 s of the bridge's 30 s stop wait for capture teardown and WAV
-# preparation, so a hung CLI fails the utterance before the bridge abandons it;
-# at about 0.007x real time 20 s still covers about 45 minutes of audio.
+# A hung CLI fails the utterance before the bridge abandons it: this leaves 10 s
+# of the bridge's 30 s stop wait for capture teardown and WAV preparation, and
+# the time added per second of audio is less than the bridge adds. The CLI
+# needed about 0.02 s per second of audio.
 RUN_TIMEOUT_S = 20
+RUN_TIMEOUT_PER_AUDIO_SECOND = 1.0
 # How long close() lets a terminated CLI exit before it kills it.
 _CLOSE_GRACE_S = 2
 _CHUNK_BYTES = 1 << 20
@@ -182,6 +184,9 @@ class TsttEngine:
         self._closed = False
 
     def _run(self, path: Path) -> str:
+        with wave.open(str(path), "rb") as wav_file:
+            audio_seconds = wav_file.getnframes() / wav_file.getframerate()
+        timeout = RUN_TIMEOUT_S + RUN_TIMEOUT_PER_AUDIO_SECOND * audio_seconds
         # An absolute path never starts with "-", so the CLI cannot read it
         # as an option.
         command = [
@@ -206,13 +211,12 @@ class TsttEngine:
             self._processes.add(process)
         try:
             try:
-                stdout, stderr = process.communicate(timeout=RUN_TIMEOUT_S)
+                stdout, stderr = process.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.communicate()
                 raise RuntimeError(
-                    f"tstt did not finish {path} within {RUN_TIMEOUT_S} s "
-                    "and was stopped"
+                    f"tstt did not finish {path} within {timeout:.1f} s and was stopped"
                 ) from None
         finally:
             with self._lock:

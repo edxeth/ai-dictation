@@ -45,7 +45,7 @@ notify_willow_session_expired() {
 health_curl_max_time="${LOCAL_AI_DICTATION_HEALTH_CURL_MAX_TIME:-2}"
 # Longer than the bridge's own stop wait (30 s, and about 8 s to end the session),
 # so the client gets the bridge's answer instead of timing out first. Only a long
-# recording that goes to Willow again takes longer; see wait_for_long_transcription.
+# recording can take longer; see wait_for_long_transcription.
 toggle_curl_max_time="${LOCAL_AI_DICTATION_TOGGLE_CURL_MAX_TIME:-70}"
 
 send_toggle() {

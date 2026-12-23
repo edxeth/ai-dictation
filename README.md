@@ -642,7 +642,9 @@ If Willow ends a session while you still speak, or the connection stalls,
 recording continues, and the bridge sends the whole recording to a new session
 when you stop. It sends at most 8 seconds of audio per second, because Willow
 silently cuts the text when audio arrives much faster. A 6-minute recording thus
-takes about 50 seconds; the hotkey and Waybar wait for it. For each session
+takes about 50 seconds; the hotkey and Waybar wait for it. A local model may
+take 30 seconds plus 3 seconds for each second that you recorded; after that the
+bridge treats it as stuck, reports an error and keeps the audio. For each session
 the bridge writes one `Session result` line to its output with the time, audio
 length and level, backend, outcome and number of attempts, but no text. For each
 Willow answer a `Willow result` line gives the action types and text lengths.

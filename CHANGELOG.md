@@ -17,6 +17,7 @@ Transcribe a kept file again with `local-ai-dictation benchmark --backend willow
 
 - Fixed a stalled Willow connection that could hang the stop and block new recordings (`b43ce91`).
 - Fixed the next `Super+R` hiding a failure that happened while you were recording. It now shows the error first, and the press after that records (`b43ce91`).
+- Fixed local models losing the text of a long recording when they needed more than 30 seconds, or 20 seconds for tstt. The bridge now also waits 3 seconds for each second that you recorded, and gives up only on a model that is stuck.
 - Fixed the hotkey script writing transcripts to `hotkey.log` when a toggle failed (`51440bf`).
 
 #### Blank dictations no longer pass as successful

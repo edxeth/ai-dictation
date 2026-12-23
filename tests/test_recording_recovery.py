@@ -996,6 +996,26 @@ def test_each_session_logs_its_audio_and_outcome(
     assert "secret words" not in log
 
 
+# Requirement: recordings have no length limit, so a local model that needs
+# longer than the usual stop wait for a long recording still delivers its text.
+def test_stop_waits_for_a_local_model_to_transcribe_a_long_recording(
+    make_bridge, monkeypatch
+):
+    monkeypatch.setattr(bridge_module, "SESSION_STOP_WAIT_S", 0.1)
+    finished = _local_result("the whole text")
+
+    def slow_transcriber(*args, **kwargs):
+        time.sleep(1.5)
+        return finished(*args, **kwargs)
+
+    bridge = make_bridge("tstt", transcriber=slow_transcriber)
+    bridge.record(chunks=200)
+
+    assert bridge.controller.stop_session()["last_transcript"]["transcript"] == (
+        "the whole text"
+    )
+
+
 # A long recording needs more time to be sent again than the usual stop wait,
 # so the stop waits for it instead of abandoning the session.
 def test_stop_waits_for_a_long_recording_to_be_sent_again(make_bridge, monkeypatch):

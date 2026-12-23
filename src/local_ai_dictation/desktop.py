@@ -28,7 +28,7 @@ class DesktopAppError(RuntimeError):
 DEFAULT_BRIDGE_HOST = "127.0.0.1"
 DEFAULT_BRIDGE_PORT = 8765
 # Longer than the bridge takes for a stop (see bridge.SESSION_STOP_WAIT_S), except
-# for a long recording that goes to Willow again.
+# for a long recording.
 BRIDGE_TOGGLE_TIMEOUT_S = 70.0
 DEFAULT_GUI_SMOKE_TIMEOUT_SECONDS = 120.0
 DEFAULT_GUI_AUTO_EXIT_MS = 1500

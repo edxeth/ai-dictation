@@ -68,11 +68,16 @@ WILLOW_FINALIZE_DEADLINE_S = 20.0
 WILLOW_REPLAYS_ALLOWED = 3
 # A retry starts only when this much time is left besides its replay.
 WILLOW_REPLAY_MARGIN_S = 3.0
+# Time that a local model may take for each second of audio, on top of the stop
+# wait. It only ends a model that hangs: the slowest one measured, Whisper on the
+# CPU, needed 0.72 s.
+LOCAL_WAIT_PER_AUDIO_SECOND = 3.0
 # How long stop_session waits for the session to finish before it reports a
-# timeout and abandons the session. The time for the replays comes on top, so
-# a long recording can take longer than a client waits for one answer. The
-# clients then ask for the state until it is no longer "transcribing":
-# local-ai-dictation-toggle.sh and desktop.run_bridge_toggle_command.
+# timeout and abandons the session. The time for Willow's replays or for the
+# local model comes on top (_transcription_wait_s), so a long recording can take
+# longer than a client waits for one answer. The clients then ask for the state
+# until it is no longer "transcribing": local-ai-dictation-toggle.sh and
+# desktop.run_bridge_toggle_command.
 SESSION_STOP_WAIT_S = 30.0
 # How long shutdown waits for the session worker before it leaves it to exit
 # with the process.
@@ -380,7 +385,8 @@ class DictationBridgeController:
         # Audio of the current or last session. Its methods can report through
         # _append_diagnostic, so do not call them with self._lock held.
         self._recording = Recording(self._recordings_dir, self._append_diagnostic)
-        self._replay_wait_s = 0.0
+        # Time beyond SESSION_STOP_WAIT_S that the current audio may take.
+        self._transcription_wait_s = 0.0
         self._state = "stopped"
         self._started_at: float | None = None
         self._recording_started_at: float | None = None
@@ -872,6 +878,12 @@ class DictationBridgeController:
                     16000,
                 )
 
+            if config.backend != "willow":
+                with self._lock:
+                    self._transcription_wait_s = (
+                        LOCAL_WAIT_PER_AUDIO_SECOND * len(infer_audio_data) / 32000
+                    )
+
             if streaming_session is not None:
                 # The backend handshake ran concurrently with capture; make sure
                 # it completed (and surface its error) before finalizing. For
@@ -889,7 +901,7 @@ class DictationBridgeController:
 
                     replay_s = replay_seconds(len(infer_audio_data))
                     with self._lock:
-                        self._replay_wait_s = WILLOW_REPLAYS_ALLOWED * replay_s
+                        self._transcription_wait_s = WILLOW_REPLAYS_ALLOWED * replay_s
                     finalize_deadline = (
                         time.monotonic()
                         + WILLOW_FINALIZE_DEADLINE_S
@@ -1048,7 +1060,7 @@ class DictationBridgeController:
                 self._wait_for_streaming_session(streaming_session)
             with self._lock:
                 self._active_streaming_session = None
-                self._replay_wait_s = 0.0
+                self._transcription_wait_s = 0.0
             # Does nothing when the text or the error was reported above.
             self._close_recording(recording, outcome, group)
             if temp_path:
@@ -1227,8 +1239,8 @@ class DictationBridgeController:
         if thread is not None:
             thread.join(timeout=min(self._transcript_timeout, SESSION_STOP_WAIT_S))
             with self._lock:
-                replay_wait = self._replay_wait_s
-            thread.join(timeout=replay_wait)
+                transcription_wait = self._transcription_wait_s
+            thread.join(timeout=transcription_wait)
         if not self._session_finished.is_set():
             with self._lock:
                 streaming_session = self._active_streaming_session

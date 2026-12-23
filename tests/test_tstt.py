@@ -437,10 +437,27 @@ def test_hung_cli_is_stopped_with_a_transcribe_error_naming_the_file(
     engine = tstt_module.load_engine()
     wav = _write_wav(tmp_path / "speech.wav", b"\0\0" * 1600, rate=16000, channels=1)
 
-    with pytest.raises(ModelError, match="speech.wav within 0.5 s") as error:
+    with pytest.raises(ModelError, match="speech.wav within 0.6 s") as error:
         model_module.transcribe_wav(engine, wav)
 
     assert error.value.code == MODEL_TRANSCRIBE_FAILED
+
+
+# Requirement: recordings have no length limit, so a long one gives the CLI
+# more time than a short one.
+def test_cli_gets_more_time_for_a_long_recording(
+    monkeypatch, installed_release, tmp_path
+):
+    binary = installed_release / "tstt-linux-x86_64"
+    binary.write_text("#!/bin/sh\nsleep 1\necho the whole text\n", encoding="utf-8")
+    _pin_release(monkeypatch, installed_release)
+    monkeypatch.setattr(tstt_module, "RUN_TIMEOUT_S", 0.1)
+    engine = tstt_module.load_engine()
+    wav = _write_wav(
+        tmp_path / "speech.wav", b"\0\0" * 16000 * 10, rate=16000, channels=1
+    )
+
+    assert model_module.transcribe_wav(engine, wav).text == "the whole text"
 
 
 # Contract: an unreadable WAV fails with an error that names the file.

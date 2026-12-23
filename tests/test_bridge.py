@@ -2350,19 +2350,23 @@ def test_bridge_keeps_the_timeout_error_when_a_late_inference_fails(monkeypatch)
 
 
 # F4: tstt's own run timeout fires while the bridge still waits for the stop,
-# with 10 s left for capture teardown and WAV preparation, so a hung CLI ends
+# for any length of audio, with 10 s left for capture teardown and WAV preparation, so a hung CLI ends
 # as an error the client is told about instead of as an abandoned session.
 def test_tstt_run_timeout_ends_inside_the_bridge_stop_wait():
     tstt_module = importlib.import_module("local_ai_dictation.tstt")
 
     assert tstt_module.RUN_TIMEOUT_S + 10 <= bridge_module.SESSION_STOP_WAIT_S
+    assert (
+        tstt_module.RUN_TIMEOUT_PER_AUDIO_SECOND
+        <= bridge_module.LOCAL_WAIT_PER_AUDIO_SECOND
+    )
 
 
 # The bridge reports the end of a stop before each client gives up: Willow's
 # finalize deadline fits in the stop wait with 10 s for the capture teardown,
 # and the clients outwait the stop wait and the 8 s that cancelling and a
-# delivery in progress can add. The time to send a long recording again has no
-# limit; the clients then wait while the bridge transcribes.
+# delivery in progress can add. The time for a long recording has no limit; the
+# clients then wait while the bridge transcribes.
 def test_stop_clients_wait_longer_than_the_bridge():
     desktop = importlib.import_module("local_ai_dictation.desktop")
     script = ROOT / "integrations/hyprland/local-ai-dictation-toggle.sh"
