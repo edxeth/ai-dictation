@@ -41,14 +41,37 @@ notify_willow_session_expired() {
 }
 
 health_curl_max_time="${LOCAL_AI_DICTATION_HEALTH_CURL_MAX_TIME:-2}"
-# Longer than the bridge's own stop wait (30 s, up to 30 s more to send a long
-# recording to Willow again, about 6 s to deliver), so the client always gets
-# the bridge's answer instead of timing out first.
+# Longer than the bridge's own stop wait (30 s, and about 8 s to end the session),
+# so the client gets the bridge's answer instead of timing out first. Only a long
+# recording that goes to Willow again takes longer; see wait_for_long_transcription.
 toggle_curl_max_time="${LOCAL_AI_DICTATION_TOGGLE_CURL_MAX_TIME:-70}"
 
 send_toggle() {
   curl_status=0
   response="$(curl --max-time "$toggle_curl_max_time" --fail-with-body -sS --request POST "$bridge_url/session/toggle" 2>&1)" || curl_status=$?
+}
+
+# Take the final session as the answer to a toggle that is still transcribing.
+# The bridge bounds that time by the length of the recording, so there is no
+# limit here; a bridge that stops answering ends the wait after three tries.
+wait_for_long_transcription() {
+  local session failures=0
+  while [ "$failures" -lt 3 ]; do
+    if ! session="$(curl --max-time "$health_curl_max_time" -fsS "$bridge_url/session" 2>/dev/null)"; then
+      failures=$((failures + 1))
+    elif printf '%s' "$session" | grep -Eq '"state"[[:space:]]*:[[:space:]]*"transcribing"'; then
+      failures=0
+      sleep 1
+    else
+      response="$session"
+      curl_status=0
+      # The status that the toggle gives for a failed session (HTTP 500).
+      if printf '%s' "$session" | grep -Eq '"state"[[:space:]]*:[[:space:]]*"error"'; then
+        curl_status=22
+      fi
+      return
+    fi
+  done
 }
 
 # Wait until the bridge answers health checks and has finished loading its
@@ -139,6 +162,9 @@ send_toggle
 if [ "$curl_status" -eq 7 ] || { [ "$curl_status" -eq 22 ] && printf '%s\n' "$response" | grep -Eq "$model_loading_body"; }; then
   wait_for_ready_bridge
   send_toggle
+fi
+if [ "$curl_status" -eq 28 ]; then
+  wait_for_long_transcription
 fi
 if [ "$curl_status" -ne 0 ]; then
   if [ "$curl_status" -eq 28 ]; then

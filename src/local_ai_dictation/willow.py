@@ -45,6 +45,11 @@ from local_ai_dictation.errors import (
 from local_ai_dictation.types import DictationConfig, TranscriptionResult
 
 
+def replay_seconds(pcm_bytes: int) -> float:
+    """How long a session needs to send this much audio at full speed."""
+    return pcm_bytes / PCM_BYTES_PER_SECOND / MAX_SEND_SPEED
+
+
 def _model_error_for_socket_failure(exc: Exception) -> ModelError:
     text = str(exc)
     lowered = text.lower()
@@ -67,10 +72,16 @@ DEFAULT_SESSION_PATH = (
 )
 PCM_PACKET_BYTES = 1024
 PCM_BYTES_PER_SECOND = 32_000
-# A replayed recording is sent faster than real time, so its upload and most of
-# its transcription still lie ahead when finish() starts. Extra wait per second
-# of audio sent ahead of real time; 0.1 allows for an uplink of 2.6 Mbit/s.
-REPLAY_WAIT_PER_AUDIO_SECOND = 0.1
+# The most audio per second that a session sends, in seconds of audio. Measured
+# on 2026-12-23: Willow gave the full text at 8 (361 s of audio, 4 of 4 runs).
+# At 16, and for more than 30 s at once, it returned text for only the start of
+# the audio as a normal result, or closed the session.
+MAX_SEND_SPEED = 8
+# The kernel sends what it holds at once when a stalled network recovers, so it
+# may hold only a few seconds of audio.
+SEND_BUFFER_BYTES = 128 * 1024
+# A session ends when one packet cannot be sent for this long.
+SEND_STALL_S = 10.0
 AUDIO_QUEUE_MAX_CHUNKS = 512
 AUDIO_QUEUE_PUT_TIMEOUT = 1.0
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
@@ -707,8 +718,9 @@ class WillowStreamingSession:
         self._socket: Any | None = None
         self._finish_requested = False
         self._audio_bytes = 0
-        self._first_audio_at: float | None = None
-        self._replay_wait = 0.0
+        self._next_send_at = 0.0
+        # finish() gives up when the worker does not move this in time.
+        self._progress_deadline = 0.0
         self._transcript: str | None = None
         self._error: ModelError | None = None
         # One line per result that Willow sent, without its text.
@@ -754,8 +766,6 @@ class WillowStreamingSession:
                 # while capture was still feeding it. Drop further audio quietly;
                 # the underlying error surfaces through wait_ready()/finish().
                 return
-            if self._first_audio_at is None:
-                self._first_audio_at = time.monotonic()
             self._audio_bytes += len(pcm)
         self._enqueue(bytes(pcm), deadline=time.monotonic() + AUDIO_QUEUE_PUT_TIMEOUT)
 
@@ -777,41 +787,31 @@ class WillowStreamingSession:
             )
 
     def finish(self) -> str:
-        with self._state_lock:
-            if self._first_audio_at is not None and not self._finish_requested:
-                ahead = (
-                    self._audio_bytes / PCM_BYTES_PER_SECOND
-                    - time.monotonic()
-                    + self._first_audio_at
-                )
-                self._replay_wait = max(0.0, ahead) * REPLAY_WAIT_PER_AUDIO_SECOND
-        budget = self._engine._bounded_timeout(
-            self._engine._connect_timeout
-            + self._engine._result_timeout
-            + 2.0
-            + self._replay_wait
+        """Return the text; fail when the session makes no progress.
+
+        Sending takes as long as the audio needs, so there is no total limit
+        here; the caller sets one with set_operation_deadline().
+        """
+        self._progress_deadline = time.monotonic() + (
+            SEND_STALL_S
+            if self._ready.is_set()
+            else self._engine._connect_timeout + self._engine._result_timeout + 2.0
         )
-        if budget <= 0:
-            self.cancel()
-            raise ModelError(
-                MODEL_TRANSCRIBE_FAILED,
-                "Timed out waiting for Willow streaming transcription",
-            )
-        deadline = time.monotonic() + budget
         enqueue_finish = False
         with self._state_lock:
             if not self._finish_requested:
                 self._finish_requested = True
                 enqueue_finish = True
         if enqueue_finish:
-            self._enqueue(_STREAM_FINISH, deadline=deadline)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not self._finished.wait(timeout=remaining):
-            self.cancel()
-            raise ModelError(
-                MODEL_TRANSCRIBE_FAILED,
-                "Timed out waiting for Willow streaming transcription",
-            )
+            self._enqueue(_STREAM_FINISH, deadline=self._progress_deadline)
+        while not self._finished.wait(timeout=0.05):
+            remaining = self._progress_deadline - time.monotonic()
+            if self._engine._bounded_timeout(remaining) <= 0:
+                self.cancel()
+                raise ModelError(
+                    MODEL_TRANSCRIBE_FAILED,
+                    "Timed out waiting for Willow streaming transcription",
+                )
         self._raise_if_failed()
         if self._cancelled.is_set():
             raise ModelError(
@@ -915,6 +915,20 @@ class WillowStreamingSession:
         self._raise_if_failed()
         raise RuntimeError("Willow streaming session ended before audio could be sent")
 
+    def _send_audio_packet(
+        self, socket: Any, protocol: WillowProtocol, packet: bytes
+    ) -> None:
+        """Send at most at MAX_SEND_SPEED; time lost is not caught up.
+
+        All audio passes here, so nothing that queued up, for a replay, a slow
+        handshake or a stalled network, can reach Willow in a burst.
+        """
+        self._cancelled.wait(max(0.0, self._next_send_at - time.monotonic()))
+        now = time.monotonic()
+        self._progress_deadline = now + SEND_STALL_S
+        self._engine._send(socket, protocol, "audio_packet", packet)
+        self._next_send_at = now + replay_seconds(len(packet))
+
     def _run(self) -> None:
         try:
             self._engine._ensure_fresh_session()
@@ -933,10 +947,13 @@ class WillowStreamingSession:
                     if item is _STREAM_FINISH:
                         break
                     pending.extend(item)
-                    while len(pending) >= PCM_PACKET_BYTES:
+                    while (
+                        len(pending) >= PCM_PACKET_BYTES
+                        and not self._cancelled.is_set()
+                    ):
                         packet = bytes(pending[:PCM_PACKET_BYTES])
                         del pending[:PCM_PACKET_BYTES]
-                        self._engine._send(socket, protocol, "audio_packet", packet)
+                        self._send_audio_packet(socket, protocol, packet)
 
                 if self._cancelled.is_set():
                     return
@@ -945,14 +962,16 @@ class WillowStreamingSession:
                         "Willow PCM stream ended with an incomplete sample"
                     )
                 if pending:
-                    self._engine._send(socket, protocol, "audio_packet", bytes(pending))
+                    self._send_audio_packet(socket, protocol, bytes(pending))
                 self._engine._skip_early_results(socket, protocol, self.result_log)
                 self._engine._send(socket, protocol, "flush_packet", {})
+                # Observed: 1 to 2 s for 361 s of audio. Longer audio gets more.
+                result_timeout = self._engine._result_timeout + replay_seconds(
+                    self._audio_bytes
+                )
+                self._progress_deadline = time.monotonic() + result_timeout + 2.0
                 result = self._engine._wait_for_result(
-                    socket,
-                    protocol,
-                    self._engine._result_timeout + self._replay_wait,
-                    self.result_log,
+                    socket, protocol, result_timeout, self.result_log
                 )
                 if result.incomplete:
                     self.warning = (
@@ -1078,12 +1097,16 @@ class WillowEngine:
             raise ModelError(
                 MODEL_TRANSCRIBE_FAILED, "Timed out preparing Willow streaming session"
             )
-        return connect(
+        connection = connect(
             endpoint,
             additional_headers={"Authorization": f"Bearer {self._access_token}"},
             open_timeout=open_timeout,
             close_timeout=0.5,
         )
+        connection.socket.setsockopt(
+            socket_module.SOL_SOCKET, socket_module.SO_SNDBUF, SEND_BUFFER_BYTES
+        )
+        return connection
 
     def _initialize_realtime_socket(
         self, socket: Any, protocol: WillowProtocol

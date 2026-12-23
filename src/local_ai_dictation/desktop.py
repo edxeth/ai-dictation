@@ -27,7 +27,8 @@ class DesktopAppError(RuntimeError):
 
 DEFAULT_BRIDGE_HOST = "127.0.0.1"
 DEFAULT_BRIDGE_PORT = 8765
-# Longer than the bridge's longest answer to a stop (see bridge.SESSION_STOP_WAIT_S).
+# Longer than the bridge takes for a stop (see bridge.SESSION_STOP_WAIT_S), except
+# for a long recording that goes to Willow again.
 BRIDGE_TOGGLE_TIMEOUT_S = 70.0
 DEFAULT_GUI_SMOKE_TIMEOUT_SECONDS = 120.0
 DEFAULT_GUI_AUTO_EXIT_MS = 1500
@@ -290,6 +291,21 @@ def wait_for_bridge(
     return False
 
 
+def _wait_for_long_transcription(url: str) -> dict[str, Any]:
+    """Return the session once it is no longer transcribing.
+
+    The bridge bounds that time by the length of the recording.
+    """
+    while True:
+        with urlopen(f"{url}/session", timeout=10.0) as response:
+            session = json.loads(response.read().decode("utf-8"))
+        if session.get("state") == "error":
+            raise DesktopAppError(str(session.get("last_error")))
+        if session.get("state") != "transcribing":
+            return session
+        time.sleep(1.0)
+
+
 def run_bridge_toggle_command(namespace: Any) -> int:
     host = str(getattr(namespace, "host", DEFAULT_BRIDGE_HOST))
     port = int(getattr(namespace, "port", DEFAULT_BRIDGE_PORT))
@@ -300,8 +316,11 @@ def run_bridge_toggle_command(namespace: Any) -> int:
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urlopen(request, timeout=BRIDGE_TOGGLE_TIMEOUT_S) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+        try:
+            with urlopen(request, timeout=BRIDGE_TOGGLE_TIMEOUT_S) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except TimeoutError:
+            payload = _wait_for_long_transcription(bridge_url(host, port))
     except HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace").strip()
         raise DesktopAppError(

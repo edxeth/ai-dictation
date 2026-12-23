@@ -2360,17 +2360,16 @@ def test_tstt_run_timeout_ends_inside_the_bridge_stop_wait():
 
 # The bridge reports the end of a stop before each client gives up: Willow's
 # finalize deadline fits in the stop wait with 10 s for the capture teardown,
-# and the clients outwait the stop wait, the replay of a long recording and
-# the 7 s that cancelling and a delivery in progress can add.
+# and the clients outwait the stop wait and the 8 s that cancelling and a
+# delivery in progress can add. The time to send a long recording again has no
+# limit; the clients then wait while the bridge transcribes.
 def test_stop_clients_wait_longer_than_the_bridge():
     desktop = importlib.import_module("local_ai_dictation.desktop")
     script = ROOT / "integrations/hyprland/local-ai-dictation-toggle.sh"
     curl_limit = re.search(
         r"TOGGLE_CURL_MAX_TIME:-(\d+)", script.read_text(encoding="utf-8")
     )
-    longest_stop = (
-        bridge_module.SESSION_STOP_WAIT_S + bridge_module.WILLOW_MAX_REPLAY_WAIT_S + 7
-    )
+    longest_stop = bridge_module.SESSION_STOP_WAIT_S + 8
 
     assert (
         bridge_module.WILLOW_FINALIZE_DEADLINE_S + 10

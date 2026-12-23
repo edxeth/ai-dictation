@@ -583,6 +583,8 @@ def stalled_willow(request, tmp_path, monkeypatch):
 # with it the stop, its watchdog and the next key press.
 def test_cancel_ends_a_session_that_is_blocked_in_a_send(stalled_willow, monkeypatch):
     monkeypatch.setattr(willow_module, "AUDIO_QUEUE_PUT_TIMEOUT", 0.3)
+    # Fill the connection at once; this test is not about the pace.
+    monkeypatch.setattr(willow_module, "MAX_SEND_SPEED", 10_000, raising=False)
     session = WillowEngine(
         access_token="test-token", endpoint=stalled_willow
     ).start_streaming()
@@ -605,6 +607,23 @@ def test_cancel_ends_a_session_that_is_blocked_in_a_send(stalled_willow, monkeyp
         session.finish()
 
 
+# The time to send a long recording again grows with its length, so a connection
+# that stalls meanwhile must end the attempt on its own.
+def test_finish_gives_up_when_the_connection_stalls(stalled_willow, monkeypatch):
+    monkeypatch.setattr(willow_module, "SEND_STALL_S", 0.5, raising=False)
+    session = WillowEngine(
+        access_token="test-token", endpoint=stalled_willow
+    ).start_streaming()
+    session.wait_ready()
+    session.send_audio(os.urandom(32_000 * 120))  # 15 s at full speed.
+
+    started = time.monotonic()
+    with pytest.raises(ModelError, match="Timed out"):
+        session.finish()
+
+    assert time.monotonic() - started < 8
+
+
 def test_finish_rejects_cancelled_empty_transcript():
     engine = WillowEngine(access_token="test-token")
     session = WillowStreamingSession.__new__(WillowStreamingSession)
@@ -614,8 +633,7 @@ def test_finish_rejects_cancelled_empty_transcript():
     session._finished = threading.Event()
     session._finished.set()
     session._finish_requested = True
-    session._first_audio_at = None
-    session._replay_wait = 0.0
+    session._ready = threading.Event()
     session._state_lock = threading.Lock()
     session._transcript = ""
     session._error = None
@@ -717,9 +735,9 @@ def test_finish_does_not_return_a_result_from_before_the_flush():
     )
 
 
-# A replayed recording is sent at once, so Willow still has all of it to
-# transcribe when the result wait starts: the wait grows with the audio.
-def test_finish_waits_longer_for_audio_sent_faster_than_real_time():
+# A fixed wait for the result would make some length of recording fail always,
+# so the wait grows with the audio.
+def test_finish_waits_longer_for_the_result_of_a_longer_recording():
     def slow_result(reply):
         time.sleep(0.8)
         _text("Replayed")(reply)

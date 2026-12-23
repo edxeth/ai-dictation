@@ -60,14 +60,19 @@ DIAGNOSTIC_MODEL_INPUT_FILENAME = "last-capture-16k.wav"
 HYPRCTL_TIMEOUT_SECONDS = 0.25
 WILLOW_STREAMING_RETRY_LIMIT = 2
 WILLOW_STREAMING_RETRY_DELAYS_S = (1.0, 2.0)
+# Time to transcribe after the stop, plus WILLOW_REPLAYS_ALLOWED times the time
+# that sending the whole recording again takes (willow.replay_seconds). Three
+# leave room for one full replay also when the live session failed as late as it
+# can: its own wait for the result grows by one.
 WILLOW_FINALIZE_DEADLINE_S = 20.0
-# Most time that a long recording adds to the finalize deadline, because a retry
-# uploads all of it again (willow.REPLAY_WAIT_PER_AUDIO_SECOND per second).
-WILLOW_MAX_REPLAY_WAIT_S = 30.0
+WILLOW_REPLAYS_ALLOWED = 3
+# A retry starts only when this much time is left besides its replay.
+WILLOW_REPLAY_MARGIN_S = 3.0
 # How long stop_session waits for the session to finish before it reports a
-# timeout and abandons the session. The replay wait comes on top. Clients of
-# the stop request must wait longer than both plus about 6 s for the delivery:
-# local-ai-dictation-toggle.sh and desktop.BRIDGE_TOGGLE_TIMEOUT_S.
+# timeout and abandons the session. The time for the replays comes on top, so
+# a long recording can take longer than a client waits for one answer. The
+# clients then ask for the state until it is no longer "transcribing":
+# local-ai-dictation-toggle.sh and desktop.run_bridge_toggle_command.
 SESSION_STOP_WAIT_S = 30.0
 # How long shutdown waits for the session worker before it leaves it to exit
 # with the process.
@@ -880,11 +885,15 @@ class DictationBridgeController:
                     infer_audio_data, 16000, vad_mode=config.vad_mode
                 )
                 if willow_finalize:
-                    replay_wait = self._willow_replay_wait(infer_audio_data)
+                    from local_ai_dictation.willow import replay_seconds
+
+                    replay_s = replay_seconds(len(infer_audio_data))
                     with self._lock:
-                        self._replay_wait_s = replay_wait
+                        self._replay_wait_s = WILLOW_REPLAYS_ALLOWED * replay_s
                     finalize_deadline = (
-                        time.monotonic() + WILLOW_FINALIZE_DEADLINE_S + replay_wait
+                        time.monotonic()
+                        + WILLOW_FINALIZE_DEADLINE_S
+                        + WILLOW_REPLAYS_ALLOWED * replay_s
                     )
                     self._set_operation_deadline(finalize_deadline)
                     self._arm_finalize_watchdog(streaming_session, finalize_deadline)
@@ -951,8 +960,12 @@ class DictationBridgeController:
                                 finalize_deadline
                             ):
                                 self._raise_finalize_failure(exc)
-                            if not self._should_retry_streaming_error(
-                                config, exc, streaming_attempt
+                            if (
+                                not self._should_retry_streaming_error(
+                                    config, exc, streaming_attempt
+                                )
+                                or finalize_deadline - time.monotonic()
+                                < replay_s + WILLOW_REPLAY_MARGIN_S
                             ):
                                 raise
                             streaming_attempt += 1
@@ -1052,18 +1065,6 @@ class DictationBridgeController:
         wait_finished = getattr(streaming_session, "wait_finished", None)
         if callable(wait_finished):
             wait_finished()
-
-    @staticmethod
-    def _willow_replay_wait(audio_data: bytes) -> float:
-        from local_ai_dictation.willow import (
-            PCM_BYTES_PER_SECOND,
-            REPLAY_WAIT_PER_AUDIO_SECOND,
-        )
-
-        audio_seconds = len(audio_data) / PCM_BYTES_PER_SECOND
-        return min(
-            audio_seconds * REPLAY_WAIT_PER_AUDIO_SECOND, WILLOW_MAX_REPLAY_WAIT_S
-        )
 
     def _start_replay_session(self, finalize_deadline: float) -> Any:
         streaming_session = self._model.start_streaming()
@@ -1227,7 +1228,7 @@ class DictationBridgeController:
             thread.join(timeout=min(self._transcript_timeout, SESSION_STOP_WAIT_S))
             with self._lock:
                 replay_wait = self._replay_wait_s
-            thread.join(timeout=min(self._transcript_timeout, replay_wait))
+            thread.join(timeout=replay_wait)
         if not self._session_finished.is_set():
             with self._lock:
                 streaming_session = self._active_streaming_session

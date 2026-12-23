@@ -102,7 +102,9 @@ type DesktopRPC = {
 };
 
 const rpc = Electroview.defineRPC<DesktopRPC>({
-  maxRequestTime: 30000,
+  // A stop answers when the text is ready, which takes minutes for a long
+  // recording that goes to Willow again. The bridge bounds that time.
+  maxRequestTime: Infinity,
   handlers: {
     requests: {
       getAutomationSnapshot: async () => buildRendererAutomationSnapshot(currentState),

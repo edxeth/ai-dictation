@@ -13,18 +13,21 @@ import threading
 import time
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from websockets.sync.server import serve
 
 from local_ai_dictation import bridge as bridge_module
+from local_ai_dictation import desktop
 from local_ai_dictation import recordings as recordings_module
 from local_ai_dictation import willow as willow_module
 from local_ai_dictation.dictation import CaptureInterruptedError
 from local_ai_dictation.errors import MODEL_TRANSCRIBE_FAILED, ModelError
 from local_ai_dictation.types import TranscriptionResult
 
-SRC = Path(__file__).resolve().parents[1] / "src"
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
 # 0.1 s of a square wave at half of full scale (-6 dBFS).
 CHUNK = b"\x00\x40\x00\xc0" * 800
 
@@ -55,7 +58,14 @@ def _pcm(path: Path) -> bytes:
 class _Microphone:
     """Delivers chunks like the real recorder until the stop, and counts them."""
 
-    def __init__(self, *, fail_after: int | None = None, chunk: bytes = CHUNK) -> None:
+    def __init__(
+        self,
+        *,
+        fail_after: int | None = None,
+        silent_after: int | None = None,
+        chunk: bytes = CHUNK,
+    ) -> None:
+        self.silent_after = silent_after
         self.captured = bytearray()
         self.fail_after = fail_after
         self.chunk = chunk
@@ -67,6 +77,9 @@ class _Microphone:
         self.captured.clear()
         deadline = time.monotonic() + 5
         while not stop_requested() and time.monotonic() < deadline:
+            if len(self.captured) == (self.silent_after or -1) * len(self.chunk):
+                time.sleep(0.005)
+                continue
             self.captured.extend(self.chunk)
             if on_audio_chunk is not None:
                 on_audio_chunk(self.chunk)
@@ -210,13 +223,30 @@ def _raise(message: str):
 class _WillowServer:
     """A local Willow that answers every session with the given actions.
 
-    A session for which stalls(index) is true gets no answer: after the
-    handshake the server stops reading its messages.
+    `first` tells how the first session goes wrong: "stalls" stops reading after
+    the handshake, "closes" ends it there. The other options describe every
+    session: the time before the handshake, a pause in reading after the first
+    second of audio, and how much audio may wait while the server transcribes at
+    `max_speed`. Like Willow, it silently ignores the audio after more.
     """
 
-    def __init__(self, actions, stalls) -> None:
+    def __init__(
+        self,
+        actions,
+        *,
+        first: str | None = None,
+        handshake_s: float = 0.0,
+        pause_s: float = 0.0,
+        max_speed: float = 9.0,
+        max_ahead_s: float = float("inf"),
+    ) -> None:
         self.actions = actions
-        self.stalls = stalls
+        self.first = first
+        self.handshake_s = handshake_s
+        self.pause_s = pause_s
+        self.max_speed = max_speed
+        self.max_ahead_s = max_ahead_s
+        # The audio that each session took into account.
         self.audio: list[bytearray] = []
         self.closing = threading.Event()
         self.server = serve(self._handle, "127.0.0.1", 0, max_size=None)
@@ -248,17 +278,31 @@ class _WillowServer:
             return envelope["d"]["key"], envelope["d"]["data"]
 
         assert receive()[0] == "health_packet"
+        self.closing.wait(timeout=self.handshake_s)
         socket.send(outgoing.encode("health_packet", {})[0])
         while receive()[0] != "press_enter_enabled":
             pass
-        if self.stalls(index):
+        if index == 0 and self.first == "stalls":
             self.closing.wait(timeout=60)
+        if index == 0 and self.first is not None:
             return
+        arrived, ahead_s, overrun, pause_s = 0, 0.0, False, self.pause_s
+        transcribed_at = time.monotonic()
         while True:
             key, data = receive()
             if key == "flush_packet":
                 break
-            received.extend(data)
+            arrived += len(data)
+            now = time.monotonic()
+            ahead_s = max(0.0, ahead_s - (now - transcribed_at) * self.max_speed)
+            ahead_s += len(data) / 32000
+            transcribed_at = now
+            overrun = overrun or ahead_s > self.max_ahead_s
+            if not overrun:
+                received.extend(data)
+            if arrived > 32000 and pause_s:
+                self.closing.wait(timeout=pause_s)
+                pause_s = 0.0
         socket.send(outgoing.encode("result_actions", self.actions)[0])
         socket.close(code=1000, reason="Session complete")
 
@@ -267,8 +311,8 @@ class _WillowServer:
 def make_willow_server():
     servers: list[_WillowServer] = []
 
-    def make(actions, stalls=lambda _index: False) -> _WillowServer:
-        servers.append(_WillowServer(actions, stalls))
+    def make(actions, **options) -> _WillowServer:
+        servers.append(_WillowServer(actions, **options))
         return servers[-1]
 
     yield make
@@ -614,8 +658,10 @@ def test_the_stop_replaces_a_stalled_connection(
 ):
     monkeypatch.setattr(willow_module, "AUDIO_QUEUE_MAX_CHUNKS", 4)
     monkeypatch.setattr(willow_module, "AUDIO_QUEUE_PUT_TIMEOUT", 0.2)
+    # This test is about the stall; pacing would only make it slow.
+    monkeypatch.setattr(willow_module, "MAX_SEND_SPEED", 10_000, raising=False)
     server = make_willow_server(
-        [{"type": "paste", "text": "the whole text"}], stalls=lambda index: index == 0
+        [{"type": "paste", "text": "the whole text"}], first="stalls"
     )
     # 8 s of noise per chunk, to fill the buffers of the connection soon; it
     # compresses anything simpler.
@@ -639,6 +685,146 @@ def test_the_stop_replaces_a_stalled_connection(
     assert payload["last_error"] is None
     assert bridge.pastes == ["the whole text"]
     assert server.audio[1] == bridge.microphone.captured
+
+
+# Willow silently returned text for only the start of the audio, or closed the
+# session, when audio arrived much faster than it could transcribe: 8 times real
+# time worked, 16 times did not. The limits on the wait must allow for that
+# pace, however long the recording is.
+def test_a_long_recording_is_sent_again_no_faster_than_willow_accepts(
+    make_bridge, make_willow_server, monkeypatch
+):
+    monkeypatch.setattr(bridge_module, "WILLOW_FINALIZE_DEADLINE_S", 0.5)
+    monkeypatch.setattr(bridge_module, "SESSION_STOP_WAIT_S", 0.5)
+    server = make_willow_server(
+        [{"type": "paste", "text": "the whole text"}], first="closes", max_ahead_s=3
+    )
+    microphone = _Microphone(silent_after=20, chunk=CHUNK * 10)
+    bridge = make_bridge("willow", server.engine(), microphone=microphone)
+    bridge.controller._transcript_timeout = 0.5
+    bridge.record(chunks=20)
+
+    payload = bridge.controller.stop_session()
+
+    assert payload["last_error"] is None
+    assert bridge.pastes == ["the whole text"]
+    assert server.audio[1] == bridge.microphone.captured
+
+
+# The same limit holds for audio that queued up for any other reason. A burst of
+# 30 s worked with Willow, so what the network holds back must stay below that.
+@pytest.mark.parametrize(
+    "conditions",
+    [
+        pytest.param({"handshake_s": 0.5, "max_ahead_s": 3}, id="slow-handshake"),
+        pytest.param({"pause_s": 4.0, "max_ahead_s": 15}, id="network-stall"),
+    ],
+)
+def test_queued_audio_reaches_willow_no_faster_than_it_accepts(
+    make_willow_server, conditions
+):
+    server = make_willow_server([{"type": "paste", "text": "words"}], **conditions)
+    # Noise, because the connection compresses anything simpler.
+    second = os.urandom(32_000)
+    seconds = 32 if "pause_s" in conditions else 16
+    session = server.engine().start_streaming()
+
+    for _ in range(seconds):
+        session.send_audio(second)
+
+    assert session.finish() == "words"
+    assert server.audio[0] == second * seconds
+
+
+# Sending a long recording again takes longer than a client waits for one
+# answer. A client must not report a failure while the bridge still transcribes,
+# and must report the failure that comes in the end.
+@pytest.mark.parametrize("failure", [None, "Willow returned no text"])
+@pytest.mark.parametrize("client", ["hotkey", "command"])
+def test_clients_wait_while_the_bridge_transcribes(
+    make_bridge, tmp_path, monkeypatch, capsys, client, failure
+):
+    def transcriber(*_args, **_kwargs):
+        time.sleep(2.5)
+        if failure is not None:
+            raise ModelError(MODEL_TRANSCRIBE_FAILED, failure)
+        return TranscriptionResult(text="words"), "", 0.0, 0.0
+
+    bridge = make_bridge("tstt", transcriber=transcriber)
+    server = bridge_module.make_bridge_server(
+        "127.0.0.1", 0, controller=bridge.controller
+    )
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    notifications = tmp_path / "notifications"
+    notifications.touch()
+    notify_send = tmp_path / "notify-send"
+    notify_send.write_text(f'#!/bin/bash\necho "$*" >> {notifications}\n')
+    notify_send.chmod(0o755)
+    monkeypatch.setattr(desktop, "BRIDGE_TOGGLE_TIMEOUT_S", 1.0)
+
+    def press_hotkey() -> tuple[bool, str]:
+        script = ROOT / "integrations/hyprland/local-ai-dictation-toggle.sh"
+        pressed = subprocess.run(
+            ["/bin/bash", str(script)],
+            env={
+                **os.environ,
+                "PATH": f"{tmp_path}:/bin",
+                "LOCAL_AI_DICTATION_BRIDGE_URL": f"http://127.0.0.1:{port}",
+                "LOCAL_AI_DICTATION_BRIDGE_LAUNCHER": str(tmp_path / "missing"),
+                "LOCAL_AI_DICTATION_TOGGLE_CURL_MAX_TIME": "1",
+            },
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        return pressed.returncode == 0, notifications.read_text()
+
+    def run_command() -> tuple[bool, str]:
+        try:
+            desktop.run_bridge_toggle_command(
+                SimpleNamespace(host="127.0.0.1", port=port)
+            )
+        except desktop.DesktopAppError as exc:
+            return False, str(exc)
+        return True, ""
+
+    bridge.record()
+    try:
+        succeeded, message = press_hotkey() if client == "hotkey" else run_command()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert succeeded == (failure is None)
+    if failure is None:
+        assert message == ""
+        assert bridge.pastes == ["words"]
+    else:
+        assert failure in message
+        assert str(_recordings()[0]) in message
+
+
+# A retry that cannot finish in time would only delay the error.
+def test_no_retry_starts_when_its_replay_does_not_fit(make_bridge, monkeypatch):
+    # 8 s of audio: a replay takes 1 s, and the deadline is 0.6 s + 3 * 1 s.
+    monkeypatch.setattr(bridge_module, "WILLOW_FINALIZE_DEADLINE_S", 0.6)
+    monkeypatch.setattr(bridge_module, "WILLOW_REPLAY_MARGIN_S", 0.6, raising=False)
+
+    def slow_blank() -> str:
+        time.sleep(1.2)
+        return ""
+
+    willow = _Willow(slow_blank, slow_blank, slow_blank)
+    microphone = _Microphone(silent_after=8, chunk=CHUNK * 10)
+    bridge = make_bridge("willow", willow, microphone=microphone)
+    bridge.record(chunks=8)
+
+    payload = bridge.controller.stop_session()
+
+    assert len(willow.sessions) == 2
+    assert "Willow returned no text" in payload["last_error"]
+    assert str(_recordings("blank")[0]) in payload["last_error"]
 
 
 # Requirement: a slow disk blocks neither the capture nor the audio's way to
@@ -822,7 +1008,7 @@ def test_stop_waits_for_a_long_recording_to_be_sent_again(make_bridge, monkeypat
         return "the whole text"
 
     bridge = make_bridge("willow", _Willow("partial", slow_replay, lost_after=1))
-    # 20 s of audio allow 2 s more.
+    # 20 s of audio allow 7.5 s more.
     bridge.record(chunks=200)
 
     assert bridge.controller.stop_session()["last_transcript"]["transcript"] == (

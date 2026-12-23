@@ -636,8 +636,11 @@ local-ai-dictation benchmark --backend willow --runs 1 --fixture ~/.local/state/
 The text is on the `transcript:` line. The command leaves the file in place;
 delete it when you have the text.
 
-If Willow ends a session while you still speak, recording continues, and the
-bridge sends the whole recording to a new session when you stop. For each session
+If Willow ends a session while you still speak, or the connection stalls,
+recording continues, and the bridge sends the whole recording to a new session
+when you stop. It sends at most 8 seconds of audio per second, because Willow
+silently cuts the text when audio arrives much faster. A 6-minute recording thus
+takes about 50 seconds; the hotkey and Waybar wait for it. For each session
 the bridge writes one `Session result` line to its output with the time, audio
 length and level, backend, outcome and number of attempts, but no text. For each
 Willow answer a `Willow result` line gives the action types and text lengths.
