@@ -2,22 +2,29 @@
 
 All notable changes to AI Dictation are recorded here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.6.0] - 2026-12-24
+
+### New Features
+
+- **Recover a dictation**: the bridge keeps recent recordings, so you can transcribe one again when text is missing. See [Recover a dictation](https://github.com/edxeth/ai-dictation/blob/v1.6.0/README.md#recover-a-dictation).
+- **Long dictations survive a dropped Willow connection**: recording continues, and the bridge sends the whole recording again when you stop.
 
 ### Added
+
+- Added a warning when the bridge knows that text may be missing or that it could not save all the audio. The hotkey notification, the Waybar tooltip and the desktop history show it (`b43ce91`).
 
 #### Recordings are kept so you can recover a dictation
 Refs: `51440bf`, `b43ce91`, `f575264`
 
-The bridge now writes the audio of every dictation to a private folder, `/tmp/local-ai-dictation-<your user ID>/` (or under `$TMPDIR`), while you speak. It keeps the newest 20 failed or incomplete recordings, the newest 20 without text in `blank/`, and the newest 20 successful ones in `delivered/`. Successful ones stay because Willow can leave out part of a long dictation without reporting an error. Audio in which the bridge hears no speech is still deleted.
+The bridge now writes the audio of every dictation to a private folder, `/tmp/local-ai-dictation-<your user ID>/` (or under `$TMPDIR`), while you speak. Before, it did not keep audio by default. It keeps the newest 20 failed or incomplete recordings, the newest 20 without text in `blank/`, and the newest 20 successful ones in `delivered/`. Successful ones stay because Willow can leave out part of a long dictation without reporting an error. Audio in which the bridge hears no speech is still deleted.
 
-Transcribe a kept file again with `local-ai-dictation benchmark --backend willow --runs 1 --fixture FILE.wav`. A reboot usually clears `/tmp`, so copy a recording that you want to keep. See [Recover a dictation](README.md#recover-a-dictation).
+Transcribe a kept file again with `local-ai-dictation benchmark --backend willow --runs 1 --fixture FILE.wav`. A reboot usually clears `/tmp`, so copy a recording that you want to keep. To remove the recordings, delete the folder. See [Recover a dictation](https://github.com/edxeth/ai-dictation/blob/v1.6.0/README.md#recover-a-dictation).
 
 ### Fixed
 
 - Fixed a stalled Willow connection that could hang the stop and block new recordings (`b43ce91`).
 - Fixed the next `Super+R` hiding a failure that happened while you were recording. It now shows the error first, and the press after that records (`b43ce91`).
-- Fixed local models losing the text of a long recording when they needed more than 30 seconds, or 20 seconds for tstt. The bridge now also waits 3 seconds for each second that you recorded, and gives up only on a model that is stuck.
+- Fixed local models losing the text of a long recording when they needed more than 30 seconds, or 20 seconds for tstt. The bridge now also waits 3 seconds for each second that you recorded, and gives up only on a model that is stuck (`aa8e1f6`).
 - Fixed the hotkey script writing transcripts to `hotkey.log` when a toggle failed (`51440bf`).
 
 #### Blank dictations no longer pass as successful
@@ -299,6 +306,7 @@ Local models run a warmup inference before they accept recordings. Hyprland past
 - Fixed sessions under WSLg failing with a misleading PortAudio "no default output device" error. The bridge now retries with a concrete input device (`5bcb3cf`).
 - Fixed Linux capture losing the last words before stop, and recording cues playing twice (`b452ff0`).
 
+[1.6.0]: https://github.com/edxeth/ai-dictation/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/edxeth/ai-dictation/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/edxeth/ai-dictation/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/edxeth/ai-dictation/compare/v1.3.0...v1.4.0
