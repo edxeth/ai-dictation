@@ -685,8 +685,8 @@ and transport security.
 - The bridge keeps the audio of recent dictations on disk, also of successful
   ones (see [Recover a dictation](#recover-a-dictation)). Set
   `LOCAL_AI_DICTATION_RETAIN_AUDIO=1` only for explicit diagnostics: it also
-  keeps the last capture as the microphone and as the model received it. All WAV
-  files are stored under the app's private state directory with mode `0600`.
+  keeps the last capture as the microphone and as the model received it, in
+  the app's private state directory. All WAV files have mode `0600`.
 - Willow requests send active transcription audio to Willow's service.
 
 ## Verification
