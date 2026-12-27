@@ -1,0 +1,367 @@
+/// Client for the Python helper that runs the PyTorch backends (Whisper and Kestrel).
+/// README.md documents the protocol; `src/local_ai_dictation/helper.py` is the other end.
+namespace lad.pyhelper
+
+/// Audio passed to `Helper.send_audio` while it is recorded has this rate.
+pub const STREAM_SAMPLE_RATE: u32 = 16000
+
+const NS_PER_SECOND: u64 = 1_000_000_000
+/// Time a model may take for each second of audio, on top of `Options.timeout_ns`. It only
+/// ends a model that hangs (`LOCAL_WAIT_PER_AUDIO_SECOND` in bridge.py).
+const WAIT_PER_AUDIO_SECOND: u64 = 3
+/// How long a helper that closed its pipes may take to exit before it is killed.
+const EXIT_WAIT_NS: u64 = 5 * NS_PER_SECOND
+/// How long one wait for room in a full pipe lasts. It ends early when the helper exits.
+const WRITE_WAIT_NS: u64 = 1_000_000
+/// Audio is converted and written in pieces of this many samples, half the smallest pipe.
+const PIECE_SAMPLES: u64 = 16384
+const HEADER_BYTES: u64 = 4
+/// A reply holds one transcript; a longer one means the stream is not the protocol.
+const MAX_REPLY_BYTES: u64 = 1 << 24
+
+const IMPORT_FAILED: str = "MODEL_IMPORT_FAILED"
+const TRANSCRIBE_FAILED: str = "MODEL_TRANSCRIBE_FAILED"
+
+const LOAD: u8 = 1
+const WARMUP: u8 = 2
+const AUDIO: u8 = 3
+const FINISH: u8 = 4
+const CANCEL: u8 = 5
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// The Python program could not be started.
+    NotStarted
+    /// Parakeet Ultra without CUDA: run it on transcribe.cpp instead.
+    CudaUnavailable
+    /// The model is not in the cache and could not be downloaded.
+    ModelMissing
+    OutOfMemory
+    /// No reply in time. The helper was killed.
+    TimedOut
+    /// The helper exited or broke the protocol. It is no longer running.
+    Crashed
+    /// The calling task was cancelled. The helper was killed.
+    Cancelled
+    /// Any other error that the backend reported.
+    Failed
+}
+
+/// `code` is the `IssueCode` of errors.py that the Python app reports for this failure.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub code: str
+    pub message: str
+}
+
+pub struct Options {
+    /// The program and its arguments, normally
+    /// `[python, "-m", "local_ai_dictation.helper"]`.
+    pub command: Vec<str>
+    pub backend: str
+    pub cpu: bool = false
+    /// Where library messages and Python tracebacks go. Not `MergeStdout`: stdout
+    /// carries the replies.
+    pub stderr: std.sys.Stream = .Inherit
+    /// Limit for a load and for a warm-up. 0 is no limit, because a load may download
+    /// the model.
+    pub load_timeout_ns: u64 = 0
+    /// Limit for a transcription, besides 3 seconds for each second of audio.
+    pub timeout_ns: u64 = 30_000_000_000
+}
+
+@derive(Eq, Show)
+pub struct Transcript {
+    pub text: str
+    /// `cuda` or `cpu`.
+    pub device: str
+}
+
+/// A helper process and what is needed to start it again. After `TimedOut`, `Crashed` or
+/// `Cancelled` no process runs, and the next `load`, `warmup` or `transcribe` starts one.
+pub linear struct Helper {
+    priv options: Options
+    /// Only a helper that has loaded its backend and owes no reply.
+    priv child: Option<std.sys.IoChild>
+    priv device: str
+    /// Samples sent since the last `finish`, `transcribe` or `cancel`.
+    priv streamed: u64
+    priv out: std.bytes.Bytes
+    priv reply: std.bytes.Bytes
+}
+
+@derive(std.Json)
+priv struct LoadRequest {
+    backend: str
+    cpu: bool
+}
+
+@derive(std.Json)
+priv struct Reply {
+    ok: bool
+    device: str = ""
+    text: str = ""
+    code: str = ""
+    kind: str = ""
+    message: str = ""
+}
+
+/// Starts nothing yet.
+pub fn Helper.new(move options: Options) -> Helper {
+    Helper {
+        options
+        child: .None
+        device: ""
+        streamed: 0
+        out: std.bytes.Bytes.new()
+        reply: std.bytes.Bytes.new()
+    }
+}
+
+/// Starts the helper and loads the backend, unless one is running that has done so. Returns
+/// the device the model runs on.
+pub fn Helper.load(mut h: Helper) -> str needs { std.sys.Process } fails { Error } {
+    if !h.is_running() {
+        h.start()?
+    }
+    h.device.clone()
+}
+
+/// Runs one inference, so that the first transcription is not slower than the others.
+pub fn Helper.warmup(mut h: Helper) needs { std.sys.Process } fails { Error } {
+    let _ = h.load()?
+    let deadline = deadline_after(h.options.load_timeout_ns)
+    h.send(TRANSCRIBE_FAILED, WARMUP, [], [], deadline)?
+    let _ = h.receive(TRANSCRIBE_FAILED, deadline)?
+}
+
+/// Transcribes a whole recording, also when parts of it were sent with `send_audio`:
+/// those are dropped. Whisper takes only 16000 Hz.
+pub fn Helper.transcribe(mut h: Helper, samples: [i16], sample_rate: u32) -> Transcript needs { std.sys.Process } fails { Error } {
+    h.cancel()
+    let _ = h.load()?
+    h.conclude(samples, sample_rate)?
+}
+
+/// Passes on 16000 Hz audio while it is recorded. Whisper on CUDA transcribes it meanwhile.
+/// Needs a loaded helper: this does not start one, because a load would hold up the capture.
+pub fn Helper.send_audio(mut h: Helper, samples: [i16]) needs { std.sys.Process } fails { Error } {
+    h.send(TRANSCRIBE_FAILED, AUDIO, [], samples, deadline_after(h.options.timeout_ns))?
+    h.streamed += samples.len()
+}
+
+/// Transcribes what `send_audio` passed on. When this or `send_audio` fails, give the whole
+/// recording to `transcribe`.
+pub fn Helper.finish(mut h: Helper) -> Transcript needs { std.sys.Process } fails { Error } {
+    h.conclude([], STREAM_SAMPLE_RATE)?
+}
+
+/// Drops the audio that `send_audio` passed on.
+pub fn Helper.cancel(mut h: Helper) needs { std.sys.Process } {
+    if h.streamed == 0 { return }
+    h.streamed = 0
+    let .Some(child) = std.mem.replace(mut h.child, .None) else { return }
+    match try write_request(mut child, mut h.out, mut h.reply, CANCEL, [], [], deadline_after(h.options.timeout_ns)) {
+        .Ok(_) => h.keep(move child)
+        // Without the helper the audio is gone too.
+        .Err(_) => std.sys.IoChild.abort(move child)
+    }
+}
+
+/// Kills the helper, which frees the memory of the model. It has nothing to save.
+pub fn Helper.close(move h: Helper) needs { std.sys.Process } {
+    let Helper { child, options: _, device: _, streamed: _, out: _, reply: _ } = move h
+    if move child is .Some(c) {
+        std.sys.IoChild.abort(move c)
+    }
+}
+
+/// Sees also a helper that ended while it had nothing to do.
+priv fn Helper.is_running(mut h: Helper) -> bool needs { std.sys.Process } {
+    let .Some(child) = std.mem.replace(mut h.child, .None) else { return false }
+    if (try child.try_wait()) is .Ok(.None) {
+        h.keep(move child)
+        return true
+    }
+    std.sys.IoChild.abort(move child)
+    false
+}
+
+priv fn Helper.start(mut h: Helper) needs { std.sys.Process } fails { Error } {
+    let command = std.sys.command(h.options.command[0])
+    command.args = h.options.command.slice(1, h.options.command.len())
+    let streams = std.sys.SpawnOptions { stderr: h.options.stderr.clone(), ..std.sys.SpawnOptions.piped() }
+    let child = try { std.sys.spawn_io(command, streams)? } catch {
+        std.sys.IoError { path, kind } => fail Error {
+            kind: .NotStarted
+            code: IMPORT_FAILED.clone()
+            message: "Could not start the Python helper ${path}: ${kind}"
+        }
+    }
+    h.keep(move child)
+    errdefer h.kill()
+    let deadline = deadline_after(h.options.load_timeout_ns)
+    let request = std.json.encode(LoadRequest { backend: h.options.backend.clone(), cpu: h.options.cpu })
+    h.send(IMPORT_FAILED, LOAD, request, [], deadline)?
+    let reply = h.receive(IMPORT_FAILED, deadline)?
+    h.device = reply.device
+}
+
+priv fn Helper.conclude(mut h: Helper, samples: [i16], sample_rate: u32) -> Transcript needs { std.sys.Process } fails { Error } {
+    let audio_seconds = (h.streamed + samples.len()) / sample_rate.to_u64()
+    h.streamed = 0
+    let deadline = deadline_after(h.options.timeout_ns + audio_seconds * WAIT_PER_AUDIO_SECOND * NS_PER_SECOND)
+    let rate = [sample_rate.to_u8(), (sample_rate >> 8).to_u8(), (sample_rate >> 16).to_u8(), (sample_rate >> 24).to_u8()]
+    h.send(TRANSCRIBE_FAILED, FINISH, rate, samples, deadline)?
+    let reply = h.receive(TRANSCRIBE_FAILED, deadline)?
+    Transcript { text: reply.text, device: h.device.clone() }
+}
+
+priv fn Helper.keep(mut h: Helper, move child: std.sys.IoChild) needs { std.sys.Process } {
+    if move std.mem.replace(mut h.child, .Some(move child)) is .Some(old) {
+        std.sys.IoChild.abort(move old)
+    }
+}
+
+priv fn Helper.kill(mut h: Helper) needs { std.sys.Process } {
+    if move std.mem.replace(mut h.child, .None) is .Some(old) {
+        std.sys.IoChild.abort(move old)
+    }
+}
+
+/// The child leaves `h` for the time of the exchange, so every failure to talk to it ends it.
+priv fn Helper.send(mut h: Helper, code: str, operation: u8, head: [u8], samples: [i16], deadline: u64) needs { std.sys.Process } fails { Error } {
+    let child = h.take(code)?
+    let sent = try write_request(mut child, mut h.out, mut h.reply, operation, head, samples, deadline)
+    match sent {
+        .Ok(_) => h.keep(move child)
+        .Err(error) => fail ended(move child, error, code)
+    }
+}
+
+/// Fails with the error that the helper reports; the helper then keeps running.
+priv fn Helper.receive(mut h: Helper, code: str, deadline: u64) -> Reply needs { std.sys.Process } fails { Error } {
+    let child = h.take(code)?
+    let answer = try read_reply(mut child, mut h.reply, deadline)
+    match move answer {
+        .Ok(reply) => {
+            h.keep(move child)
+            if !reply.ok {
+                fail Error { kind: reply.error_kind(), code: reply.code, message: reply.message }
+            }
+            reply
+        }
+        .Err(error) => fail ended(move child, error, code)
+    }
+}
+
+priv fn Helper.take(mut h: Helper, code: str) -> std.sys.IoChild fails { Error } {
+    let .Some(child) = std.mem.replace(mut h.child, .None) else {
+        fail Error { kind: .Crashed, code: code.clone(), message: "The Python helper is not running" }
+    }
+    child
+}
+
+priv fn Reply.error_kind(r: Reply) -> ErrorKind {
+    if r.code == "CUDA_UNAVAILABLE" { return .CudaUnavailable }
+    if r.kind == "model_missing" { return .ModelMissing }
+    if r.kind == "out_of_memory" { return .OutOfMemory }
+    .Failed
+}
+
+/// Reaps a helper that can no longer be used, and tells why.
+priv fn ended(move child: std.sys.IoChild, error: std.sys.IoError, code: str) -> Error needs { std.sys.Process } {
+    let kind: ErrorKind = .Crashed
+    let message = "The Python helper sent an invalid reply"
+    match error.kind {
+        .TimedOut => {
+            kind = .TimedOut
+            message = "The Python helper did not answer in time"
+        }
+        .Other { code: errno } if errno == std.os.EINTR || errno == std.os.ECANCELED => {
+            kind = .Cancelled
+            message = "Cancelled"
+        }
+        .Invalid => {}
+        _ => {
+            let exit = (try child.wait_within(EXIT_WAIT_NS)).ok() ?? .None
+            message = match exit {
+                .Some(.Code { code: status }) => "The Python helper exited with status $status"
+                .Some(.Signal { number }) => "The Python helper was killed by signal $number"
+                _ => "The Python helper closed its pipes"
+            }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    Error { kind, code: code.clone(), message }
+}
+
+priv fn deadline_after(timeout_ns: u64) -> u64 {
+    if timeout_ns == 0 { std.u64.MAX } else { std.perf.now_ns().saturating_add(timeout_ns) }
+}
+
+priv fn write_request(
+    mut child: std.sys.IoChild,
+    mut out: std.bytes.Bytes,
+    mut reply: std.bytes.Bytes,
+    operation: u8,
+    head: [u8],
+    samples: [i16],
+    deadline: u64,
+) fails { std.sys.IoError } {
+    reply.clear()
+    out.clear()
+    let size = head.len() + 2 * samples.len()
+    assert size <= std.u32.MAX.to_u64()
+    out.push_u32_le(size.to_u32())
+    out.push_byte(operation)
+    out.push_bytes(head)
+    let at: u64 = 0
+    while at < samples.len() {
+        let end = std.num.min(at + PIECE_SAMPLES, samples.len())
+        for sample in samples[at..end] {
+            out.push_u16_le(sample.to_u16())
+        }
+        write_all(mut child, mut reply, out, deadline)?
+        out.clear()
+        at = end
+    }
+    write_all(mut child, mut reply, out, deadline)?
+}
+
+/// Like `IoChild.write_all`, but gives up at the deadline.
+priv fn write_all(mut child: std.sys.IoChild, mut reply: std.bytes.Bytes, bytes: [u8], deadline: u64) fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        try { at += child.write_some(bytes[at..])? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                // The pipe is full. The helper sends nothing now, so this waits until it
+                // exits, the task is cancelled or the time is over.
+                let wait = std.num.min(WRITE_WAIT_NS, deadline.saturating_sub(std.perf.now_ns()))
+                let received = try { child.read_stdout_within(mut reply, wait)? } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } if wait == WRITE_WAIT_NS => continue
+                    _ => ?
+                }
+                if received == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } }
+            }
+            _ => ?
+        }
+    }
+}
+
+priv fn read_reply(mut child: std.sys.IoChild, mut reply: std.bytes.Bytes, deadline: u64) -> Reply fails { std.sys.IoError } {
+    let want = HEADER_BYTES
+    while reply.len() < want {
+        if child.read_stdout_within(mut reply, deadline.saturating_sub(std.perf.now_ns()))? == 0 {
+            fail std.sys.IoError { kind: .UnexpectedEof, path: "" }
+        }
+        if want == HEADER_BYTES && reply.len() >= HEADER_BYTES {
+            want += std.bytes.load_u32_le(reply, 0).to_u64()
+            if want > MAX_REPLY_BYTES { fail std.sys.IoError { kind: .Invalid, path: "" } }
+        }
+    }
+    try { std.json.decode_bytes<Reply>(reply.view_range(HEADER_BYTES, reply.len()))? } catch {
+        std.json.Bad { .. } => fail std.sys.IoError { kind: .Invalid, path: "" }
+    }
+}
