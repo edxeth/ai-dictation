@@ -1,0 +1,435 @@
+// Port of the WebRTC voice activity detector, as shipped in webrtcvad-wheels 2.0.14
+// (cbits/webrtc/common_audio/vad and the parts of signal_processing it calls), cut down to
+// 30 ms frames at 16 kHz. Copyright (c) 2011 The WebRTC project authors: see LICENSE.webrtc.
+//
+// The arithmetic is fixed point and must match the C bit for bit. Values are kept in i32;
+// s16() marks each place where the C stores into an int16_t and so drops the high bits.
+// @overflow(wrap) marks the functions where real audio overflows 32 bits and the compiled C wraps.
+
+namespace lad.vad
+
+const CHANNELS: u64 = 6
+const GAUSSIANS: u64 = 2
+/// Values per channel in the minimum tracker.
+const MINIMA: u64 = 16
+/// Frames whose summed energy is at most this are too quiet to classify or learn from.
+const MIN_ENERGY: i32 = 10
+
+// Model tables hold the first Gaussian of the six channels, then the second.
+const NOISE_WEIGHTS: [i32; 12] = [34, 62, 72, 66, 53, 25, 94, 66, 56, 62, 75, 103]
+const SPEECH_WEIGHTS: [i32; 12] = [48, 82, 45, 87, 50, 47, 80, 46, 83, 41, 78, 81]
+const NOISE_MEANS: [i32; 12] = [6738, 4892, 7065, 6715, 6771, 3369, 7646, 3863, 7820, 7266, 5020, 4362]
+const SPEECH_MEANS: [i32; 12] = [8306, 10085, 10078, 11823, 11843, 6309, 9473, 9571, 10879, 7581, 8180, 7483]
+const NOISE_STDS: [i32; 12] = [378, 1064, 493, 582, 688, 593, 474, 697, 475, 688, 421, 455]
+const SPEECH_STDS: [i32; 12] = [555, 505, 567, 524, 585, 1231, 509, 828, 492, 1540, 1079, 850]
+
+const SPECTRUM_WEIGHT: [i32; 6] = [6, 8, 10, 12, 14, 16]
+const MIN_DIFFERENCE: [i32; 6] = [544, 544, 576, 576, 576, 576]
+const MAX_SPEECH: [i32; 6] = [11392, 11392, 11520, 11520, 11520, 11520]
+const MAX_NOISE: [i32; 6] = [9216, 9088, 8960, 8832, 8704, 8576]
+const MIN_SPEECH_MEAN: [i32; 2] = [640, 768]
+const MIN_STD: i32 = 384
+const MAX_SPEECH_FRAMES: i32 = 6
+/// Added to each channel's log energy, Q4.
+const ENERGY_OFFSET: [i32; 6] = [368, 368, 272, 176, 176, 176]
+
+/// What an aggressiveness mode changes, for 30 ms frames.
+@derive(Copy)
+priv struct Thresholds {
+    /// Extra frames reported as speech after a short and after a long stretch of speech.
+    hangover_short: i32
+    hangover_long: i32
+    /// Log-likelihood ratio that decides for speech in one channel, and in their weighted sum.
+    one_channel: i32
+    all_channels: i32
+}
+
+priv fn thresholds(mode: i64) -> Thresholds fails { Error } {
+    match mode {
+        0 => Thresholds { hangover_short: 3, hangover_long: 5, one_channel: 24, all_channels: 57 }
+        1 => Thresholds { hangover_short: 3, hangover_long: 5, one_channel: 37, all_channels: 100 }
+        2 => Thresholds { hangover_short: 2, hangover_long: 3, one_channel: 82, all_channels: 285 }
+        3 => Thresholds { hangover_short: 2, hangover_long: 3, one_channel: 94, all_channels: 1100 }
+        _ => fail .InvalidMode { mode }
+    }
+}
+
+/// The WebRTC voice detector. It adapts to the audio it hears, so use one per recording and give
+/// it every frame in order.
+pub struct Detector {
+    priv limits: Thresholds
+    priv downsample_state: [i32; 2]
+    priv upper_state: [i32; 5]
+    priv lower_state: [i32; 5]
+    priv high_pass_state: [i32; 4]
+    priv noise_means: [i32; 12]
+    priv speech_means: [i32; 12]
+    priv noise_stds: [i32; 12]
+    priv speech_stds: [i32; 12]
+    /// Per channel: the 16 smallest recent features, ascending, and their ages in frames.
+    priv minima: [i32; 96]
+    priv ages: [i32; 96]
+    priv smoothed_minimum: [i32; 6]
+    /// Loud enough frames seen, counted up to 3: nothing depends on more.
+    priv frames_seen: i32
+    priv hangover: i32
+    priv speech_frames: i32
+}
+
+/// Mode 0 reports speech most readily, mode 3 least.
+pub fn Detector.new(mode: i64, sample_rate: u32) -> Detector fails { Error } {
+    if sample_rate != SAMPLE_RATE { fail .UnsupportedSampleRate { sample_rate } }
+    Detector {
+        limits: thresholds(mode)?
+        downsample_state: [0; 2]
+        upper_state: [0; 5]
+        lower_state: [0; 5]
+        high_pass_state: [0; 4]
+        noise_means: NOISE_MEANS
+        speech_means: SPEECH_MEANS
+        noise_stds: NOISE_STDS
+        speech_stds: SPEECH_STDS
+        minima: [10000; 96]
+        ages: [0; 96]
+        smoothed_minimum: [1600; 6]
+        frames_seen: 0
+        hangover: 0
+        speech_frames: 0
+    }
+}
+
+/// Whether the next frame holds speech. A frame shorter than FRAME_SAMPLES counts as padded with
+/// silence; samples past FRAME_SAMPLES are ignored.
+pub fn Detector.is_speech(mut d: Detector, frame: [i16]) -> bool {
+    let narrow: [i32; 240] = [0; 240]
+    downsample(frame, mut d.downsample_state, mut narrow)
+    let features: [i32; 6] = [0; 6]
+    let energy = extract_features(mut d, narrow, mut features)
+    let speech = energy > MIN_ENERGY && classify(mut d, features)
+
+    // Keep reporting speech for a few frames after it ends.
+    if speech {
+        if d.speech_frames < MAX_SPEECH_FRAMES {
+            d.speech_frames += 1
+            d.hangover = d.limits.hangover_short
+        } else {
+            d.hangover = d.limits.hangover_long
+        }
+        return true
+    }
+    d.speech_frames = 0
+    if d.hangover == 0 { return false }
+    d.hangover -= 1
+    true
+}
+
+@inline
+priv fn s16(x: i32) -> i32 { x.to_i16().to_i32() }
+
+/// 16 kHz to 8 kHz through two all-pass branches.
+priv fn downsample(frame: [i16], mut state: [i32; 2], mut out: [i32; 240]) {
+    let upper = state[0]
+    let lower = state[1]
+    for i in 0..out.len() {
+        let even: i32 = if 2 * i < frame.len() { frame[2 * i].to_i32() } else { 0 }
+        let odd: i32 = if 2 * i + 1 < frame.len() { frame[2 * i + 1].to_i32() } else { 0 }
+        let a = s16((upper >> 1) + ((5243 * even) >> 14))
+        upper = even - ((5243 * a) >> 12)
+        let b = s16((lower >> 1) + ((1392 * odd) >> 14))
+        lower = odd - ((1392 * b) >> 12)
+        out[i] = s16(a + b)
+    }
+    state[0] = upper
+    state[1] = lower
+}
+
+/// Splits `input` into its upper and lower half band, each at half the rate.
+@overflow(wrap)
+priv fn split(input: [i32], mut upper_state: i32, mut lower_state: i32, mut high: [i32], mut low: [i32]) {
+    let upper = upper_state << 16
+    let lower = lower_state << 16
+    for i in 0..input.len() / 2 {
+        let even = input[2 * i]
+        let odd = input[2 * i + 1]
+        let a = s16((upper + 20972 * even) >> 16)
+        upper = ((even << 14) - 20972 * a) << 1
+        let b = s16((lower + 5571 * odd) >> 16)
+        lower = ((odd << 14) - 5571 * b) << 1
+        high[i] = s16(a - b)
+        low[i] = s16(a + b)
+    }
+    upper_state = s16(upper >> 16)
+    lower_state = s16(lower >> 16)
+}
+
+/// Removes what lies below 80 Hz from a band sampled at 500 Hz, in place.
+priv fn high_pass(mut band: [i32], mut state: [i32; 4]) {
+    for i in 0..band.len() {
+        let x = band[i]
+        let acc = 6631 * x - 13262 * state[0] + 6631 * state[1]
+        state[1] = state[0]
+        state[0] = x
+        acc = acc + 7756 * state[2] - 5620 * state[3]
+        state[3] = state[2]
+        state[2] = s16(acc >> 14)
+        band[i] = state[2]
+    }
+}
+
+/// Log energy of the six bands from 80 Hz to 4 kHz, lowest first, in Q4. Returns the summed
+/// energy, exact only while it is at most MIN_ENERGY.
+priv fn extract_features(mut d: Detector, narrow: [i32], mut features: [i32; 6]) -> i32 {
+    let high: [i32; 120] = [0; 120]
+    let low: [i32; 120] = [0; 120]
+    let sub_high: [i32; 60] = [0; 60]
+    let sub_low: [i32; 60] = [0; 60]
+    let energy: i32 = 0
+
+    split(narrow, mut d.upper_state[0], mut d.lower_state[0], mut high, mut low)
+    // 2 to 4 kHz.
+    split(high, mut d.upper_state[1], mut d.lower_state[1], mut sub_high, mut sub_low)
+    features[5] = log_energy(sub_high, 5, mut energy)
+    features[4] = log_energy(sub_low, 4, mut energy)
+    // 1 to 2 kHz.
+    split(low, mut d.upper_state[2], mut d.lower_state[2], mut sub_high, mut sub_low)
+    features[3] = log_energy(sub_high, 3, mut energy)
+    // 500 Hz to 1 kHz.
+    split(sub_low, mut d.upper_state[3], mut d.lower_state[3], mut high, mut low)
+    features[2] = log_energy(high[0..30], 2, mut energy)
+    // 250 to 500 Hz.
+    split(low[0..30], mut d.upper_state[4], mut d.lower_state[4], mut sub_high, mut sub_low)
+    features[1] = log_energy(sub_high[0..15], 1, mut energy)
+    // 80 to 250 Hz.
+    high_pass(mut sub_low[0..15], mut d.high_pass_state)
+    features[0] = log_energy(sub_low[0..15], 0, mut energy)
+    energy
+}
+
+/// 10 * log10 of the band's energy in Q4, plus the channel's offset.
+@overflow(wrap)
+priv fn log_energy(band: [i32], channel: u64, mut total: i32) -> i32 {
+    let peak: i32 = -1
+    for x in band {
+        peak = std.num.max(peak, s16(if x > 0 { x } else { -x }))
+    }
+    // Scale the squares so that their sum fits in 32 bits.
+    let count_bits = 32 - band.len().to_u32().leading_zeros().to_i32()
+    let headroom = norm(peak * peak)
+    let shifts: i32 = if peak == 0 || headroom > count_bits { 0 } else { count_bits - headroom }
+    let sum: i32 = 0
+    for x in band {
+        sum += (x * x) >> shifts
+    }
+    let offset = ENERGY_OFFSET[channel]
+    if sum == 0 { return offset }
+
+    // Normalize to 15 bits: 2^14 plus the fraction.
+    let energy = sum.to_u32()
+    let normalize = 17 - energy.leading_zeros().to_i32()
+    energy = if normalize < 0 { energy << (-normalize).to_u32() } else { energy >> normalize.to_u32() }
+    shifts += normalize
+    let log2 = 14336 + ((energy & 0x3FFF) >> 4).to_i32()
+    let log = s16(((24660 * log2) >> 19) + ((shifts * 24660) >> 9))
+
+    if total <= MIN_ENERGY {
+        total += if shifts >= 0 { MIN_ENERGY + 1 } else { (energy >> (-shifts).to_u32()).to_i32() }
+    }
+    std.num.max(log, 0) + offset
+}
+
+/// Left shifts that normalize a signed 32-bit value; 0 for 0.
+priv fn norm(x: i32) -> i32 {
+    if x == 0 { return 0 }
+    let bits = if x < 0 { ~x } else { x }
+    bits.to_u32().leading_zeros().to_i32() - 1
+}
+
+/// Likelihood in Q20, and (x - mean) / std^2 in Q11 for the model update.
+@derive(Copy)
+priv struct Likelihood {
+    value: i32
+    delta: i32
+}
+
+priv fn gaussian(x: i32, mean: i32, std_dev: i32) -> Likelihood {
+    let inv = s16((131072 + (std_dev >> 1)) / std_dev)
+    let inv_q8 = inv >> 2
+    let inv_squared = s16((inv_q8 * inv_q8) >> 2)
+    let distance = s16(s16(x << 3) - mean)
+    let delta = s16((inv_squared * distance) >> 10)
+    let exponent = (delta * distance) >> 9
+    let value: i32 = 0
+    if exponent < 22005 {
+        let log2 = -s16((5909 * s16(exponent)) >> 12)
+        value = (0x400 | (log2 & 0x3FF)) >> ((~log2 >> 10) + 1)
+    }
+    Likelihood { value: inv * value, delta }
+}
+
+/// Decides between the noise and the speech model for one frame, then adapts the chosen one.
+@overflow(wrap)
+priv fn classify(mut d: Detector, features: [i32; 6]) -> bool {
+    let noise_delta: [i32; 12] = [0; 12]
+    let speech_delta: [i32; 12] = [0; 12]
+    // How much each Gaussian explains its channel, Q14.
+    let noise_share: [i32; 12] = [0; 12]
+    let speech_share: [i32; 12] = [0; 12]
+    let ratio_sum: i32 = 0
+    let speech = false
+
+    for c in 0..CHANNELS {
+        let noise_total: i32 = 0
+        let speech_total: i32 = 0
+        let noise_first: i32 = 0
+        let speech_first: i32 = 0
+        for k in 0..GAUSSIANS {
+            let g = c + k * CHANNELS
+            let noise = gaussian(features[c], d.noise_means[g], d.noise_stds[g])
+            let voice = gaussian(features[c], d.speech_means[g], d.speech_stds[g])
+            noise_delta[g] = noise.delta
+            speech_delta[g] = voice.delta
+            let noise_p = NOISE_WEIGHTS[g] * noise.value
+            let speech_p = SPEECH_WEIGHTS[g] * voice.value
+            noise_total += noise_p
+            speech_total += speech_p
+            if k == 0 {
+                noise_first = noise_p
+                speech_first = speech_p
+            }
+        }
+        let noise_shifts: i32 = if noise_total == 0 { 31 } else { norm(noise_total) }
+        let speech_shifts: i32 = if speech_total == 0 { 31 } else { norm(speech_total) }
+        let ratio = noise_shifts - speech_shifts
+        ratio_sum += ratio * SPECTRUM_WEIGHT[c]
+        if ratio << 2 > d.limits.one_channel { speech = true }
+
+        let noise_q15 = s16(noise_total >> 12)
+        if noise_q15 > 0 {
+            noise_share[c] = s16(((noise_first & -4096) << 2) / noise_q15)
+            noise_share[c + CHANNELS] = s16(16384 - noise_share[c])
+        } else {
+            noise_share[c] = 16384
+        }
+        let speech_q15 = s16(speech_total >> 12)
+        if speech_q15 > 0 {
+            speech_share[c] = s16(((speech_first & -4096) << 2) / speech_q15)
+            speech_share[c + CHANNELS] = s16(16384 - speech_share[c])
+        }
+    }
+    if ratio_sum >= d.limits.all_channels { speech = true }
+
+    // The C bounds each channel's speech means by the limit of the channel before it.
+    let max_speech: i32 = 12800
+    for c in 0..CHANNELS {
+        let minimum = track_minimum(mut d, features[c], c)
+        let noise_mean_q8 = s16(shift_means(mut d.noise_means, NOISE_WEIGHTS, c, 0) >> 6)
+        let drift = s16((minimum << 4) - noise_mean_q8)
+        for k in 0..GAUSSIANS {
+            let g = c + k * CHANNELS
+            let noise_mean = d.noise_means[g]
+            let speech_mean = d.speech_means[g]
+
+            let mean = noise_mean
+            if !speech {
+                let step = s16((noise_share[g] * noise_delta[g]) >> 11)
+                mean = s16(mean + s16((step * 655) >> 22))
+            }
+            mean = s16(mean + s16((drift * 154) >> 9))
+            let lowest = (k.to_i32() + 5) << 7
+            let highest = (72 + k.to_i32() - c.to_i32()) << 7
+            d.noise_means[g] = std.num.clamp(mean, lowest, highest)
+
+            if speech {
+                let step = s16((speech_share[g] * speech_delta[g]) >> 11)
+                let half = (s16((step * 6554) >> 21) + 1) >> 1
+                d.speech_means[g] = std.num.clamp(s16(speech_mean + half), MIN_SPEECH_MEAN[k], max_speech + 640)
+
+                let distance = s16(features[c] - ((speech_mean + 4) >> 3))
+                let spread = ((speech_delta[g] * distance) >> 3) - 4096
+                let change = ((speech_share[g] >> 2) * spread) >> 4
+                let quotient = s16(change / s16(d.speech_stds[g] * 10))
+                d.speech_stds[g] = std.num.max(s16(d.speech_stds[g] + (s16(quotient + 128) >> 8)), MIN_STD)
+            } else {
+                let distance = s16(features[c] - (noise_mean >> 3))
+                let spread = ((noise_delta[g] * distance) >> 3) - 4096
+                let change = (((noise_share[g] + 2) >> 2) * spread) >> 14
+                let quotient = s16(change / d.noise_stds[g])
+                d.noise_stds[g] = std.num.max(s16(d.noise_stds[g] + (s16(quotient + 32) >> 6)), MIN_STD)
+            }
+        }
+
+        // Push the two models apart when they are too close.
+        let noise_mean = shift_means(mut d.noise_means, NOISE_WEIGHTS, c, 0)
+        let speech_mean = shift_means(mut d.speech_means, SPEECH_WEIGHTS, c, 0)
+        let gap = s16(s16(speech_mean >> 9) - s16(noise_mean >> 9))
+        if gap < MIN_DIFFERENCE[c] {
+            let missing = s16(MIN_DIFFERENCE[c] - gap)
+            speech_mean = shift_means(mut d.speech_means, SPEECH_WEIGHTS, c, s16((13 * missing) >> 2))
+            noise_mean = shift_means(mut d.noise_means, NOISE_WEIGHTS, c, -s16((3 * missing) >> 2))
+        }
+
+        // Pull a model back when it drifted past its limit.
+        max_speech = MAX_SPEECH[c]
+        let speech_excess = s16(speech_mean >> 7) - max_speech
+        if speech_excess > 0 { shift_means(mut d.speech_means, SPEECH_WEIGHTS, c, -speech_excess) }
+        let noise_excess = s16(noise_mean >> 7) - MAX_NOISE[c]
+        if noise_excess > 0 { shift_means(mut d.noise_means, NOISE_WEIGHTS, c, -noise_excess) }
+    }
+    if d.frames_seen < 3 { d.frames_seen += 1 }
+    speech
+}
+
+/// Moves both means of channel `c` by `offset` and returns their weighted sum, Q14.
+priv fn shift_means(mut means: [i32; 12], weights: [i32; 12], c: u64, offset: i32) -> i32 {
+    let sum: i32 = 0
+    for k in 0..GAUSSIANS {
+        let g = c + k * CHANNELS
+        means[g] = s16(means[g] + offset)
+        sum += means[g] * weights[g]
+    }
+    sum
+}
+
+/// Feeds a feature to the channel's tracker of the 16 smallest values of the last 100 frames, and
+/// returns the smoothed third smallest.
+priv fn track_minimum(mut d: Detector, feature: i32, c: u64) -> i32 {
+    let base = c * MINIMA
+    let end = base + MINIMA
+    for i in base..end {
+        if d.ages[i] != 100 {
+            d.ages[i] += 1
+        } else {
+            for j in i..end - 1 {
+                d.minima[j] = d.minima[j + 1]
+                d.ages[j] = d.ages[j + 1]
+            }
+            d.minima[end - 1] = 10000
+            d.ages[end - 1] = 101
+        }
+    }
+
+    let at = base
+    while at < end && feature >= d.minima[at] { at += 1 }
+    if at < end {
+        let i = end - 1
+        while i > at {
+            d.minima[i] = d.minima[i - 1]
+            d.ages[i] = d.ages[i - 1]
+            i -= 1
+        }
+        d.minima[at] = feature
+        d.ages[at] = 1
+    }
+
+    let previous = d.smoothed_minimum[c]
+    let median: i32 = 1600
+    let keep: i32 = 0
+    if d.frames_seen > 0 {
+        median = d.minima[if d.frames_seen > 2 { base + 2 } else { base }]
+        // Follow a falling minimum fast and a rising one slowly: 0.2 and 0.99 in Q15.
+        keep = if median < previous { 6553 } else { 32439 }
+    }
+    let smoothed = s16(((keep + 1) * previous + (32767 - keep) * median + 16384) >> 15)
+    d.smoothed_minimum[c] = smoothed
+    smoothed
+}

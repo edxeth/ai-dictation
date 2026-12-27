@@ -1,0 +1,147 @@
+namespace lad.vad
+
+/// Loudness of the first 300 ms blocks of the test signal; 32768 stands for a full-scale square wave.
+const LOUDNESS: [i32; 10] = [0, 0, 300, 1500, 32768, 1000, 200, 100, 6000, 600]
+
+/// Silence, hiss, buzzing syllables and clipping at 16 kHz, so that every mode decides
+/// differently. After the first ten blocks the loudness keeps changing.
+priv fn signal(blocks: i64) -> Vec<i16> {
+    let out: Vec<i16> = []
+    let noise: u64 = 1
+    for i in 0..blocks * 4800 {
+        noise = (noise * 1103515245 + 12345) % 2147483648
+        let hiss = (noise >> 16).to_i64() - 16384
+        let block = i / 4800
+        let loud = if block < 10 { LOUDNESS[block.to_u64()].to_i64() } else { block * block * 37 % 3000 }
+        if loud == 32768 {
+            out.push(if (i / 40) % 2 == 1 { -32768 } else { 32767 })
+        } else {
+            let buzz = (i * (200 + 30 * (i / 1600 % 4)) % 16000) * 2 - 16000
+            let voice: i64 = if loud >= 1000 { (buzz * (i % 4096)) >> 12 } else { 0 }
+            out.push((((voice * 2 + (hiss >> 2)) * loud) >> 15).to_i16())
+        }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decide(mut d: Detector, frame: [i16]) -> bool { d.is_speech(frame) }
+
+/// One digit per frame of `samples`, 1 for speech, with a space after every ten.
+priv fn decisions(samples: [i16], mode: i64) -> str fails { Error } {
+    let d = Detector.new(mode, SAMPLE_RATE)?
+    let out = ""
+    for f in 0..samples.len() / FRAME_SAMPLES {
+        let start = f * FRAME_SAMPLES
+        if f > 0 && f % 10 == 0 { out.push(" ") }
+        out.push(if decide(mut d, samples[start..start + FRAME_SAMPLES]) { "1" } else { "0" })
+    }
+    out
+}
+
+// The expected digits are what Python's webrtcvad-wheels 2.0.14 decides for the same samples.
+test "each mode decides like the Python detector, without allocating" {
+    let s = signal(10)
+    assert decisions(s, 0)? == "0000000000 0000000000 0111100000 1111111111 1111111111 1111111111 1111110000 0000000000 1111111111 1111111111"
+    assert decisions(s, 1)? == "0000000000 0000000000 0111100000 1111111111 1111111111 1111111111 1111110000 0000000000 1111111111 1111110000"
+    assert decisions(s, 2)? == "0000000000 0000000000 0111000000 1111111111 1111111111 1111111111 1110000000 0000000000 1111111111 1111000000"
+    assert decisions(s, 3)? == "0000000000 0000000000 0000000000 1111111111 1111111111 1111111111 1100000000 0000000000 1111111111 1111000000"
+}
+
+// Small errors in how the detector adapts only show over time, so this compares a minute.
+test "decisions still match the Python detector after a minute of changing audio" {
+    let s = signal(200)
+    let speech_frames: Vec<u64> = []
+    let checksums: Vec<u64> = []
+    for mode in 0..4i64 {
+        let d = Detector.new(mode, SAMPLE_RATE)?
+        let speech: u64 = 0
+        let checksum: u64 = 0
+        for f in 0..2000u64 {
+            let bit: u64 = if d.is_speech(s.view_of()[f * FRAME_SAMPLES..(f + 1) * FRAME_SAMPLES]) { 1 } else { 0 }
+            speech += bit
+            checksum = (checksum * 31 + bit) % 1000000007
+        }
+        speech_frames.push(speech)
+        checksums.push(checksum)
+    }
+    assert speech_frames == [1772, 1755, 1637, 1562]
+    assert checksums == [261873084, 309248443, 712092102, 165754886]
+}
+
+// The reference overflows 32-bit integers on such input and wraps. Expected digits from Python.
+test "full-scale audio decides like the Python detector instead of trapping" {
+    let lowest: [i16; 4800] = [-32768; 4800]
+    let alternating: Vec<i16> = []
+    for i in 0..4800u64 { alternating.push(if i % 2 == 0 { -32768 } else { 32767 }) }
+    // Runs of two or four equal samples.
+    let runs: Vec<i16> = []
+    let noise: u64 = 1
+    let level: i16 = 32767
+    while runs.len() < 4800 {
+        noise = (noise * 1103515245 + 12345) % 2147483648
+        let length: u64 = if (noise >> 16) & 1 == 1 { 4 } else { 2 }
+        for _ in 0..length { runs.push(level) }
+        level = -1 - level
+    }
+    assert decisions(lowest, 0)? == "1111000000"
+    assert decisions(alternating, 0)? == "1111000000"
+    assert decisions(runs, 3)? == "0011100000"
+}
+
+test "a short frame counts as padded with silence and a long one as cut" {
+    let s = signal(10)
+    let short = Detector.new(2, SAMPLE_RATE)?
+    let padded = Detector.new(2, SAMPLE_RATE)?
+    let long = Detector.new(2, SAMPLE_RATE)?
+    let speech_frames: u64 = 0
+    for f in 0..99u64 {
+        let start = f * FRAME_SAMPLES
+        let full: [i16; 480] = [0; 480]
+        for i in 0..199u64 { full[i] = s[start + i] }
+        let want = padded.is_speech(full)
+        assert short.is_speech(s.view_of()[start..start + 199]) == want
+
+        let extended: [i16; 700] = [9999; 700]
+        for i in 0..480u64 { extended[i] = full[i] }
+        assert long.is_speech(extended) == want
+        if want { speech_frames += 1 }
+    }
+    // Both decisions occur, so the comparison means something.
+    assert speech_frames > 0 && speech_frames < 99
+}
+
+test "a mode outside 0 to 3 is refused" {
+    for mode in [-1i64, 4] {
+        assert (try Detector.new(mode, SAMPLE_RATE)).err() == .Some(Error.InvalidMode { mode })
+    }
+}
+
+test "audio that is not 16 kHz is refused" {
+    assert (try Detector.new(2, 48000)).err() == .Some(Error.UnsupportedSampleRate { sample_rate: 48000 })
+}
+
+// Expected values for the recordings below come from Python's has_probable_speech. The signal
+// speaks from sample 14400 on, and its first 9600 samples are silence and hiss.
+test "a silent recording holds no probable speech" {
+    assert !has_probable_speech(signal(10).view_of()[0..9600], SAMPLE_RATE, 2, 90)?
+    assert !has_probable_speech([], SAMPLE_RATE, 2, 90)?
+}
+
+test "probable speech needs min_voiced_ms of voiced frames, at least one" {
+    let s = signal(10)
+    let two_frames = s.view_of()[14400..15360]
+    assert !has_probable_speech(two_frames, SAMPLE_RATE, 2, 90)?
+    assert has_probable_speech(two_frames, SAMPLE_RATE, 2, 60)?
+    assert has_probable_speech(s.view_of()[14400..15840], SAMPLE_RATE, 2, 90)?
+    assert !has_probable_speech(s.view_of()[0..9600], SAMPLE_RATE, 2, 0)?
+}
+
+test "a partial last frame counts as a frame" {
+    assert has_probable_speech(signal(10).view_of()[14400..15361], SAMPLE_RATE, 2, 90)?
+}
+
+test "an invalid mode never discards a recording" {
+    let silence: [i16; 480] = [0; 480]
+    assert has_probable_speech(silence, SAMPLE_RATE, 9, 90)?
+}

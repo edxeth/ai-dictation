@@ -1,0 +1,5 @@
+Package {
+    name: "lad.vad"
+    version: "0.1.0"
+    caps: []
+}

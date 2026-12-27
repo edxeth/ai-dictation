@@ -1,0 +1,61 @@
+namespace lad.vad
+
+/// The only rate the detector takes. Convert other audio first.
+pub const SAMPLE_RATE: u32 = 16000
+pub const FRAME_MS: u64 = 30
+/// Samples in one 30 ms frame.
+pub const FRAME_SAMPLES: u64 = 480
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Modes are 0 to 3.
+    InvalidMode { mode: i64 }
+    UnsupportedSampleRate { sample_rate: u32 }
+}
+
+/// Decides when a hands-free recording ends: once `min_speech_ms` of speech was heard in total and
+/// then `max_silence_ms` passed without any. A recording with too little speech never ends by itself.
+@derive(Copy)
+pub struct AutoStop {
+    priv min_speech_ms: u64
+    priv max_silence_ms: u64
+    priv speech_ms: u64
+    priv silence_ms: u64
+}
+
+pub fn AutoStop.new(min_speech_ms: u64, max_silence_ms: u64) -> AutoStop {
+    AutoStop { min_speech_ms, max_silence_ms, speech_ms: 0, silence_ms: 0 }
+}
+
+/// Takes the decision for the next 30 ms frame. True means stop: that frame is the recording's last.
+pub fn AutoStop.push(mut a: AutoStop, is_speech: bool) -> bool {
+    if is_speech {
+        a.speech_ms += FRAME_MS
+        a.silence_ms = 0
+        return false
+    }
+    if a.speech_ms == 0 || a.speech_ms < a.min_speech_ms { return false }
+    a.silence_ms += FRAME_MS
+    a.silence_ms >= a.max_silence_ms
+}
+
+/// Whether a finished recording holds at least `min_voiced_ms` of speech (at least one frame).
+/// An invalid mode counts as speech, so that a wrong setting never discards a recording.
+pub fn has_probable_speech(samples: [i16], sample_rate: u32, mode: i64, min_voiced_ms: u64) -> bool fails { Error } {
+    if samples.len() == 0 { return false }
+    let detector = Detector.new(mode, sample_rate) catch {
+        Error.InvalidMode { .. } => return true
+        e => fail e
+    }
+    let voiced_ms: u64 = 0
+    let start: u64 = 0
+    while start < samples.len() {
+        let end = std.num.min(start + FRAME_SAMPLES, samples.len())
+        if detector.is_speech(samples[start..end]) {
+            voiced_ms += FRAME_MS
+            if voiced_ms >= min_voiced_ms { return true }
+        }
+        start = end
+    }
+    false
+}

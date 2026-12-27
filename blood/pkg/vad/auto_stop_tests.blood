@@ -1,0 +1,50 @@
+namespace lad.vad
+
+/// How many frames are recorded before the rule stops, or all of them when it does not.
+priv fn recorded(decisions: [bool], min_speech_ms: u64, max_silence_ms: u64) -> u64 {
+    let rule = AutoStop.new(min_speech_ms, max_silence_ms)
+    for i in 0..decisions.len() {
+        if rule.push(decisions[i]) { return i + 1 }
+    }
+    decisions.len()
+}
+
+test "recording stops after enough speech and then the silence window, which it keeps" {
+    assert recorded([true, true, true, false, false, true], 90, 60) == 5
+}
+
+test "a recording without speech never stops by itself" {
+    assert recorded([false; 100], 90, 60) == 100
+    assert recorded([false; 100], 0, 0) == 100
+}
+
+// The rule stated over the whole history: the recording ends at the first frame where the silence
+// since the last speech fills the window and all speech so far reaches the minimum.
+test "recording stops at the first frame that completes the rule, and at no other" (seed: u64, mut t: std.Tape) {
+    let min_speech_ms = t.pick(200)
+    let max_silence_ms = t.pick(200)
+    let decisions: Vec<bool> = []
+    while decisions.len() < 60 {
+        let speech = t.bool()
+        for _ in 0..t.pick(9) + 1 { decisions.push(speech) }
+    }
+
+    let want = decisions.len()
+    for end in 1..decisions.len() + 1 {
+        let heard = decisions.view_of()[0..end]
+        let speech: u64 = 0
+        let last_speech: u64 = 0
+        for i in 0..end {
+            if heard[i] {
+                speech += 1
+                last_speech = i + 1
+            }
+        }
+        let silence = end - last_speech
+        if speech > 0 && speech * 30 >= min_speech_ms && silence > 0 && silence * 30 >= max_silence_ms {
+            want = end
+            break
+        }
+    }
+    assert recorded(decisions, min_speech_ms, max_silence_ms) == want
+}
