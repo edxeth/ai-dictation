@@ -1,0 +1,287 @@
+// What the doctor finds out, one function for each section of the report. The keys and words are
+// those of doctor.py, because scripts read them.
+namespace lad.doctor
+
+priv fn section(move entries: Vec<(str, std.json.Value)>) -> Map<str, std.json.Value> {
+    let found = Map.new()
+    for (key, value) in move entries { found.insert(key, value) }
+    found
+}
+
+priv fn optional(text: Option<str>) -> std.json.Value {
+    match text {
+        .Some(t) => .Str(t.clone())
+        .None => .Null
+    }
+}
+
+/// The kernel's name and release, such as `Linux` and `6.12.1` or `Darwin` and `25.1.0`.
+priv fn platform() -> Map<str, std.json.Value> needs { std.sys.Process } fails { Error } {
+    let command = std.sys.command("uname")
+    std.sys.arg(mut command, "-sr")
+    let out = std.sys.Process.run_status(command) catch { e => fail io_error(e) }
+    let words = out.stdout.trim().split(" ")
+    if words.len() != 2 { fail Error { message: "uname -sr answered '${out.stdout.trim()}'" } }
+    section([("system", .Str(words[0].clone())), ("release", .Str(words[1].clone()))])
+}
+
+priv fn io_error(e: std.sys.IoError) -> Error { Error { message: "${e.path}: ${e.kind.message()}" } }
+
+/// Whether the PulseAudio server that `PULSE_SERVER` names answers.
+priv fn pulse() -> Map<str, std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let server = std.sys.Env.var("PULSE_SERVER") ?? ""
+    let transport = if server.is_empty() {
+        "none"
+    } else if server.starts_with("tcp:") {
+        "tcp"
+    } else if server.starts_with("unix:") {
+        "unix"
+    } else {
+        "unknown"
+    }
+    let (status, detail) = match std.sys.which("pactl", .BinaryOnly) {
+        .None => ("binary_missing", "pactl binary is not installed")
+        .Some(_) if transport == "none" => ("not_configured", "PULSE_SERVER is unset")
+        .Some(_) if transport == "unknown" => ("unknown", "Unsupported PULSE_SERVER transport: $server")
+        .Some(pactl) => ask_pulse(pactl)
+    }
+    section([("status", .Str(status)), ("transport", .Str(transport)), ("detail", .Str(detail))])
+}
+
+priv fn ask_pulse(pactl: str) -> (str, str) needs { std.sys.Process } {
+    let command = std.sys.command(pactl)
+    std.sys.arg(mut command, "info")
+    command.timeout_ns = PACTL_TIMEOUT_NS
+    let out = try { std.sys.Process.run_status(command)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return ("unreachable", "pactl info timed out after 1.5s")
+        e => return ("unknown", io_error(e).message)
+    }
+    if out.status == std.sys.Exit.Code(0) { return ("reachable", "pactl info succeeded") }
+    let said = [part.trim() for part in [out.stdout, out.stderr] if !part.trim().is_empty()]
+    if said.is_empty() {
+        let how = if out.status is .Code(code) { "exited with status $code" } else { "was killed" }
+        return ("unknown", "pactl info $how")
+    }
+    let detail = std.text.join(said, "\n")
+    let lowered = std.text.lower(detail)
+    for sign in ["connection refused", "connection failure", "failed to connect", "timed out", "timeout"] {
+        if lowered.contains(sign) { return ("unreachable", detail) }
+    }
+    ("unknown", detail)
+}
+
+priv fn audio_device(d: lad.mic.Device) -> lad.core.AudioDevice {
+    lad.core.AudioDevice {
+        id: d.id.to_i64()
+        name: d.name.clone()
+        default_sample_rate: d.default_sample_rate
+        max_input_channels: d.max_input_channels
+        host_api: d.host_api.clone()
+        is_default_candidate: d.is_default_candidate
+    }
+}
+
+priv fn clipboard() -> Map<str, std.json.Value> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(found) = lad.output.Clipboard.detect() else {
+        return section([("status", .Str("missing")), ("backend", .Null)])
+    }
+    // The names that pyperclip gives them.
+    let name = match found {
+        .Pbcopy => "osx_pbcopy"
+        .Wayland => "wl"
+        .Xclip => "xclip"
+        .Xsel => "xsel"
+        .Klipper => "klipper"
+    }
+    section([("status", .Str("ok")), ("backend", .Str(name))])
+}
+
+/// Whether `backend` runs in the Python helper, on CUDA when there is any.
+priv fn runs_on_pytorch(backend: lad.core.Backend) -> bool { backend == .Whisper || backend.is_kestrel() }
+
+/// What the Python helper says about `backend`. No helper starts for a backend that does without.
+priv fn ask_python(backend: lad.core.Backend, helper: Vec<str>) -> lad.pyhelper.Check needs { std.sys.Process } {
+    if !runs_on_pytorch(backend) {
+        return lad.pyhelper.Check {
+            import_error: .None
+            cuda: lad.pyhelper.Cuda { detail: .Some("Not checked: ${backend.label()} does not use CUDA") }
+        }
+    }
+    lad.pyhelper.check(lad.pyhelper.Options { command: helper.clone(), backend: backend.id() }) catch {
+        lad.pyhelper.Error { code, message, .. } => lad.pyhelper.Check {
+            import_error: .Some("$code: $message")
+            cuda: lad.pyhelper.Cuda { detail: .Some(message.clone()) }
+        }
+    }
+}
+
+priv fn cuda(found: lad.pyhelper.Cuda) -> Map<str, std.json.Value> {
+    let entries: Vec<(str, std.json.Value)> = [
+        ("available", .Bool(found.available))
+        ("selected_device", .Str(if found.available { "cuda" } else { "cpu" }))
+        ("device_name", optional(found.device_name))
+    ]
+    if found.detail is .Some(detail) { entries.push(("detail", .Str(detail.clone()))) }
+    section(move entries)
+}
+
+priv fn model(backend: lad.core.Backend, check: bool, import_error: Option<str>) -> Map<str, std.json.Value>
+    needs { lad.willow.Native, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { Error }
+{
+    let entries: Vec<(str, std.json.Value)> = [("checked", .Bool(check))]
+    if !check {
+        entries.push(("cache_present", .Null))
+        entries.push(("model_id", .Str(model_id(backend)?)))
+    } else {
+        entries.append_move(match backend {
+            .Whisper => whisper_model(import_error)
+            .Willow => willow_model()
+            .Cohere | .CohereNano => {
+                // The bridge allows the NVIDIA GPU unless it is started with --cpu.
+                tcpp_model(cohere(backend), lad.core.nvidia_driver_loaded())?
+            }
+            .Tstt => tstt_model()?
+            .Parakeet | .ParakeetRedux | .Bark | .BarkPro => kestrel_model(backend, import_error)?
+        })
+    }
+    entries.push(("backend", .Str(backend.id())))
+    if check && backend == .Parakeet {
+        // Without CUDA, Ultra runs on transcribe.cpp, and there never on the NVIDIA GPU.
+        entries.push(("cpu_fallback", object(tcpp_model(lad.tcpp.parakeet_ultra(), false)?)))
+    }
+    section(move entries)
+}
+
+priv fn object(move entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for (key, value) in move entries {
+        keys.push(key)
+        values.push(value)
+    }
+    .Object { keys: keys.items, values: values.items }
+}
+
+priv fn cohere(backend: lad.core.Backend) -> lad.tcpp.Model {
+    if backend == .CohereNano { lad.tcpp.cohere_nano() } else { lad.tcpp.cohere_2b() }
+}
+
+priv fn model_id(backend: lad.core.Backend) -> str fails { Error } {
+    match backend {
+        .Whisper => WHISPER_MODEL_ID.clone()
+        .Willow => WILLOW_MODEL_ID.clone()
+        .Tstt => lad.tstt.MODEL_ID.clone()
+        .Cohere | .CohereNano => cohere(backend).repo_id
+        .Parakeet | .ParakeetRedux | .Bark | .BarkPro => checkpoint(backend)?.files.repo
+    }
+}
+
+priv fn checkpoint(backend: lad.core.Backend) -> lad.models.Checkpoint fails { Error } {
+    let .Some(found) = lad.models.checkpoint(backend.id()) else {
+        fail Error { message: "No checkpoint is known for ${backend.id()}" }
+    }
+    found
+}
+
+/// Whether a backend can run, for backends without a file of their own to look for.
+priv fn readiness(id: str, error: Option<str>, detail: str) -> Vec<(str, std.json.Value)> {
+    [
+        ("cache_present", .Null)
+        ("cache_path", .Null)
+        ("model_id", .Str(id.clone()))
+        ("import_ready", .Bool(error.is_none()))
+        ("import_error", optional(error))
+        ("detail", .Str(detail.clone()))
+    ]
+}
+
+/// faster-whisper finds and downloads its model itself.
+priv fn whisper_model(import_error: Option<str>) -> Vec<(str, std.json.Value)> {
+    let detail = if import_error.is_none() { "Whisper runtime imports look ready" } else { "Whisper runtime imports failed" }
+    readiness(WHISPER_MODEL_ID, import_error, detail)
+}
+
+priv fn willow_model() -> Vec<(str, std.json.Value)>
+    needs { lad.willow.Native, std.sys.Clock, std.sys.Env, std.sys.Fs }
+{
+    let error: Option<str> = match try lad.willow.check_login() {
+        .Ok(_) => .None
+        .Err(e) => {
+            let code: lad.core.IssueCode = if e is .SignInNeeded(_) { .WillowAuthRequired } else { .ModelImportFailed }
+            .Some("${code.id()}: ${e.message()}")
+        }
+    }
+    let detail = if error.is_none() { "Willow cloud session is ready" } else { "Willow cloud login is required" }
+    readiness(WILLOW_MODEL_ID, error, detail)
+}
+
+priv fn kestrel_model(backend: lad.core.Backend, import_error: Option<str>) -> Vec<(str, std.json.Value)>
+    needs { std.sys.Env, std.sys.Fs }
+    fails { Error }
+{
+    let checkpoint = checkpoint(backend)?
+    let found = model_cache()?.status(checkpoint)
+    let detail = match (found.present, import_error.is_none()) {
+        (true, true) => "Local cache and model imports look ready"
+        (false, true) => "Local model cache snapshot is missing"
+        (true, false) => "Local cache exists, but model imports failed"
+        (false, false) => "Local cache is missing and model imports failed"
+    }
+    [
+        ("cache_present", .Bool(found.present))
+        ("cache_path", optional(found.path))
+        ("model_id", .Str(checkpoint.files.repo.clone()))
+        ("import_ready", .Bool(import_error.is_none()))
+        ("import_error", optional(import_error))
+        ("detail", .Str(detail))
+    ]
+}
+
+/// The planned device and its file, without loading transcribe.cpp: that would list the GPUs and
+/// could wake the NVIDIA card.
+priv fn tcpp_model(model: lad.tcpp.Model, allow_nvidia: bool) -> Vec<(str, std.json.Value)>
+    needs { std.sys.Env, std.sys.Fs }
+    fails { Error }
+{
+    let (placement, file) = lad.tcpp.plan(model, allow_nvidia) catch { e => fail io_error(e) }
+    let device = match placement {
+        .Dgpu => "dgpu"
+        .Igpu => "igpu"
+        .Cpu => "cpu"
+    }
+    let files = lad.models.Files { repo: model.repo_id.clone(), revision: model.revision.clone(), names: [file.clone()] }
+    let path: Option<str> = match model_cache()?.find(files) {
+        .Some(dir) => .Some(std.path.join(dir, file))
+        .None => .None
+    }
+    [
+        ("runtime", .Str("transcribe.cpp"))
+        ("device", .Str(device))
+        ("model_id", .Str(model.repo_id.clone()))
+        ("revision", .Str(model.revision.clone()))
+        ("file", .Str(file))
+        ("cache_present", .Bool(path.is_some()))
+        ("cache_path", optional(path))
+        // It is linked into the app.
+        ("import_ready", .Bool(true))
+    ]
+}
+
+priv fn tstt_model() -> Vec<(str, std.json.Value)> needs { std.os.Libc, std.sys.Env, std.sys.Fs } fails { Error } {
+    let install = lad.tstt.Install.from_env() catch { e => fail Error { message: e.message() } }
+    [
+        ("runtime", .Str("tstt"))
+        ("device", .Str("cpu"))
+        ("model_id", .Str(lad.tstt.MODEL_ID.clone()))
+        ("revision", .Str(lad.tstt.RELEASE_TAG.clone()))
+        ("file", .Str(lad.tstt.MODEL.clone()))
+        ("cache_present", .Bool(install.is_cached()))
+        ("cache_path", .Str(install.dir.clone()))
+        ("import_ready", .Bool(install.is_supported()))
+    ]
+}
+
+priv fn model_cache() -> lad.models.Cache needs { std.sys.Env } fails { Error } {
+    lad.models.Cache.from_env() catch { e => fail Error { message: e.message() } }
+}

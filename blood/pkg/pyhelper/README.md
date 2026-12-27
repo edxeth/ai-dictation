@@ -15,6 +15,7 @@ let t = h.transcribe(samples, 16000)?
 
 - Nothing runs before the first `load`, `warmup` or `transcribe`. One helper serves one backend: to switch, `close` it and make another.
 - To transcribe while recording, use `send_audio` (16000 Hz) and then `finish` or `cancel`. Only Whisper on CUDA gets faster by this. Keep the whole recording: if `send_audio` or `finish` fails, pass it to `transcribe`, which starts a new helper when needed.
+- `check(options)` is for the doctor: it starts a helper of its own, tells whether the backend's libraries import and what CUDA offers, and ends it. It loads no model.
 - Every call blocks its caller, so call from a task. Cancelling that task ends the call with `.Cancelled`.
 - `Error.code` is the code of `errors.py` that the Python app reports. `Error.kind` tells what to do:
 
@@ -41,11 +42,13 @@ A request is `u32` payload size, `u8` operation, payload:
 | 3 audio | mono PCM16, 16000 Hz | none |
 | 4 finish | `u32` sample rate, then mono PCM16 | `{"ok": true, "text": str}` |
 | 5 cancel | none | none |
+| 6 check | JSON `{"backend": str}` | `{"ok": true, "import_error": str or null, "cuda": {"available": bool, "device_name": str or null, "detail": str}}` |
 
 A reply is `u32` size and that many bytes of JSON. A failure is `{"ok": false, "code": str, "kind": "failed" | "out_of_memory" | "model_missing", "message": str}`.
 
 - The helper handles requests in order. The app sends the next request after the reply.
 - Finish transcribes the audio of all audio requests since the last finish or cancel, plus its own. A whole recording is one finish request. After audio requests its sample rate must be 16000.
+- Check needs no load. `detail` is there only when CUDA is not available. The helper touches CUDA only while the NVIDIA driver is loaded.
 - When stdin ends, the helper exits at once, also during a load or an inference. So it cannot outlive the app. `Helper.close` kills it, which has the same effect.
 - Only replies go to the stdout pipe. Whatever a library prints goes to stderr.
 - Speech is never written to a file.

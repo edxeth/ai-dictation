@@ -1,0 +1,15 @@
+Package {
+    name: "lad.doctor"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "lad.core", caps: [] }
+        Dep { name: "lad.mic", allow_ffi: true }
+        Dep { name: "lad.models", caps: [.Env, .Fs, .Process] }
+        Dep { name: "lad.output" }
+        Dep { name: "lad.pyhelper", caps: [.Process] }
+        Dep { name: "lad.tcpp", caps: [.Fs], allow_ffi: true }
+        Dep { name: "lad.tstt", caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "lad.willow", allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

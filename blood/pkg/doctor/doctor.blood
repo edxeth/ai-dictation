@@ -1,0 +1,49 @@
+/// The app's diagnostics: [[collect]] a report, then print it as JSON or with [[render_text]], and
+/// exit with [[exit_code]].
+///
+/// Nothing here loads a model, records audio or opens a GPU. Only a backend that runs on PyTorch
+/// starts the Python helper, and only that helper asks for CUDA.
+namespace lad.doctor
+
+const WHISPER_MODEL_ID: str = "deepdml/faster-distil-whisper-large-v3.5"
+const WILLOW_MODEL_ID: str = "willow/frontier-auto"
+const PACTL_TIMEOUT_NS: u64 = 1_500_000_000
+
+/// The report could not be made at all, for example because `HOME` is not set. What is wrong with
+/// the app's environment is not an error but an issue in the report.
+pub struct Error {
+    pub message: str
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut s: str) { s.push(e.message) }
+}
+
+/// Checks this computer for dictation with `backend`. `check_model` also tells whether the model is
+/// cached and can run. `helper` is the command of `lad.pyhelper.Options`.
+pub fn collect(backend: lad.core.Backend, check_model: bool, helper: Vec<str>) -> lad.core.DoctorReport
+    needs {
+        lad.mic.Native, lad.willow.Native, std.os.Libc,
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
+    }
+    fails { Error }
+{
+    let python = ask_python(backend, helper)
+    let devices = try lad.mic.list_devices()
+    let report = lad.core.DoctorReport {
+        platform: platform()?
+        wsl: section([("is_wsl", .Bool(false)), ("has_wslg_socket", .Bool(false)), ("detected_via", .List(Vec.new<std.json.Value>().items))])
+        env: section([
+            ("pulse_server", optional(std.sys.Env.var("PULSE_SERVER")))
+            ("display", optional(std.sys.Env.var("DISPLAY")))
+            ("wayland_display", optional(std.sys.Env.var("WAYLAND_DISPLAY")))
+        ])
+        pulse: pulse()
+        audio_devices: if devices is .Ok(found) { [audio_device(d) for d in found] } else { [] }
+        clipboard: clipboard()
+        cuda: cuda(python.cuda)
+        model: model(backend, check_model, python.import_error)?
+    }
+    report.status = status(report, backend, devices.is_err())
+    report
+}

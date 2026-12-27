@@ -1,0 +1,117 @@
+namespace lad.doctor
+
+// The cases and expected values are those of tests/test_doctor.py.
+
+const READY: str = r#"{
+    "pulse": {"status": "reachable", "transport": "tcp", "detail": "pactl info succeeded"},
+    "audio_devices": [{"id": 2, "name": "Microphone", "default_sample_rate": 48000, "max_input_channels": 1}],
+    "clipboard": {"status": "ok", "backend": "wl"},
+    "cuda": {"available": true, "selected_device": "cuda", "device_name": "NVIDIA Test GPU"},
+    "model": {"checked": false, "cache_present": null, "model_id": "moondream/parakeet-ultra", "backend": "parakeet"}
+}"#
+
+priv fn sections(json: str) -> Map<str, std.json.Value> fails { std.json.Bad } {
+    std.json.decode<Map<str, std.json.Value>>(json)?
+}
+
+priv fn ready() -> lad.core.DoctorReport fails { std.json.Bad } { std.json.decode<lad.core.DoctorReport>(READY)? }
+
+priv fn without_cuda() -> lad.core.DoctorReport fails { std.json.Bad } {
+    let report = ready()?
+    report.cuda = sections(r#"{"available": false, "selected_device": "cpu", "device_name": null}"#)?
+    report
+}
+
+/// A checked Ultra: Kestrel's own cache, and the transcribe.cpp file that replaces it without CUDA.
+priv fn ultra(cached: bool, fallback_cached: bool) -> Map<str, std.json.Value> fails { std.json.Bad } {
+    sections("""
+        {"checked": true, "cache_present": $cached, "cache_path": null, "import_ready": true, "backend": "parakeet",
+         "cpu_fallback": {"runtime": "transcribe.cpp", "device": "igpu", "model_id": "handy-computer/parakeet-ultra-gguf",
+                          "revision": "a1539be", "file": "parakeet-ultra-Q8_0.gguf", "cache_present": $fallback_cached, "import_ready": true}}
+        """)?
+}
+
+/// The issue codes of `report` and its exit code, after filling in its status.
+priv fn verdict(mut report: lad.core.DoctorReport, backend: lad.core.Backend) -> (str, u8) {
+    report.status = status(report, backend, false)
+    (std.text.join([issue.code.clone() for issue in issues(report, backend, false)], " "), exit_code(report))
+}
+
+test "a ready computer has no issues and exits with 0" {
+    let report = ready()?
+    assert verdict(mut report, .Parakeet) == ("", 0)
+    assert std.json.encode(report.status) == "{\"overall\":\"ok\",\"exit_code\":0,\"issues\":[]}"
+}
+
+test "unreachable audio without a device blocks recording" {
+    let report = ready()?
+    report.audio_devices = []
+    report.pulse = sections(r#"{"status": "unreachable", "transport": "unix", "detail": "Connection refused"}"#)?
+    assert verdict(mut report, .Parakeet) == ("AUDIO_NO_INPUT_DEVICE AUDIO_BACKEND_UNREACHABLE", 2)
+}
+
+test "devices that cannot be listed count as unreachable audio, whatever PulseAudio says" {
+    let report = ready()?
+    report.audio_devices = []
+    assert issues(report, .Parakeet, true)[1].code == "AUDIO_BACKEND_UNREACHABLE"
+}
+
+test "a missing clipboard and missing CUDA only degrade" {
+    let report = without_cuda()?
+    report.clipboard = sections(r#"{"status": "missing", "backend": null}"#)?
+    assert verdict(mut report, .Parakeet) == ("CLIPBOARD_UNAVAILABLE CUDA_UNAVAILABLE", 3)
+}
+
+test "Ultra needs Kestrel's cache with CUDA, and the transcribe.cpp file without" {
+    let report = ready()?
+    report.model = ultra(true, false)?
+    assert verdict(mut report, .Parakeet) == ("", 0)
+    report.model = ultra(false, true)?
+    assert verdict(mut report, .Parakeet) == ("MODEL_CACHE_MISSING", 2)
+
+    report = without_cuda()?
+    report.model = ultra(false, true)?
+    assert verdict(mut report, .Parakeet) == ("CUDA_UNAVAILABLE", 3)
+    report.model = ultra(true, false)?
+    assert verdict(mut report, .Parakeet) == ("CUDA_UNAVAILABLE MODEL_CACHE_MISSING", 2)
+    assert issues(report, .Parakeet, false)[1].message.contains("parakeet-ultra-Q8_0.gguf")
+}
+
+test "failed imports and a missing cache are separate issues, and the first names its cause" {
+    let report = ready()?
+    report.model = sections(r#"{"checked": true, "cache_present": false, "cache_path": null, "import_ready": false,
+        "import_error": "kestrel import failed", "detail": "Local cache is missing and model imports failed"}"#)?
+    assert verdict(mut report, .Bark) == ("MODEL_IMPORT_FAILED MODEL_CACHE_MISSING", 2)
+    assert issues(report, .Bark, false)[0].message == "Model imports are not ready: kestrel import failed"
+}
+
+// faster-whisper keeps its own cache, so the doctor reports null for it (whisper.py).
+test "a cache that was not looked at is not reported as missing" {
+    let report = ready()?
+    report.model = sections(r#"{"checked": true, "cache_present": null, "cache_path": null, "import_ready": true}"#)?
+    assert verdict(mut report, .Whisper) == ("", 0)
+}
+
+test "a missing Cohere file comes with its download command, and Cohere does not ask for CUDA" {
+    let report = without_cuda()?
+    report.model = sections(r#"{"checked": true, "runtime": "transcribe.cpp", "device": "dgpu",
+        "model_id": "handy-computer/cohere-transcribe-2.0-gguf", "revision": "c5ee570b152bafdede71a08da15a10526d889209",
+        "file": "cohere-transcribe-2.0-Q8_0.gguf", "cache_present": false, "cache_path": null, "import_ready": true}"#)?
+    assert verdict(mut report, .Cohere) == ("MODEL_CACHE_MISSING", 2)
+    assert issues(report, .Cohere, false)[0].remediation == .Some("Download it with: hf download handy-computer/cohere-transcribe-2.0-gguf cohere-transcribe-2.0-Q8_0.gguf --revision c5ee570b152bafdede71a08da15a10526d889209")
+}
+
+test "a missing tstt release names its folder, and tstt does not ask for CUDA" {
+    let report = without_cuda()?
+    report.model = sections(r#"{"checked": true, "cache_present": false, "cache_path": "/c/tstt/v0.2.0", "import_ready": true}"#)?
+    assert verdict(mut report, .Tstt) == ("MODEL_CACHE_MISSING", 2)
+    assert issues(report, .Tstt, false)[0].message.contains("/c/tstt/v0.2.0")
+}
+
+test "the text names the runtime, device and file of the engine and of Ultra's replacement" {
+    let report = ready()?
+    report.model = ultra(true, false)?
+    assert render_text(report).lines().contains("cpu fallback: transcribe.cpp on igpu file=parakeet-ultra-Q8_0.gguf cache_present=False import_ready=True")
+    report.model = sections(r#"{"checked": true, "runtime": "transcribe.cpp", "device": "dgpu", "file": "cohere-transcribe-2.0-Q8_0.gguf"}"#)?
+    assert render_text(report).lines().contains("engine: transcribe.cpp on dgpu file=cohere-transcribe-2.0-Q8_0.gguf")
+}

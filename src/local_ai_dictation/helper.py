@@ -26,7 +26,7 @@ from local_ai_dictation.errors import (
 from local_ai_dictation.gpu import nvidia_driver_loaded
 from local_ai_dictation.types import DictationConfig
 
-LOAD, WARMUP, AUDIO, FINISH, CANCEL = range(1, 6)
+LOAD, WARMUP, AUDIO, FINISH, CANCEL, CHECK = range(1, 7)
 # Audio that is sent while it is recorded has this rate, as whisper.py needs it.
 STREAM_SAMPLE_RATE = 16000
 _REQUEST_HEADER = struct.Struct("<IB")
@@ -121,6 +121,39 @@ def _warmup(backend: str, engine: Any) -> None:
     warmup(engine)
 
 
+def _cuda_status() -> dict[str, Any]:
+    """Return what doctor.py reports about CUDA. Not imported from there: the Blood
+    app replaces that module and the audio libraries it needs."""
+    detail = "CUDA runtime is unavailable; CPU fallback remains usable"
+    try:
+        import torch
+
+        if nvidia_driver_loaded() and torch.cuda.is_available():
+            name = None
+            with contextlib.suppress(Exception):
+                name = str(torch.cuda.get_device_name(0))
+            return {"available": True, "device_name": name}
+    except ModuleNotFoundError:
+        detail = "torch is not installed"
+    except Exception as exc:
+        detail = str(exc)
+    return {"available": False, "device_name": None, "detail": detail}
+
+
+def _check(backend: str) -> dict[str, Any]:
+    """Tell the doctor what only Python can: whether the libraries import, and CUDA."""
+    if backend == "whisper":
+        from local_ai_dictation import whisper
+
+        import_error = whisper.check_model_cache()["import_error"]
+    else:
+        from local_ai_dictation import model
+
+        model.kestrel_model_spec(backend)
+        _, import_error = model._check_import_readiness()
+    return {"ok": True, "import_error": import_error, "cuda": _cuda_status()}
+
+
 def _failure_kind(error: BaseException | None) -> str:
     """Tell why it failed from the error and its causes.
 
@@ -211,6 +244,11 @@ def serve(requests: BinaryIO, replies: BinaryIO) -> None:
             if recording is not None:
                 recording.cancel()
             recording = None
+        elif operation == CHECK:
+            try:
+                reply(_check(json.loads(payload)["backend"]))
+            except Exception as exc:
+                reply(_failure(exc, MODEL_IMPORT_FAILED))
         else:
             raise ValueError(f"Unknown request: {operation}")
 

@@ -1,0 +1,183 @@
+// What the facts of a report mean: its issues, its exit code and its text.
+namespace lad.doctor
+
+/// The `status` section. `devices_failed`: the audio devices could not be listed at all.
+priv fn status(report: lad.core.DoctorReport, backend: lad.core.Backend, devices_failed: bool) -> Map<str, std.json.Value> {
+    let issues = issues(report, backend, devices_failed)
+    let failed = issues.any { issue => issue.severity == .Fail }
+    let (overall, exit_code) = if failed {
+        ("fail", lad.core.EXIT_RECORDING_BLOCKED)
+    } else if !issues.is_empty() {
+        ("warn", lad.core.EXIT_DEGRADED)
+    } else {
+        ("ok", lad.core.EXIT_OK)
+    }
+    let listed: Vec<std.json.Value> = [
+        object([
+            ("code", .Str(issue.code.clone()))
+            ("severity", .Str(if issue.severity == .Fail { "fail" } else { "warn" }))
+            ("message", .Str(issue.message.clone()))
+            ("remediation", optional(issue.remediation))
+        ])
+        for issue in issues
+    ]
+    section([
+        ("overall", .Str(overall))
+        ("exit_code", std.json.Value.from_u64(exit_code.to_u64()))
+        ("issues", .List(listed.items))
+    ])
+}
+
+priv fn issues(report: lad.core.DoctorReport, backend: lad.core.Backend, devices_failed: bool) -> Vec<lad.core.DoctorIssue> {
+    let issues: Vec<lad.core.DoctorIssue> = []
+    let no_devices = report.audio_devices.is_empty()
+    if no_devices {
+        issues.push(issue(.AudioNoInputDevice, .Fail,
+            "No audio input devices were detected.",
+            "Check microphone routing, Pulse/ALSA configuration, or device permissions."))
+    }
+    if devices_failed || (no_devices && text(report.pulse, "status") == "unreachable") {
+        issues.push(issue(.AudioBackendUnreachable, .Fail,
+            "Audio backend appears unreachable: ${text(report.pulse, "detail")}",
+            "Verify PulseAudio connectivity and that the selected backend is reachable from this shell."))
+    }
+    if text(report.clipboard, "status") != "ok" {
+        issues.push(issue(.ClipboardUnavailable, .Warn,
+            "Clipboard copy is unavailable in this environment.",
+            "Install xclip/wl-clipboard or disable clipboard copying with --no-clipboard."))
+    }
+    let has_cuda = flag(report.cuda, "available")
+    if runs_on_pytorch(backend) && !has_cuda {
+        issues.push(issue(.CudaUnavailable, .Warn,
+            "CUDA is unavailable; dictation can still run on CPU.",
+            "Install a CUDA-enabled PyTorch build and verify NVIDIA driver access if GPU inference is required."))
+    }
+    if flag(report.model, "checked") { model_issues(mut issues, report.model, backend, has_cuda) }
+    issues
+}
+
+priv fn model_issues(mut issues: Vec<lad.core.DoctorIssue>, model: Map<str, std.json.Value>, backend: lad.core.Backend, has_cuda: bool) {
+    if is_false(model.get_view_str("import_ready")) {
+        issues.push(issue(.ModelImportFailed, .Fail,
+            "Model imports are not ready: ${first_text(model, ["import_error", "detail"], "Model imports failed")}",
+            import_remediation(backend)))
+    }
+    // Without CUDA, Ultra loads only the transcribe.cpp file; Kestrel's weights go unused.
+    if !has_cuda && model.get_view_str("cpu_fallback") is .Some(fallback) {
+        if is_false(fallback.get_view("cache_present")) {
+            let id = member(fallback, "model_id")
+            let file = member(fallback, "file")
+            issues.push(issue(.ModelCacheMissing, .Fail,
+                "Without CUDA, Parakeet Ultra runs on transcribe.cpp, but $id/$file is not cached.",
+                "Download it with: hf download $id $file --revision ${member(fallback, "revision")}"))
+        }
+    } else if is_false(model.get_view_str("cache_present")) {
+        issues.push(cache_missing(backend, model))
+    }
+}
+
+priv fn import_remediation(backend: lad.core.Backend) -> str {
+    match backend {
+        .Willow => "Run `local-ai-dictation willow-session login`, import a fresh session, or provide WILLOW_ACCESS_TOKEN."
+        .Tstt => "The tstt ${lad.tstt.RELEASE_TAG} release ships a Linux x86_64 binary only; choose another backend on this machine."
+        _ => "Install the required runtime dependencies for the selected local model."
+    }
+}
+
+priv fn cache_missing(backend: lad.core.Backend, model: Map<str, std.json.Value>) -> lad.core.DoctorIssue {
+    if backend.is_cohere() {
+        let id = text(model, "model_id")
+        let file = text(model, "file")
+        return issue(.ModelCacheMissing, .Fail,
+            "$id/$file, the file for the planned device (${text(model, "device")}), is not cached.",
+            "Download it with: hf download $id $file --revision ${text(model, "revision")}")
+    }
+    if backend == .Tstt {
+        return issue(.ModelCacheMissing, .Fail,
+            "The tstt ${lad.tstt.RELEASE_TAG} binary and model are not cached in ${text(model, "cache_path")}.",
+            "The first tstt load downloads them (about 117 MB, SHA256-checked); run `local-ai-dictation benchmark --fixture <wav> --backend tstt` once while online.")
+    }
+    issue(.ModelCacheMissing, .Fail,
+        "Local model cache is missing: ${first_text(model, ["cache_path", "detail"], "Model cache is missing")}",
+        "Populate the local Hugging Face cache for the configured model before relying on offline readiness checks.")
+}
+
+priv fn issue(code: lad.core.IssueCode, severity: lad.core.IssueSeverity, message: str, remediation: str) -> lad.core.DoctorIssue {
+    lad.core.DoctorIssue { code: code.id(), severity, message: message.clone(), remediation: .Some(remediation.clone()) }
+}
+
+/// The report as `doctor` prints it without `--json`.
+pub fn render_text(report: lad.core.DoctorReport) -> str {
+    let model = report.model
+    let checked = flag(model, "checked")
+    let lines: Vec<str> = [
+        "AI Dictation doctor"
+        "overall: ${text(report.status, "overall")}"
+        "platform: ${text(report.platform, "system")} ${text(report.platform, "release")}".trim_end()
+        "pulse: ${text(report.pulse, "status")} (${text(report.pulse, "detail")})"
+        "audio_devices: ${report.audio_devices.len()}"
+        "clipboard: ${text(report.clipboard, "status")}"
+        "cuda: ${if flag(report.cuda, "available") { "available" } else { "unavailable" }}"
+        if checked {
+            "model: checked cache_present=${shown(model.get_view_str("cache_present"))} import_ready=${shown(model.get_view_str("import_ready"))}"
+        } else {
+            "model: skipped"
+        }
+    ]
+    if checked && model.contains_str("runtime") {
+        lines.push("engine: ${text(model, "runtime")} on ${text(model, "device")} file=${text(model, "file")}")
+    }
+    if model.get_view_str("cpu_fallback") is .Some(fallback) {
+        lines.push("cpu fallback: ${member(fallback, "runtime")} on ${member(fallback, "device")} file=${member(fallback, "file")} cache_present=${shown(fallback.get_view("cache_present"))} import_ready=${shown(fallback.get_view("import_ready"))}")
+    }
+    let issues: Vec<str> = []
+    if report.status.get_view_str("issues") is .Some(.List(items)) {
+        for i in 0..items.len() {
+            let item = items.get(i)
+            issues.push("- [${member(item, "severity")}] ${member(item, "code")}: ${member(item, "message")}")
+        }
+    }
+    lines.push(if issues.is_empty() { "issues: none" } else { "issues:" })
+    lines.append_move(move issues)
+    std.text.join(lines, "\n")
+}
+
+/// 0 is ready, 2 is blocked and 3 is degraded; 1 is a report without a status.
+pub fn exit_code(report: lad.core.DoctorReport) -> u8 {
+    let .Some(value) = report.status.get_view_str("exit_code") else { return lad.core.EXIT_ERROR }
+    (value.as_u64() ?? lad.core.EXIT_ERROR.to_u64()).to_u8()
+}
+
+priv fn text(section: Map<str, std.json.Value>, key: str) -> str {
+    let .Some(value) = section.get_view_str(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+priv fn member(value: std.json.Value, key: str) -> str {
+    let .Some(found) = value.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+priv fn first_text(section: Map<str, std.json.Value>, keys: [str], fallback: str) -> str {
+    for key in keys {
+        let found = text(section, key)
+        if !found.is_empty() { return found }
+    }
+    fallback.clone()
+}
+
+priv fn flag(section: Map<str, std.json.Value>, key: str) -> bool {
+    section.get_view_str(key) is .Some(.Bool(true))
+}
+
+/// Not for a value that is absent or null, which means "not looked at".
+priv fn is_false(value: Option<view std.json.Value>) -> bool { value is .Some(.Bool(false)) }
+
+/// The words that Python prints.
+priv fn shown(value: Option<view std.json.Value>) -> str {
+    match value {
+        .Some(.Bool(true)) => "True"
+        .Some(.Bool(false)) => "False"
+        _ => "None"
+    }
+}

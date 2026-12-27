@@ -27,6 +27,7 @@ const WARMUP: u8 = 2
 const AUDIO: u8 = 3
 const FINISH: u8 = 4
 const CANCEL: u8 = 5
+const CHECK: u8 = 6
 
 @derive(Copy, Eq, Show)
 pub enum ErrorKind {
@@ -78,6 +79,22 @@ pub struct Transcript {
     pub device: str
 }
 
+/// What only Python can tell the doctor about a backend.
+@derive(Eq, Show)
+pub struct Check {
+    /// Why the backend's Python libraries cannot be imported; `.None` when they can.
+    pub import_error: Option<str>
+    pub cuda: Cuda
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Cuda {
+    pub available: bool = false
+    pub device_name: Option<str> = .None
+    /// Why CUDA is not available.
+    pub detail: Option<str> = .None
+}
+
 /// A helper process and what is needed to start it again. After `TimedOut`, `Crashed` or
 /// `Cancelled` no process runs, and the next `load`, `warmup` or `transcribe` starts one.
 pub linear struct Helper {
@@ -98,6 +115,11 @@ priv struct LoadRequest {
 }
 
 @derive(std.Json)
+priv struct CheckRequest {
+    backend: str
+}
+
+@derive(std.Json)
 priv struct Reply {
     ok: bool
     device: str = ""
@@ -105,6 +127,21 @@ priv struct Reply {
     code: str = ""
     kind: str = ""
     message: str = ""
+    import_error: Option<str> = .None
+    cuda: Cuda = Cuda {}
+}
+
+/// Asks a new helper whether the backend's libraries import and what CUDA offers. Loads no
+/// model, but importing PyTorch alone can take seconds. `Options.cpu` has no effect.
+pub fn check(move options: Options) -> Check needs { std.sys.Process } fails { Error } {
+    let h = Helper.new(move options)
+    defer Helper.close(move h)
+    h.spawn()?
+    let deadline = deadline_after(h.options.load_timeout_ns)
+    let request = std.json.encode(CheckRequest { backend: h.options.backend.clone() })
+    h.send(IMPORT_FAILED, CHECK, request, [], deadline)?
+    let reply = h.receive(IMPORT_FAILED, deadline)?
+    Check { import_error: reply.import_error, cuda: reply.cuda }
 }
 
 /// Starts nothing yet.
@@ -188,7 +225,8 @@ priv fn Helper.is_running(mut h: Helper) -> bool needs { std.sys.Process } {
     false
 }
 
-priv fn Helper.start(mut h: Helper) needs { std.sys.Process } fails { Error } {
+/// Starts the process alone; the backend is not loaded yet.
+priv fn Helper.spawn(mut h: Helper) needs { std.sys.Process } fails { Error } {
     let command = std.sys.command(h.options.command[0])
     command.args = h.options.command.slice(1, h.options.command.len())
     let streams = std.sys.SpawnOptions { stderr: h.options.stderr.clone(), ..std.sys.SpawnOptions.piped() }
@@ -200,6 +238,10 @@ priv fn Helper.start(mut h: Helper) needs { std.sys.Process } fails { Error } {
         }
     }
     h.keep(move child)
+}
+
+priv fn Helper.start(mut h: Helper) needs { std.sys.Process } fails { Error } {
+    h.spawn()?
     errdefer h.kill()
     let deadline = deadline_after(h.options.load_timeout_ns)
     let request = std.json.encode(LoadRequest { backend: h.options.backend.clone(), cpu: h.options.cpu })
