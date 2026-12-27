@@ -1,0 +1,76 @@
+namespace lad.output
+
+// Each test names a behavior of tests/test_output.py or output.py. The clipboard programs
+// are the fakes of clipboard_tests.blood.
+
+test "JSON goes to standard output and the file, and the text to the clipboard" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lad-output")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            use_programs(temp.path(), ["wl-copy", "wl-paste"])?
+            std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-test")
+            let file = temp.join("transcript.json")?
+
+            let warning = emit(
+                Transcript { text: "hello world", device: .Some("cpu") },
+                Options { format: .Json, output_file: .Some(file.clone()) },
+            )?
+
+            let expected = "{\"schema_version\": 1, \"transcript\": \"hello world\", \"device\": \"cpu\"}\n"
+            assert warning.is_none()
+            assert std.sys.Stdio.Capture.stdout_text()? == expected
+            assert std.sys.Fs.read_text(file)? == expected
+            assert std.sys.Fs.read_text(temp.join("wl-copy.input")?)? == "hello world"
+            assert std.sys.Fs.read_text(temp.join("wl-copy.args")?)? == ""
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "a clipboard failure is not fatal, and only debug prints it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lad-output")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let file = temp.join("transcript.txt")?
+            let transcript = Transcript { text: "hello world" }
+
+            let warning = emit(transcript, Options { output_file: .Some(file.clone()) })?
+            assert warning.is_some()
+            assert std.sys.Stdio.Capture.stdout_text()? == "hello world\n"
+            assert std.sys.Fs.read_text(file)? == "hello world\n"
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+            let _ = emit(transcript, Options { debug: true })?
+            assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Clipboard warning: CLIPBOARD_UNAVAILABLE: ")
+        }
+    }
+}
+
+test "without the clipboard option nothing is copied" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lad-output")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            use_programs(temp.path(), ["wl-copy", "wl-paste"])?
+            std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-test")
+            let warning = emit(Transcript { text: "hello world" }, Options { clipboard: false })?
+            assert warning.is_none()
+            assert !std.sys.Fs.exists(temp.join("wl-copy.args")?)?
+        }
+    }
+}
+
+test "the JSON is that of Python's json.dumps for every kind of value" {
+    // Expected: render_transcription of output.py for the same values.
+    let transcript = Transcript {
+        text: "hé \"q\"\\ \n\t\x01\x7f 😀/",
+        normalized_text: .Some("n"),
+        device: .Some("dgpu"),
+        metadata: std.json.Value.parse(
+            r#"{"backend":"whisper","compute_type":null,"silence_filtered":true,"n":1.5,"l":[1,{"a":"b"}]}"#,
+        )?,
+    }
+    assert render(transcript, .Json) == r#"{"schema_version": 1, "transcript": "h\u00e9 \"q\"\\ \n\t\u0001\u007f \ud83d\ude00/", "normalized_transcript": "n", "device": "dgpu", "metadata": {"backend": "whisper", "compute_type": null, "silence_filtered": true, "n": 1.5, "l": [1, {"a": "b"}]}}"#
+}

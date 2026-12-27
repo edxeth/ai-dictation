@@ -1,0 +1,115 @@
+namespace lad.output
+
+/// The text did not reach the clipboard.
+pub struct ClipboardError {
+    pub message: str
+}
+
+impl std.Show for ClipboardError {
+    fn show(e: ClipboardError, mut out: str) { out.push("CLIPBOARD_UNAVAILABLE: ${e.message}") }
+}
+
+/// The program that takes the text to the clipboard.
+@derive(Copy, Eq)
+pub enum Clipboard {
+    /// `pbcopy` of macOS.
+    Pbcopy
+    /// `wl-copy`.
+    Wayland
+    Xclip
+    Xsel
+    /// `qdbus`, which asks KDE's clipboard manager.
+    Klipper
+}
+
+/// Chooses as pyperclip 1.11 does, without its Python bindings (Qt, PyObjC) and Windows; `.None` when
+/// nothing applies.
+pub fn Clipboard.detect() -> Option<Clipboard> needs { std.sys.Env, std.sys.Fs } { detect_on(std.os.target()) }
+
+/// The only place that depends on the platform.
+priv fn detect_on(platform: std.os.Os) -> Option<Clipboard> needs { std.sys.Env, std.sys.Fs } {
+    match platform {
+        .MacOs => .Some(.Pbcopy),
+        .Linux => detect_on_linux(),
+        .Windows | .Wasm => .None,
+    }
+}
+
+priv fn detect_on_linux() -> Option<Clipboard> needs { std.sys.Env, std.sys.Fs } {
+    if has_value("WAYLAND_DISPLAY") && installed("wl-copy") && installed("wl-paste") { return .Some(.Wayland) }
+    if !has_value("DISPLAY") { return .None }
+    if installed("xclip") { return .Some(.Xclip) }
+    if installed("xsel") { return .Some(.Xsel) }
+    if installed("klipper") && installed("qdbus") { return .Some(.Klipper) }
+    .None
+}
+
+priv fn has_value(name: str) -> bool needs { std.sys.Env } { !(std.sys.Env.var(name) ?? "").is_empty() }
+
+priv fn installed(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(program, .BinaryOnly).is_some()
+}
+
+/// Copies `text` with the commands of pyperclip 1.11. Like pyperclip, it trusts a program that ran:
+/// only a failed `wl-copy --clear`, which an empty text needs on Wayland, counts as a failure.
+pub fn copy_to_clipboard(text: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ClipboardError } {
+    let .Some(clipboard) = Clipboard.detect() else {
+        fail ClipboardError { message: "no clipboard program found; install wl-clipboard (Wayland), or xclip or xsel (X11)" }
+    }
+    copy_with(clipboard, text)?
+}
+
+priv fn copy_with(clipboard: Clipboard, text: str) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process
+} fails { ClipboardError } {
+    let _ = match clipboard {
+        .Pbcopy => run("pbcopy", ["w"], text)?,
+        .Wayland => if text.is_empty() {
+            let exit = run("wl-copy", ["--clear"], "")?
+            if exit != std.sys.Exit.Code(0) { fail ClipboardError { message: "wl-copy --clear failed" } }
+            exit
+        } else {
+            run("wl-copy", [], text)?
+        },
+        .Xclip => run("xclip", ["-selection", "c"], text)?,
+        .Xsel => run("xsel", ["-b", "-i"], text)?,
+        .Klipper => run("qdbus", ["org.kde.klipper", "/klipper", "setClipboardContents", text.clone()], "")?,
+    }
+}
+
+/// Runs `program` with `input` on its standard input, and waits for it alone: wl-copy and xclip leave
+/// a process behind that serves the clipboard and keeps the output streams.
+priv fn run(program: str, args: Vec<str>, input: [u8]) -> std.sys.Exit needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process
+} fails { ClipboardError } {
+    let .Some(path) = std.sys.which(program, .BinaryOnly) else {
+        fail ClipboardError { message: "$program not found" }
+    }
+    let command = std.sys.command(path)
+    for a in args { std.sys.arg(mut command, a) }
+    feed(command, input) catch {
+        std.sys.IoError { path: _, kind } => fail ClipboardError { message: "$program: $kind" },
+    }
+}
+
+priv fn feed(command: std.sys.Command, input: [u8]) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(command, options)?
+    match try child.write_all(input) {
+        .Ok(_) => {},
+        // It ended without reading everything; its exit status tells more.
+        .Err(error) if error.kind is .BrokenPipe => {},
+        .Err(error) => {
+            child.abort()
+            fail std.sys.io(error.kind, error.path)
+        },
+    }
+    child.close_stdin()
+    child.wait()?
+}

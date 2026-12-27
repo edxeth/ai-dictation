@@ -1,0 +1,95 @@
+namespace lad.output
+
+// Each test names a behavior of the paste tests in tests/test_bridge.py.
+
+const LEGACY_REPLY: str = "eval is only supported with the lua config manager"
+
+/// A hyprctl that keeps its calls and never reaches a compositor.
+layer FakeHyprctl(
+    move window: str, move eval_reply: str, move calls: std.sync.Shared<Mutex<Vec<str>>>,
+): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        calls.with_mutex { mut seen => seen.push(std.text.join(cmd.args, "|")) }
+        let stdout = if cmd.args[0] == "-j" { window.clone() } else if cmd.args[0] == "eval" { "$eval_reply\n" } else { "" }
+        std.sys.Output { status: .Code(0), stdout, stderr: "" }
+    }
+    ..
+}
+
+/// What a paste into a window of `class` sends to `hyprctl dispatch`, after the two questions.
+priv fn dispatched(class: str, eval_reply: str, shortcuts: str) -> str needs { std.sys.Process } fails { InvalidShortcut } {
+    let rules = parse_shortcuts(shortcuts)?
+    rules.append_move(parse_shortcuts(DEFAULT_SHORTCUTS)?)
+    let paster = Paster { hyprctl: "/nowhere/hyprctl", rules }
+    let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+    let window = "{\"class\": \"$class\"}"
+    let pasted = provide { FakeHyprctl(window, eval_reply.clone(), calls.share()) } { paster.paste() }
+    let seen = calls.with_mutex { mut seen => std.mem.take(mut seen) }
+    std.sync.Shared.release_mutex(move calls)
+    assert pasted
+    assert seen.len() == 3 && seen[0] == "-j|activewindow" && seen[1] == "eval|return 1"
+    seen[2].clone()
+}
+
+priv fn lua(mods: str, key: str) -> str {
+    "dispatch|hl.dsp.send_shortcut({ mods = \"$mods\", key = \"$key\", window = \"activewindow\" })"
+}
+
+test "the paste uses the syntax of the active config manager and the shortcut of the window" {
+    provide { std.sys.SystemProcess } {
+        assert dispatched("com.mitchellh.ghostty", "ok", "")? == lua("CTRL + SHIFT", "V")
+        assert dispatched("chromium", "ok", "")? == lua("CTRL", "V")
+        assert dispatched("herdr-app", "ok", "")? == lua("CTRL + SHIFT", "V")
+        assert dispatched("chromium", LEGACY_REPLY, "")? == "dispatch|sendshortcut|CTRL,V,activewindow"
+        assert dispatched("Emacs", LEGACY_REPLY, "")? == "dispatch|sendshortcut|SHIFT,Insert,activewindow"
+        assert dispatched("kitty", LEGACY_REPLY, "")? == "dispatch|sendshortcut|CTRL SHIFT,V,activewindow"
+    }
+}
+
+test "configured shortcuts match by prefix, override the defaults and allow spaces and any case" {
+    provide { std.sys.SystemProcess } {
+        assert dispatched("myterm-dev", "ok", "myterm-*=SHIFT+Insert")? == lua("SHIFT", "Insert")
+        assert dispatched("kitty", "ok", "kitty=SHIFT+Insert")? == lua("SHIFT", "Insert")
+        assert dispatched("org.example.notes", "ok", " org.example.Notes = ctrl + alt + v ,")? == lua("CTRL + ALT", "v")
+    }
+}
+
+test "an invalid shortcut is refused by name" {
+    for entry in ["kitty", "=CTRL+V", "kitty=", "kitty=CTRL+", "kitty=HYPER+V"] {
+        let refused = (try parse_shortcuts("emacs=SHIFT+Insert,$entry")).err()
+        assert refused is .Some(_)
+        let message = if refused is .Some(error) { "$error" } else { "" }
+        assert message.contains("'$entry' in LOCAL_AI_DICTATION_PASTE_SHORTCUTS")
+    }
+}
+
+test "an answer about the window that is not JSON sends nothing" {
+    provide { std.sys.SystemProcess } {
+        let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+        let paster = Paster { hyprctl: "/nowhere/hyprctl", rules: [] }
+        let pasted = provide { FakeHyprctl("Invalid", "ok", calls.share()) } { paster.paste() }
+        let count = calls.with_mutex { mut seen => seen.len() }
+        std.sync.Shared.release_mutex(move calls)
+        assert !pasted
+        assert count == 1
+    }
+}
+
+test "a paster exists only when it is on and hyprctl is installed, and a hanging hyprctl does not block it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lad-output")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        install(temp.path(), "hyprctl", "exec /bin/sleep 5")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", temp.path())
+            assert Paster.from_env()?.is_none()
+            std.sys.Env.Test.set("LOCAL_AI_DICTATION_HYPRLAND_PASTE", " Yes ")
+            let .Some(paster) = Paster.from_env()? else { fail std.sys.io(.NotFound, "hyprctl") }
+            let started = std.sys.Clock.now()
+            assert !paster.paste()
+            assert std.sys.Clock.now() - started < 2_000_000_000
+            std.sys.Env.Test.set("PATH", temp.join("empty")?)
+            assert Paster.from_env()?.is_none()
+        }
+    }
+}

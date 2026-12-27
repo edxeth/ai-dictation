@@ -1,0 +1,106 @@
+namespace lad.output
+
+/// The shape of the JSON form, which other programs read.
+const SCHEMA_VERSION: u64 = 1
+/// Other users may read an output file, as with every file the user creates; umask applies.
+const OUTPUT_FILE_MODE: u32 = 438 // 0o666
+
+/// What a backend made of one recording.
+pub struct Transcript {
+    pub text: str
+    pub normalized_text: Option<str> = .None
+    pub device: Option<str> = .None
+    /// A JSON object; the JSON form leaves out an empty one and `.Null`.
+    pub metadata: std.json.Value = .Null
+}
+
+@derive(Copy, Eq)
+pub enum Format {
+    Text
+    Json
+}
+
+/// Where `emit` sends a transcript besides standard output.
+pub struct Options {
+    pub format: Format = .Text
+    pub output_file: Option<str> = .None
+    pub clipboard: bool = true
+    /// Tells a clipboard failure on standard error.
+    pub debug: bool = false
+}
+
+/// The transcript as text or as one line of JSON, without a line end. The JSON is byte for byte
+/// that of Python's `json.dumps`.
+pub fn render(t: Transcript, format: Format) -> str {
+    if format == Format.Text { return t.text.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\": ")
+    out.push_u64(SCHEMA_VERSION)
+    push_member(mut out, "transcript", t.text)
+    if t.normalized_text is .Some(text) { push_member(mut out, "normalized_transcript", text) }
+    if t.device is .Some(device) { push_member(mut out, "device", device) }
+    if t.metadata.len() > 0 {
+        out.push_str(", \"metadata\": ")
+        push_value(mut out, t.metadata)
+    }
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+
+priv fn push_member(mut out: std.bytes.Bytes, key: str, text: str) {
+    out.push_str(", ")
+    push_text(mut out, key)
+    out.push_str(": ")
+    push_text(mut out, text)
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+}
+
+/// std writes compact JSON; Python puts a space after `,` and `:`.
+priv fn push_value(mut out: std.bytes.Bytes, value: std.json.Value) {
+    match value {
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                push_value(mut out, items[i])
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_str(", ") }
+                push_text(mut out, keys[i])
+                out.push_str(": ")
+                push_value(mut out, values[i])
+            }
+            out.push_byte('}')
+        },
+        .Str { value: text } => push_text(mut out, text),
+        .Null | .Bool { .. } | .Number { .. } => out.push_str(value.encode()),
+    }
+}
+
+/// Writes `rendered` and a line end to `path`, in place: a link or a device stays what it is.
+pub fn write_file(path: str, rendered: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, OUTPUT_FILE_MODE)?
+    defer std.sys.Fs.close(move file)?
+    std.sys.Fs.write_all(file, "$rendered\n")?
+}
+
+/// Prints the transcript, and writes and copies it as `options` ask. A clipboard failure does not
+/// end the dictation: it is the result.
+pub fn emit(t: Transcript, options: Options) -> Option<ClipboardError> needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process
+} fails { std.sys.IoError } {
+    let rendered = render(t, options.format)
+    std.sys.Stdio.write_out("$rendered\n")?
+    if options.output_file is .Some(path) { write_file(path, rendered)? }
+    if !options.clipboard { return .None }
+    let warning = (try copy_to_clipboard(t.text)).err()
+    if options.debug && warning is .Some(error) { std.sys.Stdio.eprintln("Clipboard warning: $error") }
+    warning
+}

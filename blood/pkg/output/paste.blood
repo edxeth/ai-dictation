@@ -1,0 +1,132 @@
+namespace lad.output
+
+const PASTE_ENV: str = "LOCAL_AI_DICTATION_HYPRLAND_PASTE"
+const SHORTCUTS_ENV: str = "LOCAL_AI_DICTATION_PASTE_SHORTCUTS"
+const HYPRCTL_TIMEOUT_NS: u64 = 250_000_000
+/// Terminals paste text with Ctrl+Shift+V (herdr binds Ctrl+V to image-only paste). Emacs scrolls on
+/// Ctrl+V and yanks the clipboard on Shift+Insert. The Waybar status script keeps a standalone copy
+/// of these defaults, the parser and the lookup; change both together.
+const DEFAULT_SHORTCUTS: str = "com.mitchellh.ghostty=CTRL+SHIFT+V,herdr-app=CTRL+SHIFT+V,kitty=CTRL+SHIFT+V,Alacritty=CTRL+SHIFT+V,foot=CTRL+SHIFT+V,footclient=CTRL+SHIFT+V,org.wezfurlong.wezterm=CTRL+SHIFT+V,org.kde.konsole=CTRL+SHIFT+V,org.gnome.Terminal=CTRL+SHIFT+V,org.gnome.Ptyxis=CTRL+SHIFT+V,emacs=SHIFT+Insert"
+
+struct Shortcut {
+    priv mods: Vec<str>
+    priv key: str
+}
+
+/// The shortcut that pastes in the windows of a class.
+struct Rule {
+    /// In lower case; a trailing `*` matches every class with that prefix.
+    priv pattern: str
+    priv shortcut: Shortcut
+}
+
+/// `LOCAL_AI_DICTATION_PASTE_SHORTCUTS` has an entry that is not `CLASS=MODS+KEY`.
+pub struct InvalidShortcut {
+    pub entry: str
+}
+
+impl std.Show for InvalidShortcut {
+    fn show(e: InvalidShortcut, mut out: str) {
+        out.push("Invalid paste shortcut '${e.entry}' in $SHORTCUTS_ENV: expected CLASS=MODS+KEY with MODS from CTRL, SHIFT, ALT, SUPER")
+    }
+}
+
+/// Presses the paste shortcut in the active Hyprland window.
+pub struct Paster {
+    priv hyprctl: str
+    priv rules: Vec<Rule>
+}
+
+/// `.None` unless `LOCAL_AI_DICTATION_HYPRLAND_PASTE` is on and hyprctl is installed.
+pub fn Paster.from_env() -> Option<Paster> needs { std.sys.Env, std.sys.Fs } fails { InvalidShortcut } {
+    let enabled = std.text.lower((std.sys.Env.var(PASTE_ENV) ?? "").trim())
+    if !(enabled is "1" | "true" | "yes" | "on") { return .None }
+    let .Some(hyprctl) = std.sys.which("hyprctl", .BinaryOnly) else { return .None }
+    // The user's entries come first, so they override the defaults.
+    let rules = parse_shortcuts(std.sys.Env.var(SHORTCUTS_ENV) ?? "")?
+    rules.append_move(parse_shortcuts(DEFAULT_SHORTCUTS)?)
+    .Some(Paster { hyprctl, rules })
+}
+
+/// True when Hyprland took the shortcut.
+pub fn Paster.paste(p: Paster) -> bool needs { std.sys.Process } {
+    try {
+        let window = hyprctl(p, ["-j", "activewindow"])?
+        let class = if window.status == std.sys.Exit.Code(0) {
+            let .Some(class) = window_class(window.stdout) else { return false }
+            class
+        } else {
+            ""
+        }
+        // Only the Lua manager answers "ok" to eval; the legacy one rejects it with a message.
+        let lua = hyprctl(p, ["eval", "return 1"])?.stdout.trim() == "ok"
+        hyprctl(p, dispatch(shortcut_for(p.rules, class), lua))?.status == std.sys.Exit.Code(0)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn hyprctl(p: Paster, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(p.hyprctl)
+    for a in args { std.sys.arg(mut command, a) }
+    std.sys.timeout(mut command, HYPRCTL_TIMEOUT_NS)
+    std.sys.Process.run_status(command)?
+}
+
+/// The class in hyprctl's answer, empty without a window; `.None` when the answer is not JSON.
+priv fn window_class(answer: str) -> Option<str> {
+    let .Some(window) = (try std.json.Value.parse(answer)).ok() else { return .None }
+    let .Some(class) = window.get_view("class") else { return .Some("") }
+    .Some(class.as_str() ?? "")
+}
+
+/// Hyprland fixes the config manager when it starts. The Lua manager (hyprland.lua) evaluates the
+/// arguments of `hyprctl dispatch` as a Lua dispatcher and rejects the legacy syntax.
+priv fn dispatch(shortcut: Shortcut, lua: bool) -> Vec<str> {
+    let key = shortcut.key
+    if lua {
+        let mods = std.text.join(shortcut.mods, " + ")
+        return ["dispatch", "hl.dsp.send_shortcut({ mods = \"$mods\", key = \"$key\", window = \"activewindow\" })"]
+    }
+    let mods = std.text.join(shortcut.mods, " ")
+    ["dispatch", "sendshortcut", "$mods,$key,activewindow"]
+}
+
+/// The shortcut of the first rule that matches, else Ctrl+V. Case does not count.
+priv fn shortcut_for(rules: Vec<Rule>, class: str) -> Shortcut {
+    let lowered = std.text.lower(class)
+    for rule in rules {
+        let matches = if rule.pattern.ends_with("*") {
+            lowered.starts_with(rule.pattern[..rule.pattern.len() - 1])
+        } else {
+            lowered == rule.pattern
+        }
+        if matches { return rule.shortcut.clone() }
+    }
+    Shortcut { mods: ["CTRL"], key: "V" }
+}
+
+/// Parses `CLASS=MODS+KEY` entries separated by commas. MODS are CTRL, SHIFT, ALT or SUPER; KEY is
+/// an XKB key name such as V or Insert.
+priv fn parse_shortcuts(value: str) -> Vec<Rule> fails { InvalidShortcut } {
+    let rules: Vec<Rule> = []
+    for raw in value.split(",") {
+        let entry = raw.trim()
+        if !entry.is_empty() { rules.push(parse_shortcut(entry)?) }
+    }
+    rules
+}
+
+priv fn parse_shortcut(entry: str) -> Rule fails { InvalidShortcut } {
+    let at = entry.find("=") catch { _ => fail InvalidShortcut { entry: entry.clone() } }
+    let pattern = std.text.lower(entry[..at].trim())
+    let shortcut = entry[at + 1..].clone()
+    let parts = shortcut.split("+")
+    let key = (parts.pop() ?? "").trim()
+    let mods = [std.text.upper(part.trim()) for part in parts]
+    for mod in mods {
+        if !(mod is "CTRL" | "SHIFT" | "ALT" | "SUPER") { fail InvalidShortcut { entry: entry.clone() } }
+    }
+    if pattern.is_empty() || key.is_empty() { fail InvalidShortcut { entry: entry.clone() } }
+    Rule { pattern, shortcut: Shortcut { mods, key } }
+}
