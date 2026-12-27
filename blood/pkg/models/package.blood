@@ -1,0 +1,6 @@
+Package {
+    name: "lad.models"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Process]
+    test_caps: [.Env, .Fs, .Net, .Process, .Scheduler]
+}

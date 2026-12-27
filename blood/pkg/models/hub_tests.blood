@@ -1,0 +1,286 @@
+namespace lad.models
+
+const COMMIT: str = "73175eb7aeb0d82f1e2a6b53b3aabc10a90bcd0b"
+const PINNED: str = "4b5c51e04aa8d16dda9ecdff71bc29f7360149e4"
+const SMALL_ETAG: str = "969c65410a736e4a3922f968b3481b2418aba786"
+
+/// Fails every program start. This package reaches the network only through curl, and its `caps`
+/// allow no sockets, so a call that succeeds under this layer used no network.
+layer NoNetwork: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { fail std.sys.io(.Denied, cmd.program) }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.Denied, "self") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn put_all(dir: str, names: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in names {
+        put("$dir/$name", "{}")?
+    }
+}
+
+/// The cache of a user with these variables.
+priv fn cache_with(pairs: [(str, str)]) -> Cache fails { Error, std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(pairs)?) } {
+        Cache.from_env()?
+    }
+}
+
+priv fn outcome(cache: Cache, files: Files) -> str needs { std.sys.Fs, std.sys.Process } {
+    try { cache.resolve(files)? } catch { e => "failed: ${e.message()}" }
+}
+
+priv fn ultra() -> Files {
+    Files { repo: "moondream/parakeet-ultra", names: ["config.json", "tokenizer.json", "model.safetensors"] }
+}
+
+// Requirement: a model Python already downloaded is used from the Hugging Face cache without any
+// network access; a missing file is what makes the network necessary.
+test "a cached model resolves without network access" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lad-models")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let hub = tmp.join("hub")?
+        let repo = "$hub/models--moondream--parakeet-ultra"
+        put("$repo/refs/main", COMMIT)?
+        put("$repo/blobs/aa", "weights")?
+        put_all("$repo/snapshots/$COMMIT", ["config.json", "tokenizer.json"])?
+        std.sys.Fs.symlink("../../blobs/aa", "$repo/snapshots/$COMMIT/model.safetensors")?
+        let pinned = Files { repo: "a/b", revision: PINNED, names: ["m.gguf"] }
+        put_all("$hub/models--a--b/snapshots/$PINNED", ["m.gguf"])?
+
+        let cache = cache_with([("HOME", "/h"), ("HF_HUB_CACHE", hub.clone())])?
+        provide { NoNetwork } {
+            assert outcome(cache, ultra()) == "$repo/snapshots/$COMMIT"
+            assert outcome(cache, pinned) == "$hub/models--a--b/snapshots/$PINNED"
+
+            std.sys.Fs.remove("$repo/blobs/aa")?
+            assert cache.find(ultra()) is .None
+            assert outcome(cache, ultra()).starts_with("failed: curl")
+        }
+    }
+}
+
+// Requirement: HF_HUB_OFFLINE forbids a download, as it does for Python.
+test "an uncached model fails offline without network access" {
+    let cache = cache_with([("HOME", "/nonexistent"), ("HF_HUB_OFFLINE", "1")])?
+    provide { std.sys.SystemFs, NoNetwork } {
+        assert outcome(cache, ultra()) == "failed: moondream/parakeet-ultra is not cached and HF_HUB_OFFLINE is set"
+    }
+}
+
+priv fn roots_for(pairs: [(str, str)]) -> str fails { Error, std.Malformed } {
+    std.text.join(cache_with(pairs)?.roots, " ")
+}
+
+// Requirement: the cache folder is the one huggingface_hub 0.36 uses (constants.py): HF_HUB_CACHE,
+// HUGGINGFACE_HUB_CACHE, HF_HOME, XDG_CACHE_HOME, ~/.cache, in this order.
+test "cache folders follow the Hugging Face variables" {
+    assert roots_for([("HOME", "/h")])? == "/h/.cache/huggingface/hub"
+    assert roots_for([("HOME", "/h"), ("XDG_CACHE_HOME", "/h/.cache")])? == "/h/.cache/huggingface/hub"
+    assert roots_for([("HOME", "/h"), ("HUGGINGFACE_HUB_CACHE", "/old"), ("XDG_CACHE_HOME", "/x"), ("HF_HOME", "~/hf")])? == "/old /h/hf/hub /x/huggingface/hub /h/.cache/huggingface/hub"
+    assert roots_for([("HOME", "/h"), ("HUGGINGFACE_HUB_CACHE", "/old"), ("HF_HUB_CACHE", "/new"), ("HF_HOME", "")])? == "/new /h/.cache/huggingface/hub"
+}
+
+/// How the stand-in for the Hub treats its large file.
+@derive(Copy)
+priv enum Fault {
+    None
+    /// Closes the first transfer halfway.
+    Cut
+    /// As `Cut`, and ignores requests to continue.
+    CutNoRanges
+    /// Sends other bytes than the ETag promises.
+    Tampered
+}
+
+const WEIGHTS: str = "0123456789abcdef"
+
+/// Answers curl like huggingface.co: a small file directly, a large one through a redirect to a
+/// storage server. Logs `METHOD path [first byte]`.
+priv fn serve(listener: std.os.Fd, fault: Fault, log: std.sync.Mutex<Vec<str>>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let cut = fault is .Cut | .CutNoRanges
+    let request = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        request.clear()
+        while !request.view_of().ends_with(b"\r\n\r\n") && std.sys.Net.recv(peer, mut request)? > 0 {}
+        let text = std.text.from_utf8_lossy(request)
+        let words = text.lines()[0].split(" ")
+        let from: u64 = 0
+        for line in text.lines() {
+            if line.starts_with("Range: bytes=") {
+                let first = line.replace("Range: bytes=", "").replace("-", "")
+                from = std.num.parse_u64(first) ?? 0
+            }
+        }
+        log.with { mut entries => entries.push(if from > 0 { "${words[0]} ${words[1]} $from" } else { "${words[0]} ${words[1]}" }) }
+        let is_head = words[0] == "HEAD"
+        let path = words[1]
+        if path == "/storage" {
+            let body: str = if fault is .Tampered { "0123456789abcdeX" } else { WEIGHTS }
+            if from > 0 && !(fault is .CutNoRanges) {
+                std.sys.Net.send(peer, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes $from-15/16\r\nContent-Length: ${16 - from}\r\nConnection: close\r\n\r\n${body[from..]}")?
+                continue
+            }
+            std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nETag: \"feed\"\r\nContent-Length: 16\r\nConnection: close\r\n\r\n")?
+            if !is_head {
+                std.sys.Net.send(peer, if cut { body[..8] } else { body })?
+                cut = false
+            }
+        } else if path.ends_with("/model.safetensors") {
+            let sha = std.enc.hex_32(std.crypto.sha256(WEIGHTS))
+            std.sys.Net.send(peer, "HTTP/1.1 302 Found\r\nLocation: /storage\r\nX-Repo-Commit: $COMMIT\r\nX-Linked-Size: 16\r\nX-Linked-ETag: \"$sha\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        } else if path.ends_with(".json") {
+            std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nX-Repo-Commit: $COMMIT\r\nETag: \"$SMALL_ETAG\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n${if is_head { "" } else { "{}" }}")?
+        } else {
+            std.sys.Net.send(peer, "HTTP/1.1 404 Not Found\r\nX-Repo-Commit: $COMMIT\r\nETag: W/\"f\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        }
+    }
+}
+
+/// Resolves `files` `times` times at once against the stand-in Hub. Returns the outcomes, then
+/// the requests.
+priv fn resolve_from(hub: str, files: Files, fault: Fault, times: u64) -> (Vec<str>, Vec<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks }
+    fails { Error, std.Malformed, std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let cache = cache_with([("HOME", "/h"), ("HF_HUB_CACHE", hub.clone()), ("HF_ENDPOINT", "http://127.0.0.1:$port/")])?
+    let log = std.sync.Mutex.new([])
+    let outcomes = scope {
+        let server = fork { serve(listener, fault, log)? }
+        let found = std.tasks.par_map(Vec.filled<u64>(times, 0)) { _ => outcome(cache, files) }
+        std.tasks.Task.cancel(move server)
+        found
+    }
+    (outcomes, std.sync.Mutex.into_inner(move log))
+}
+
+priv fn two_files() -> Files {
+    Files { repo: "moondream/parakeet-ultra", names: ["config.json", "model.safetensors"] }
+}
+
+// Requirement: a download adds only the missing files, in the layout huggingface_hub documents
+// (blobs named by ETag, relative links in snapshots, the branch's commit in refs), so that Python
+// and later runs find them without network access.
+test "a download fills the Hugging Face cache layout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("lad-models")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let hub = tmp.path()
+        let repo = "$hub/models--moondream--parakeet-ultra"
+        let sha = std.enc.hex_32(std.crypto.sha256(WEIGHTS))
+        let (outcomes, requests) = resolve_from(hub, two_files(), .None, 1)?
+
+        assert outcomes[0] == "$repo/snapshots/$COMMIT"
+        assert std.sys.Fs.read_text("$repo/refs/main")? == COMMIT
+        assert std.sys.Fs.read_link("${outcomes[0]}/config.json")? == "../../blobs/$SMALL_ETAG"
+        assert std.sys.Fs.read_link("${outcomes[0]}/model.safetensors")? == "../../blobs/$sha"
+        assert std.sys.Fs.read_text("${outcomes[0]}/model.safetensors")? == WEIGHTS
+        assert std.sys.Fs.list("$repo/blobs")?.len() == 2
+        assert std.sys.Fs.exists("$hub/.locks/models--moondream--parakeet-ultra/$sha.lock")?
+        assert requests[0] == "HEAD /moondream/parakeet-ultra/resolve/main/config.json"
+        let cache = cache_with([("HOME", "/h"), ("HF_HUB_CACHE", hub.clone())])?
+        provide { NoNetwork } {
+            assert outcome(cache, two_files()) == outcomes[0]
+        }
+
+        std.sys.Fs.remove("$repo/snapshots/$COMMIT/config.json")?
+        let pinned = Files { revision: COMMIT, ..two_files() }
+        let (_, repair) = resolve_from(hub, pinned, .None, 1)?
+        assert std.text.join(repair, ",") == "HEAD /moondream/parakeet-ultra/resolve/$COMMIT/config.json"
+        assert std.sys.Fs.read_text("$repo/snapshots/$COMMIT/config.json")? == "{}"
+    }
+}
+
+// Requirement: a dropped connection does not lose what arrived; a server that cannot continue a
+// download sends the file again from the start.
+test "an interrupted download is completed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for fault in [Fault.Cut, Fault.CutNoRanges] {
+            let tmp = std.test.TempDir.with_prefix("lad-models")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let (outcomes, requests) = resolve_from(tmp.path(), two_files(), fault, 1)?
+            assert std.sys.Fs.read_text("${outcomes[0]}/model.safetensors")? == WEIGHTS
+            assert requests.contains("GET /storage 8")
+        }
+    }
+}
+
+// Requirement: bytes that do not match the promised SHA-256 are never left where a later run
+// would trust them, and the error names both digests.
+test "a download with a wrong checksum fails and leaves nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("lad-models")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (outcomes, _) = resolve_from(tmp.path(), two_files(), .Tampered, 1)?
+        assert outcomes[0].contains("has SHA256 ${std.enc.hex_32(std.crypto.sha256("0123456789abcdeX"))}, expected ${std.enc.hex_32(std.crypto.sha256(WEIGHTS))}")
+        let repo = "${tmp.path()}/models--moondream--parakeet-ultra"
+        assert std.sys.Fs.list("$repo/blobs")?.len() == 1
+        assert !std.sys.Fs.exists("$repo/snapshots/$COMMIT/model.safetensors")?
+    }
+}
+
+// Contract: a file the repository lacks fails with the server's status, naming the URL.
+test "a file missing from the repository is an error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("lad-models")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (outcomes, _) = resolve_from(tmp.path(), Files { repo: "a/b", names: ["nope.bin"] }, .None, 1)?
+        assert outcomes[0].contains("/a/b/resolve/main/nope.bin") && outcomes[0].contains("404")
+    }
+}
+
+// Requirement: programs that need the same model at the same time download it once.
+test "concurrent downloads fetch each blob once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("lad-models")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (outcomes, requests) = resolve_from(tmp.path(), two_files(), .None, 4)?
+        for found in outcomes {
+            assert std.sys.Fs.read_text("$found/model.safetensors")? == WEIGHTS
+        }
+        assert requests.filter({ r => r == "GET /storage" }).len() == 1
+    }
+}
+
+// Requirement: ConwayResearch was renamed on the Hub, which answers for the old name with a
+// redirect; the blob's name comes from the Hub, not from the storage server behind it. Headers as
+// huggingface.co sent them on 2026-12-27.
+test "a renamed repository's file is identified by the Hub's own headers" {
+    let sha = "c9608f36d0ab956c14bfcc525479b0746b3b42a56f6949ec85c14eb7466717dc"
+    let answer = """
+        HTTP/2 307\r
+        content-length: 121\r
+        location: /LoyalAI/Underdog-Bark-3.0/resolve/$COMMIT/model.bark\r
+        \r
+        HTTP/2 302\r
+        content-length: 1040\r
+        x-repo-commit: $COMMIT\r
+        x-linked-size: 1255353386\r
+        x-linked-etag: "$sha"\r
+        \r
+        HTTP/2 200\r
+        etag: "5dbefe9fd935e198c3f851fe6dd5beaa02078a196a7367d198b29c1a1d62e54c"\r
+        content-length: 7\r
+        \r
+        """
+    let .Some(remote) = parse_head(answer) else {
+        assert false
+        return
+    }
+    assert remote.commit == COMMIT
+    assert remote.etag == sha
+    assert remote.size == 1255353386
+}

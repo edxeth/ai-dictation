@@ -1,0 +1,139 @@
+namespace lad.models
+
+/// Files of one Hugging Face model repository. `revision` is a commit hash, or a branch whose
+/// newest commit is used once and then kept.
+pub struct Files {
+    pub repo: str
+    pub revision: str = "main"
+    pub names: Vec<str>
+}
+
+pub enum Error {
+    /// `HOME` is not set.
+    NoCacheDir
+    /// The files are not cached and `HF_HUB_OFFLINE` forbids a download.
+    Offline { repo: str }
+    /// `url` could not be fetched; `detail` is what curl or the server said.
+    Download { url: str, detail: str }
+    /// `url` arrived with another SHA-256 than the Hub promised, and was deleted.
+    Corrupt { url: str, actual: str, expected: str }
+    Io { path: str, kind: std.sys.IoKind }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NoCacheDir => "cannot locate the model cache: HOME is not set"
+        .Offline(repo) => "$repo is not cached and HF_HUB_OFFLINE is set"
+        .Download { url, detail } => "could not download $url: $detail"
+        .Corrupt { url, actual, expected } => "$url has SHA256 $actual, expected $expected"
+        .Io { path, kind } => "$path: ${kind.message()}"
+    }
+}
+
+/// Where models are kept and may come from, read once from the environment. Plain data, so a
+/// background task can use it.
+pub struct Cache {
+    /// Every Hugging Face cache folder this user may have; downloads go to the first.
+    roots: Vec<str>
+    /// The folder of checkpoints decoded from a packed download.
+    decoded: str
+    endpoint: str
+    offline: bool
+}
+
+/// The cache that Python's `huggingface_hub` uses in the same environment.
+pub fn Cache.from_env() -> Cache needs { std.sys.Env } fails { Error } {
+    let .Some(home) = std.sys.home_dir() else { fail .NoCacheDir }
+    let user_cache = env_dir("XDG_CACHE_HOME", home) ?? std.path.join(home, ".cache")
+    let roots: Vec<str> = []
+    if env_dir("HF_HUB_CACHE", home) is .Some(dir) {
+        roots.push(dir)
+    } else if env_dir("HUGGINGFACE_HUB_CACHE", home) is .Some(dir) {
+        roots.push(dir)
+    }
+    if env_dir("HF_HOME", home) is .Some(dir) {
+        push_new(mut roots, std.path.join(dir, "hub"))
+    }
+    push_new(mut roots, std.path.join(user_cache, "huggingface/hub"))
+    push_new(mut roots, std.path.join(home, ".cache/huggingface/hub"))
+    let offline = std.text.ascii_lower_str(std.sys.Env.var_non_empty("HF_HUB_OFFLINE") ?? "")
+    Cache {
+        roots
+        decoded: std.path.join(user_cache, "local-ai-dictation/models")
+        endpoint: std.text.trim_matches(std.sys.Env.var_non_empty("HF_ENDPOINT") ?? ENDPOINT, "/")
+        offline: offline == "1" || offline == "on" || offline == "yes" || offline == "true"
+    }
+}
+
+/// The folder that holds `files`, or `.None` when any of them is missing. Never uses the network.
+pub fn Cache.find(cache: Cache, files: Files) -> Option<str> needs { std.sys.Fs } {
+    let repo_dir = std.path.join(cache.roots[0], repo_folder(files.repo))
+    let commit = if is_commit(files.revision) {
+        files.revision.clone()
+    } else {
+        std.sys.Fs.read_text(std.path.join(repo_dir, "refs/${files.revision}")) ?? ""
+    }
+    if !is_commit(commit) {
+        return .None
+    }
+    let dir = std.path.join(repo_dir, "snapshots/$commit")
+    if has_files(dir, files.names) { .Some(dir) } else { .None }
+}
+
+/// The folder that holds `files`, downloading what the cache lacks. A complete cached copy is
+/// returned without any network access, also when its branch has moved on since.
+pub fn Cache.resolve(cache: Cache, files: Files) -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if cache.find(files) is .Some(dir) {
+        return dir
+    }
+    if cache.offline {
+        fail .Offline(files.repo.clone())
+    }
+    try {
+        download(cache, files)?
+    } catch {
+        std.sys.IoError { path, kind } => fail Error.Io { path, kind }
+        e => fail e
+    }
+}
+
+priv fn io_error(e: std.sys.IoError) -> Error {
+    .Io { path: e.path.clone(), kind: e.kind }
+}
+
+priv fn push_new(mut roots: Vec<str>, move root: str) {
+    if !roots.contains(root) {
+        roots.push(root)
+    }
+}
+
+/// The folder an environment variable names, with a leading `~` expanded.
+priv fn env_dir(name: str, home: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = std.sys.Env.var_non_empty(name) else { return .None }
+    if dir == "~" || dir.starts_with("~/") { .Some("$home${dir[1..]}") } else { .Some(dir) }
+}
+
+priv fn repo_folder(repo: str) -> str {
+    "models--${repo.replace("/", "--")}"
+}
+
+priv fn is_commit(revision: str) -> bool {
+    revision.len() == 40 && std.enc.is_lower_hex(revision)
+}
+
+priv fn has_files(dir: str, names: [str]) -> bool needs { std.sys.Fs } {
+    for name in names {
+        if !is_file(std.path.join(dir, name)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `path` is a file, or a link to one: the cache links snapshots to shared blobs.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}

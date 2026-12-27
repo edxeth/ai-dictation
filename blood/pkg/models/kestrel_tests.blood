@@ -1,0 +1,125 @@
+namespace lad.models
+
+priv fn home_cache(home: str) -> Cache fails { Error, std.Malformed } {
+    cache_with([("HOME", home.clone())])?
+}
+
+priv fn status_of(home: str, backend: str) -> Status needs { std.sys.Fs } fails { Error, std.Malformed } {
+    let .Some(found) = checkpoint(backend) else { return Status { present: false, path: .None } }
+    home_cache(home)?.status(found)
+}
+
+// Requirement: diagnostics report a model as cached only when each file it needs is there.
+test "status needs a complete snapshot" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lad-models")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let repo = "$home/.cache/huggingface/hub/models--moondream--parakeet-ultra"
+        assert status_of(home, "parakeet")?.path is .None
+
+        put_all("$repo/snapshots/abc123", ["config.json"])?
+        assert !status_of(home, "parakeet")?.present
+
+        put_all("$repo/snapshots/abc123", ["tokenizer.json", "model.safetensors"])?
+        let ready = status_of(home, "parakeet")?
+        assert ready.present && ready.path == .Some(repo)
+
+        // Kestrel marks a checkpoint as ternary only when ternary.json exists.
+        let redux = "$home/.cache/huggingface/hub/models--moondream--parakeet-redux/snapshots/abc123"
+        put_all(redux, CHECKPOINT_FILES)?
+        assert !status_of(home, "parakeet-redux")?.present
+        put_all(redux, ["ternary.json"])?
+        assert status_of(home, "parakeet-redux")?.present
+    }
+}
+
+// Requirement: a pinned model is ready only at its pinned commit.
+test "status of a pinned model ignores other revisions" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lad-models")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let snapshots = "${tmp.path()}/.cache/huggingface/hub/models--ConwayResearch--Underdog-Bark-3.0-Pro/snapshots"
+        put_all("$snapshots/0000000000000000000000000000000000000000", CHECKPOINT_FILES)?
+        assert !status_of(tmp.path(), "bark-pro")?.present
+        put_all("$snapshots/$PINNED", CHECKPOINT_FILES)?
+        assert status_of(tmp.path(), "bark-pro")?.present
+    }
+}
+
+// Requirement: Bark is ready when its decoded checkpoint is, not when its download is.
+test "status of a packed model reads the decoded checkpoint" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lad-models")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let decoded_path = "${tmp.path()}/.cache/local-ai-dictation/models/ConwayResearch--Underdog-Bark-3.0/85db2ad18ab41e534a222ee253c29191d77ed919"
+        let missing = status_of(tmp.path(), "bark")?
+        assert !missing.present && missing.path is .None
+        put_all(decoded_path, CHECKPOINT_FILES)?
+        let ready = status_of(tmp.path(), "bark")?
+        assert ready.present && ready.path == .Some(decoded_path)
+    }
+}
+
+// Contract: Whisper has no Kestrel checkpoint.
+test "a backend Kestrel does not serve has no checkpoint" {
+    assert checkpoint("whisper") is .None
+}
+
+priv fn bark() -> Files {
+    Files { repo: "a/b", revision: PINNED, names: ["model.bark"] }
+}
+
+// Requirement (model.py): processes that need the same decoded checkpoint decode it once, and one
+// left incomplete by something else is replaced.
+test "concurrent users decode a checkpoint once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("lad-models")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let folder = "$home/.cache/local-ai-dictation/models/a--b"
+        put_all("$folder/$PINNED", ["config.json", "stale"])?
+        let decodes = std.sync.Atomic.new(0u64)
+        let cache = home_cache(home)?
+        let found = std.tasks.par_map([1u64, 2, 3, 4]) { _ =>
+            try {
+                cache.decoded(bark()) { staging =>
+                    decodes.fetch_add(1, .SeqCst)
+                    put_all(staging, CHECKPOINT_FILES)?
+                }?
+            } catch {
+                std.sys.IoError { path, .. } => "failed: $path"
+                e => "failed: ${e.message()}"
+            }
+        }
+        for dir in found {
+            assert dir == "$folder/$PINNED"
+        }
+        assert decodes.load(.SeqCst) == 1
+        assert has_files("$folder/$PINNED", CHECKPOINT_FILES)
+        assert !std.sys.Fs.exists("$folder/$PINNED/stale")?
+    }
+}
+
+// Requirement (model.py): a decode that fails leaves no checkpoint and no partial folder.
+test "a failed decode leaves nothing behind" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lad-models")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let cache = home_cache(home)?
+        let failed = try {
+            cache.decoded(bark()) { staging =>
+                put("$staging/config.json", "{}")?
+                fail std.sys.io(.Invalid, "packed file")
+            }?
+            false
+        } catch {
+            std.sys.IoError { path, .. } => path == "packed file"
+            _ => ?
+        }
+        assert failed
+        let left = std.sys.Fs.list("$home/.cache/local-ai-dictation/models/a--b")?
+        assert left.len() == 1 && left[0].name == ".$PINNED.lock"
+    }
+}

@@ -1,0 +1,195 @@
+namespace lad.models
+
+const ENDPOINT: str = "https://huggingface.co"
+/// A transfer that stalls for this long is abandoned.
+const STALL_SECONDS: str = "30"
+const MAX_ATTEMPTS: u64 = 5
+const CHUNK: u64 = 1 << 20
+
+/// What the Hub says about one file. `etag` names its blob: the SHA-256 of a large file, the Git
+/// hash of a small one.
+priv struct Remote {
+    commit: str
+    etag: str
+    size: u64
+}
+
+/// Adds the missing files to the cache in `huggingface_hub`'s layout, so that Python finds them too.
+priv fn download(cache: Cache, files: Files) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Error, std.sys.IoError }
+{
+    let folder = repo_folder(files.repo)
+    let repo_dir = std.path.join(cache.roots[0], folder)
+    let locks = std.path.join(cache.roots[0], ".locks/$folder")
+    let base = "${cache.endpoint}/${files.repo}/resolve"
+    // The first answer pins the files after it to one commit, should the branch move meanwhile.
+    let commit = files.revision.clone()
+    for name in files.names {
+        if is_commit(commit) && is_file(std.path.join(repo_dir, "snapshots/$commit/$name")) {
+            continue
+        }
+        let remote = ask("$base/$commit/$name")?
+        commit = remote.commit.clone()
+        fetch("$base/$commit/$name", remote, repo_dir, locks, name)?
+    }
+    if commit != files.revision {
+        let ref_path = std.path.join(repo_dir, "refs/${files.revision}")
+        std.sys.Fs.make_dir_all(std.path.parent(ref_path) ?? repo_dir)?
+        std.sys.Fs.write_atomic(ref_path, commit)?
+    }
+    std.path.join(repo_dir, "snapshots/$commit")
+}
+
+priv fn curl() -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    for arg in ["--fail", "--silent", "--show-error", "--location", "--connect-timeout", "10", "--speed-limit", "1", "--speed-time", STALL_SECONDS] {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd
+}
+
+priv fn ask(url: str) -> Remote needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = curl()
+    std.sys.arg(mut cmd, "--head")
+    std.sys.arg(mut cmd, url)
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != std.sys.Exit.Code(0) {
+        fail Error.Download { url: url.clone(), detail: out.stderr.trim() }
+    }
+    let .Some(remote) = parse_head(out.stdout) else {
+        fail Error.Download { url: url.clone(), detail: "the server is not a Hugging Face Hub" }
+    }
+    remote
+}
+
+/// Reads the answer that names a commit. A renamed repository redirects to it first, and a large
+/// file redirects from it to a storage server whose own ETag means something else.
+priv fn parse_head(answer: str) -> Option<Remote> {
+    let head = std.text.ascii_lower_str(answer)
+    let commit = ""
+    let etag = ""
+    let size = ""
+    let linked = false
+    for line in std.text.lines_views(head) {
+        if line.starts_with("http/") {
+            if !commit.is_empty() {
+                break
+            }
+            etag = ""
+            size = ""
+            linked = false
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        let value = line[colon + 1..].trim()
+        match line[..colon] {
+            "x-repo-commit" => { commit = value }
+            "x-linked-etag" => { etag = value; linked = true }
+            "x-linked-size" => { size = value }
+            "etag" => { if !linked { etag = value } }
+            "content-length" => { if size.is_empty() { size = value } }
+            _ => {}
+        }
+    }
+    let name = std.text.trim_matches(etag.strip_prefix("W/") ?? etag, "\"")
+    if !is_commit(commit) || !std.enc.is_lower_hex(name) {
+        return .None
+    }
+    let bytes = std.num.parse_u64(size) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(Remote { commit, etag: name, size: bytes })
+}
+
+priv fn fetch(url: str, remote: Remote, repo_dir: str, locks: str, name: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Error, std.sys.IoError }
+{
+    let pointer = std.path.join(repo_dir, "snapshots/${remote.commit}/$name")
+    let blobs = std.path.join(repo_dir, "blobs")
+    let blob = std.path.join(blobs, remote.etag)
+    std.sys.Fs.make_dir_all(blobs)?
+    std.sys.Fs.make_dir_all(std.path.parent(pointer) ?? repo_dir)?
+    std.sys.Fs.make_dir_all(locks)?
+    // Python's huggingface_hub takes the same lock, so two programs never write one blob.
+    std.sys.Fs.with_lock(std.path.join(locks, "${remote.etag}.lock"), std.os.FlockMode.Exclusive) { =>
+        if !is_file(blob) {
+            receive(url, remote, "$blob.incomplete")?
+            std.sys.Fs.rename("$blob.incomplete", blob)?
+        }
+        if !is_file(pointer) {
+            // A link whose blob was deleted still occupies the name.
+            if std.sys.Fs.exists(pointer)? {
+                std.sys.Fs.remove(pointer)?
+            }
+            let up = std.text.repeat("../", name.split("/").len() + 1)
+            std.sys.Fs.symlink("${up}blobs/${remote.etag}", pointer)?
+        }
+    }?
+}
+
+/// Downloads `url` to `path`, continuing a download that was interrupted earlier.
+priv fn receive(url: str, remote: Remote, path: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Error, std.sys.IoError }
+{
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(CHUNK)
+    let have: u64 = 0
+    while std.sys.Fs.read_some(fd, mut chunk)? > 0 {
+        hash.update(chunk)
+        have += chunk.len()
+        chunk.clear()
+    }
+    let attempt: u64 = 0
+    while have < remote.size {
+        attempt += 1
+        let before = have
+        let out = transfer(url, fd, mut hash, mut have, mut chunk)?
+        if out.status is .Code(33) && before > 0 {
+            // The server cannot continue a download: start over.
+            std.sys.Fs.truncate(fd, 0)?
+            hash.reset()
+            have = 0
+        } else if have < remote.size && (have == before || attempt == MAX_ATTEMPTS) {
+            fail Error.Download { url: url.clone(), detail: "${out.stderr.trim()} (${have} of ${remote.size} bytes)" }
+        }
+    }
+    // Only a large file's ETag is a SHA-256; a small one is checked by size, as Python does.
+    let actual = std.enc.hex_32(hash.finish())
+    if have != remote.size || (remote.etag.len() == 64 && actual != remote.etag) {
+        std.sys.Fs.remove(path)?
+        fail Error.Corrupt { url: url.clone(), actual, expected: remote.etag.clone() }
+    }
+}
+
+/// Runs curl once from byte `have` on. This process writes the file, not curl, so a curl that
+/// outlives it cannot keep writing after the lock is gone.
+priv fn transfer(url: str, fd: std.os.Fd, mut hash: std.crypto.Sha256, mut have: u64, mut chunk: std.bytes.Bytes) -> std.sys.Output
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let cmd = curl()
+    if have > 0 {
+        std.sys.arg(mut cmd, "--continue-at")
+        std.sys.arg(mut cmd, "$have")
+    }
+    std.sys.arg(mut cmd, url)
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, options)?
+    try {
+        while child.read_stdout_some(mut chunk)? > 0 {
+            std.sys.Fs.write_at(fd, have, chunk)?
+            hash.update(chunk)
+            have += chunk.len()
+            chunk.clear()
+        }
+    } catch {
+        e => {
+            child.abort()
+            fail e
+        }
+    }
+    child.close()?
+}
