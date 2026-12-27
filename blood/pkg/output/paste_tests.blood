@@ -20,7 +20,7 @@ layer FakeHyprctl(
 priv fn dispatched(class: str, eval_reply: str, shortcuts: str) -> str needs { std.sys.Process } fails { InvalidShortcut } {
     let rules = parse_shortcuts(shortcuts)?
     rules.append_move(parse_shortcuts(DEFAULT_SHORTCUTS)?)
-    let paster = Paster { hyprctl: "/nowhere/hyprctl", rules }
+    let paster = Paster { program: "/nowhere/hyprctl", rules }
     let calls = std.sync.Shared.new_mutex<Vec<str>>([])
     let window = "{\"class\": \"$class\"}"
     let pasted = provide { FakeHyprctl(window, eval_reply.clone(), calls.share()) } { paster.paste() }
@@ -66,7 +66,7 @@ test "an invalid shortcut is refused by name" {
 test "an answer about the window that is not JSON sends nothing" {
     provide { std.sys.SystemProcess } {
         let calls = std.sync.Shared.new_mutex<Vec<str>>([])
-        let paster = Paster { hyprctl: "/nowhere/hyprctl", rules: [] }
+        let paster = Paster { program: "/nowhere/hyprctl", rules: [] }
         let pasted = provide { FakeHyprctl("Invalid", "ok", calls.share()) } { paster.paste() }
         let count = calls.with_mutex { mut seen => seen.len() }
         std.sync.Shared.release_mutex(move calls)
@@ -75,7 +75,16 @@ test "an answer about the window that is not JSON sends nothing" {
     }
 }
 
-test "a paster exists only when it is on and hyprctl is installed, and a hanging hyprctl does not block it" {
+/// Runs the macOS half with a made-up osascript; no test presses a key.
+priv fn pastes_on_mac(folder: str, exit: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    install(folder, "osascript", "printf '%s\\n' \"$$@\" > \"$$0.args\"; exit $exit")?
+    std.sys.Env.Test.set("PATH", folder)
+    let .Some(paster) = mac_paster() else { fail std.sys.io(.NotFound, "osascript") }
+    mac_paste(paster)
+}
+
+test "a paster exists only when it is on and hyprctl is installed, a hanging hyprctl does not block it, and macOS uses osascript" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("lad-output")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -90,6 +99,10 @@ test "a paster exists only when it is on and hyprctl is installed, and a hanging
             assert std.sys.Clock.now() - started < 2_000_000_000
             std.sys.Env.Test.set("PATH", temp.join("empty")?)
             assert Paster.from_env()?.is_none()
+
+            assert pastes_on_mac(temp.join("allowed")?, 0)?
+            assert std.sys.Fs.read_text(temp.join("allowed/osascript.args")?)? == "-e\ntell application \"System Events\" to keystroke \"v\" using command down\n"
+            assert !pastes_on_mac(temp.join("refused")?, 1)?
         }
     }
 }

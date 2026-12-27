@@ -35,7 +35,11 @@ pub enum Error {
 
 pub fn Error.message(e: Error) -> str {
     match e {
-        .Unsupported(cpu) => "the tstt $RELEASE_TAG release has no Linux binary for $cpu"
+        .Unsupported(cpu) => if std.os.target() is .MacOs {
+            "tstt is not available on macOS: its $RELEASE_TAG release has a Linux program only"
+        } else {
+            "the tstt $RELEASE_TAG release has no Linux binary for $cpu"
+        }
         .Download(cause) => cause.message()
         .Changed { path, actual, expected, dir } => "cached file $path has SHA256 $actual, expected $expected; delete $dir to download the release again"
         .Closed => "tstt engine was closed"

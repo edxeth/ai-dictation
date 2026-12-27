@@ -1,0 +1,22 @@
+// UNTESTED: written on Linux, never built or run on a Mac. To test it there: `./build-native.sh`,
+// then `blood test pkg/tcpp -k "linked library"` from `blood/`, then a dictation with each of
+// `parakeet`, `cohere` and `cohere-nano`: the log must name the device `igpu`, and the text must be
+// as good as on Linux for the same recording. Most other tests of this package describe Linux's
+// Vulkan drivers and are expected to fail on a Mac.
+namespace lad.tcpp
+
+/// The value of `TRANSCRIBE_BACKENDS`. The CPU is always allowed besides (transcribe.h).
+priv const MAC_BACKENDS: str = "metal"
+
+/// Every Mac that Blood runs on (Apple silicon) has a GPU that transcribe.cpp uses. It shares the
+/// memory of the CPU, as the Radeon does, so it gets the same files. Which file is fastest on a Mac
+/// was never measured.
+priv fn mac_plan(model: Model) -> (Placement, str) { (.Igpu, model.igpu_file.clone()) }
+
+/// The kind is the name that transcribe.h documents for `transcribe_device_info`.
+priv fn metal_device(devices: Vec<Device>) -> Option<view Device> {
+    for device in devices {
+        if device.kind == "metal" { return .Some(device) }
+    }
+    .None
+}

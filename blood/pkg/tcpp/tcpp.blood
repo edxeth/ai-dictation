@@ -29,7 +29,7 @@ pub enum Error.Kind {
 pub enum Placement {
     /// The NVIDIA GPU, over Vulkan.
     Dgpu
-    /// The Radeon, over Vulkan.
+    /// The Radeon, over Vulkan. On a Mac its own GPU, over Metal.
     Igpu
     /// Eight CPU threads.
     Cpu
@@ -94,6 +94,7 @@ pub fn cohere_nano() -> Model {
 /// The placement [[load]] will try first and its file name, from the driver files alone. Loading the
 /// library lists the GPUs, which can wake a suspended NVIDIA card; this does not.
 pub fn plan(model: Model, allow_nvidia: bool) -> (Placement, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .MacOs { return mac_plan(model) }
     if allow_nvidia && model.dgpu_file is .Some(file) && std.sys.Fs.exists(NVIDIA_DRIVER_FILE)? {
         return (.Dgpu, file.clone())
     }
@@ -130,7 +131,8 @@ pub fn silence_log() needs { Native } {
     Native.silence_log()
 }
 
-/// Loads `model` on the NVIDIA GPU, else the Radeon, else eight CPU threads.
+/// Loads `model` on the NVIDIA GPU, else the Radeon, else eight CPU threads. On a Mac: on its GPU,
+/// else eight CPU threads.
 ///
 /// Pass `allow_nvidia` only when the user did not choose the CPU and the NVIDIA kernel module is
 /// already loaded; without it that card is never opened. When the card has too little free memory,
@@ -151,7 +153,9 @@ pub fn load<E>(
         let drivers = vulkan_drivers(allow_nvidia)?
         defer Native.set_env("TRANSCRIBE_BACKENDS", saved_backends)
         defer Native.set_env("VK_DRIVER_FILES", saved_drivers)
-        if drivers.is_empty() {
+        if std.os.target() is .MacOs {
+            Native.set_env("TRANSCRIBE_BACKENDS", .Some(MAC_BACKENDS))
+        } else if drivers.is_empty() {
             Native.set_env("TRANSCRIBE_BACKENDS", .Some("cpu"))
         } else {
             Native.set_env("TRANSCRIBE_BACKENDS", .Some("vulkan"))
@@ -200,7 +204,8 @@ priv fn open_first_fit<E>(
             _ => ?,
         }
     }
-    let engine = if vulkan_device(devices, "RADV") is .Some(device) {
+    let integrated = if std.os.target() is .MacOs { metal_device(devices) } else { vulkan_device(devices, "RADV") }
+    let engine = if integrated is .Some(device) {
         open(model, .Igpu, device, resolve(model.igpu_file)?)?
     } else {
         for device in devices {

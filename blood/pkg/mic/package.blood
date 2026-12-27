@@ -8,5 +8,11 @@ Package {
             c_sources: ["native/mic.c"]
             c_flags: ["-I/usr/include/pipewire-0.3", "-I/usr/include/spa-0.2"]
         }
+        // UNTESTED: never compiled or linked on a Mac.
+        macos: Link {
+            c_sources: ["native/mic_macos.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AVFoundation", "AudioToolbox", "CoreAudio", "CoreFoundation", "Foundation"]
+        }
     }
 }

@@ -1,0 +1,31 @@
+// UNTESTED: written on Linux, never run on a Mac. To test it there: set
+// `LOCAL_AI_DICTATION_HYPRLAND_PASTE=1`, start the bridge, put the cursor in TextEdit and dictate. macOS
+// asks once whether the program that started the bridge may control System Events (Automation), and
+// it must be allowed under Privacy & Security > Accessibility. Then check that the text appears once,
+// that a refusal leaves `paste_dispatched_at` null in `GET /session`, and how long the paste takes.
+namespace lad.output
+
+/// Every Mac program pastes with Command+V, so the shortcuts by window class do not apply here.
+const MAC_PASTE_SCRIPT: str = "tell application \"System Events\" to keystroke \"v\" using command down"
+/// A guess, long enough for System Events to start. A question to the user that is still open then
+/// counts as a refusal.
+const MAC_PASTE_TIMEOUT_NS: u64 = 3_000_000_000
+
+priv fn mac_paster() -> Option<Paster> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(program) = std.sys.which("osascript", .BinaryOnly) else { return .None }
+    .Some(Paster { program, rules: [] })
+}
+
+/// osascript ends with another status than 0 when macOS does not let it press keys.
+///
+/// It is a process start for each paste. Posting the keys with `CGEventPost` would avoid that and the
+/// Automation question, but needs C code here, and then `allow_ffi: true` for this package in every
+/// package that uses it.
+priv fn mac_paste(p: Paster) -> bool needs { std.sys.Process } {
+    let command = std.sys.command(p.program)
+    std.sys.arg(mut command, "-e")
+    std.sys.arg(mut command, MAC_PASTE_SCRIPT)
+    std.sys.timeout(mut command, MAC_PASTE_TIMEOUT_NS)
+    let done = try std.sys.Process.run_status(command)
+    done is .Ok(out) && out.status == std.sys.Exit.Code(0)
+}

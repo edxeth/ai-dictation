@@ -13,10 +13,34 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#include "events_macos.h"
+#else
+#include <sys/eventfd.h>
+
+// One thread signals an event, another one waits until `fd` is readable.
+struct event { int fd; };
+
+static struct event new_event(void) { return (struct event){eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)}; }
+
+static void signal_event(struct event event) {
+    // Fails only when the counter is full, and then the event is already set.
+    ssize_t ignored = write(event.fd, &(uint64_t){1}, sizeof(uint64_t));
+    (void)ignored;
+}
+
+static void clear_event(struct event event) {
+    uint64_t count;
+    ssize_t ignored = read(event.fd, &count, sizeof count);
+    (void)ignored;
+}
+
+static void close_event(struct event event) { close(event.fd); }
+#endif
 
 // Keep in step with the constants in link.blood.
 enum status { DONE = 0, TIMED_OUT = 1, CANCELLED = 2, CLOSED = 3, FAILED = 4 };
@@ -31,8 +55,8 @@ struct link {
     CURLM *multi;
     struct curl_slist *headers;
     curl_socket_t socket;
-    int cancel_event;
-    int wake_event;
+    struct event cancel_event;
+    struct event wake_event;
     long http_status;
     int close_code;
     char message[CURL_ERROR_SIZE];
@@ -44,12 +68,6 @@ static int64_t now_ns(void) {
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
-static void signal_event(int event) {
-    // Fails only when the counter is full, and then the event is already set.
-    ssize_t ignored = write(event, &(uint64_t){1}, sizeof(uint64_t));
-    (void)ignored;
-}
-
 static int fail(struct link *l, CURLcode code) {
     if (l->message[0] == 0) snprintf(l->message, sizeof l->message, "%s", curl_easy_strerror(code));
     return FAILED;
@@ -59,11 +77,11 @@ struct link *lad_willow_link_new(void) {
     struct link *l = calloc(1, sizeof *l);
     if (l == NULL) return NULL;
     l->socket = CURL_SOCKET_BAD;
-    l->cancel_event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    l->wake_event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (l->cancel_event < 0 || l->wake_event < 0) {
-        if (l->cancel_event >= 0) close(l->cancel_event);
-        if (l->wake_event >= 0) close(l->wake_event);
+    l->cancel_event = new_event();
+    l->wake_event = new_event();
+    if (l->cancel_event.fd < 0 || l->wake_event.fd < 0) {
+        if (l->cancel_event.fd >= 0) close_event(l->cancel_event);
+        if (l->wake_event.fd >= 0) close_event(l->wake_event);
         free(l);
         return NULL;
     }
@@ -93,8 +111,8 @@ void lad_willow_link_hang_up(struct link *l) {
 
 void lad_willow_link_free(struct link *l) {
     lad_willow_link_hang_up(l);
-    close(l->cancel_event);
-    close(l->wake_event);
+    close_event(l->cancel_event);
+    close_event(l->wake_event);
     free(l);
 }
 
@@ -125,7 +143,7 @@ int32_t lad_willow_link_connect(struct link *l, const char *url, const char *aut
         if (running == 0) break;
         int64_t left_ms = (deadline - now_ns()) / 1000000;
         if (left_ms <= 0) return TIMED_OUT;
-        struct curl_waitfd cancel = {.fd = l->cancel_event, .events = CURL_WAIT_POLLIN};
+        struct curl_waitfd cancel = {.fd = l->cancel_event.fd, .events = CURL_WAIT_POLLIN};
         curl_multi_poll(l->multi, &cancel, 1, left_ms > 60000 ? 60000 : (int)left_ms, NULL);
         if (cancel.revents != 0) return CANCELLED;
     }
@@ -133,6 +151,10 @@ int32_t lad_willow_link_connect(struct link *l, const char *url, const char *aut
     CURLMsg *done = curl_multi_info_read(l->multi, &queued);
     CURLcode result = done == NULL ? CURLE_FAILED_INIT : done->data.result;
     curl_easy_getinfo(l->easy, CURLINFO_RESPONSE_CODE, &l->http_status);
+#ifdef __APPLE__
+    if (result == CURLE_UNSUPPORTED_PROTOCOL)
+        snprintf(l->message, sizeof l->message, "%s", NO_WEBSOCKET);
+#endif
     if (result != CURLE_OK) return fail(l, result);
     curl_easy_getinfo(l->easy, CURLINFO_ACTIVESOCKET, &l->socket);
     setsockopt(l->socket, SOL_SOCKET, SO_SNDBUF, &SEND_BUFFER_BYTES, sizeof SEND_BUFFER_BYTES);
@@ -146,8 +168,8 @@ static int wait_until(struct link *l, short events, int watch_wake, int64_t dead
         if (left < 0) left = 0;
         struct timespec timeout = {.tv_sec = left / 1000000000, .tv_nsec = left % 1000000000};
         struct pollfd fds[3] = {
-            {.fd = l->cancel_event, .events = POLLIN},
-            {.fd = watch_wake ? l->wake_event : -1, .events = POLLIN},
+            {.fd = l->cancel_event.fd, .events = POLLIN},
+            {.fd = watch_wake ? l->wake_event.fd : -1, .events = POLLIN},
             {.fd = events != 0 ? l->socket : -1, .events = events},
         };
         int ready = ppoll(fds, 3, &timeout, NULL);
@@ -158,11 +180,7 @@ static int wait_until(struct link *l, short events, int watch_wake, int64_t dead
         }
         if (fds[0].revents != 0) return CANCELLED;
         if (ready == 0) return TIMED_OUT;
-        if (fds[1].revents != 0) {
-            uint64_t count;
-            ssize_t ignored = read(l->wake_event, &count, sizeof count);
-            (void)ignored;
-        }
+        if (fds[1].revents != 0) clear_event(l->wake_event);
         return DONE;
     }
 }

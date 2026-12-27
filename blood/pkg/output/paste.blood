@@ -31,25 +31,29 @@ impl std.Show for InvalidShortcut {
     }
 }
 
-/// Presses the paste shortcut in the active Hyprland window.
+/// Presses the paste shortcut in the active window, of Hyprland or of macOS.
 pub struct Paster {
-    priv hyprctl: str
+    /// The path of hyprctl, or of osascript on macOS.
+    priv program: str
     priv rules: Vec<Rule>
 }
 
-/// `.None` unless `LOCAL_AI_DICTATION_HYPRLAND_PASTE` is on and hyprctl is installed.
+/// `.None` unless `LOCAL_AI_DICTATION_HYPRLAND_PASTE` is on and hyprctl is installed. The variable
+/// also turns on the paste on macOS, which needs no hyprctl.
 pub fn Paster.from_env() -> Option<Paster> needs { std.sys.Env, std.sys.Fs } fails { InvalidShortcut } {
     let enabled = std.text.lower((std.sys.Env.var(PASTE_ENV) ?? "").trim())
     if !(enabled is "1" | "true" | "yes" | "on") { return .None }
-    let .Some(hyprctl) = std.sys.which("hyprctl", .BinaryOnly) else { return .None }
+    if std.os.target() is .MacOs { return mac_paster() }
+    let .Some(program) = std.sys.which("hyprctl", .BinaryOnly) else { return .None }
     // The user's entries come first, so they override the defaults.
     let rules = parse_shortcuts(std.sys.Env.var(SHORTCUTS_ENV) ?? "")?
     rules.append_move(parse_shortcuts(DEFAULT_SHORTCUTS)?)
-    .Some(Paster { hyprctl, rules })
+    .Some(Paster { program, rules })
 }
 
-/// True when Hyprland took the shortcut.
+/// True when Hyprland or macOS took the shortcut.
 pub fn Paster.paste(p: Paster) -> bool needs { std.sys.Process } {
+    if std.os.target() is .MacOs { return mac_paste(p) }
     try {
         let window = hyprctl(p, ["-j", "activewindow"])?
         let class = if window.status == std.sys.Exit.Code(0) {
@@ -67,7 +71,7 @@ pub fn Paster.paste(p: Paster) -> bool needs { std.sys.Process } {
 }
 
 priv fn hyprctl(p: Paster, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
-    let command = std.sys.command(p.hyprctl)
+    let command = std.sys.command(p.program)
     for a in args { std.sys.arg(mut command, a) }
     std.sys.timeout(mut command, HYPRCTL_TIMEOUT_NS)
     std.sys.Process.run_status(command)?

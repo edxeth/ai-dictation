@@ -41,6 +41,7 @@ pub fn directory() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoEr
 
 /// The real user ID, from `Uid: <real> <effective> <saved> <file system>`; std has no `getuid`.
 priv fn user_id() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.os.target() is .MacOs { return mac_user_id()? }
     for line in std.sys.Fs.read_text("/proc/self/status")?.lines() {
         if line.starts_with("Uid:") {
             let ids = line[4..].trim().split("\t")

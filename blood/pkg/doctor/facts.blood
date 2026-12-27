@@ -29,6 +29,7 @@ priv fn io_error(e: std.sys.IoError) -> Error { Error { message: "${e.path}: ${e
 
 /// Whether the PulseAudio server that `PULSE_SERVER` names answers.
 priv fn pulse() -> Map<str, std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs { return mac_pulse() }
     let server = std.sys.Env.var("PULSE_SERVER") ?? ""
     let transport = if server.is_empty() {
         "none"

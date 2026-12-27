@@ -414,6 +414,7 @@ priv fn resampled(rate: u32, first: [i16], second: [i16]) -> Vec<i16> {
 test "the folder is in TMPDIR, else in /tmp, and has the user ID in its name" {
     provide { std.sys.SystemFs, std.sys.Env.Test } {
         let id = user_id()?
+        assert mac_user_id()? == id
         assert directory()? == "/tmp/local-ai-dictation-$id"
         std.sys.Env.Test.set("TMPDIR", "")
         assert directory()? == "/tmp/local-ai-dictation-$id"

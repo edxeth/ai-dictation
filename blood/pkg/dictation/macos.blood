@@ -1,0 +1,19 @@
+// UNTESTED: written on Linux, never run on a Mac. To test it there: `local-ai-dictation dictation` in
+// Terminal (Enter starts, Enter stops, Ctrl+C ends), then with `printf '\n' > keys` as
+// `local-ai-dictation dictation < keys`, with `< /dev/null` and with `printf '\n' | ...`: the last three
+// must end by themselves.
+namespace lad.dictation
+
+// The bits of `st_mode` in <sys/stat.h>.
+const FILE_TYPE: u16 = 0o170000
+const CHARACTER_DEVICE: u16 = 0o020000
+
+/// kqueue, which `std.sys.Poll` uses on macOS, takes a regular file but reports it only while there
+/// is something left to read, so its end would never come (kqueue(2), EVFILT_READ). A device that is
+/// not a terminal, such as /dev/null, is read directly as well, because it is not certain that kqueue
+/// takes it. Terminals and pipes are waited for.
+priv fn mac_reads_stdin_as_file() -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(stat) = std.sys.stdin_stat() else { return false }
+    let is_device = stat.mode & FILE_TYPE == CHARACTER_DEVICE
+    stat.kind is .File || (is_device && !std.sys.Stdio.is_tty(0))
+}

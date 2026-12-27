@@ -56,15 +56,20 @@ enum Input {
     Told
 }
 
-/// Standard input, and the signals that `signals` reads.
-priv fn open_terminal(signals: std.os.BorrowedFd) -> std.sync.Mutex<Terminal> needs { std.sys.Poll } fails { std.sys.IoError } {
+/// Standard input, and the signals that `signals` reads. `is_file` is for an input that the kernel
+/// takes without ever telling that it ended; Linux refuses to wait for such an input by itself.
+priv fn open_terminal(signals: std.os.BorrowedFd, is_file: bool) -> std.sync.Mutex<Terminal> needs { std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     std.sys.Poll.register_fd(mut poller, signals, FROM_SIGNALS, std.sys.Interest.of(.Readable))?
-    let input = try { std.sys.Poll.register(mut poller, STDIN, FROM_STDIN, std.sys.Interest.of(.Readable))?; Input.Waited } catch {
+    let input = if is_file { Input.File } else { wait_for_stdin(mut poller)? }
+    std.sync.Mutex.new(Terminal { poller, ready: [], typed: std.bytes.Bytes.new(), lines: 0, input })
+}
+
+priv fn wait_for_stdin(mut poller: std.sys.Poller) -> Input needs { std.sys.Poll } fails { std.sys.IoError } {
+    try { std.sys.Poll.register(mut poller, STDIN, FROM_STDIN, std.sys.Interest.of(.Readable))?; Input.Waited } catch {
         std.sys.IoError { kind: .NotPermitted, .. } => Input.File
         _ => ?
     }
-    std.sync.Mutex.new(Terminal { poller, ready: [], typed: std.bytes.Bytes.new(), lines: 0, input })
 }
 
 priv fn new_waker(terminal: std.sync.Mutex<Terminal>) -> std.sys.Waker fails { std.sys.IoError } {

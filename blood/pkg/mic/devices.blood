@@ -2,7 +2,7 @@ namespace lad.mic
 
 @derive(Eq, Show)
 pub struct Device {
-    /// The PortAudio device index.
+    /// The PortAudio device index. On macOS the place in Core Audio's list.
     pub id: i32
     pub name: str
     pub default_sample_rate: u32
@@ -54,7 +54,8 @@ priv fn find_device(devices: Vec<Device>, name: str) -> i32 fails { Error } {
     fail .NoSuchDevice(name.clone())
 }
 
-/// The device for the default source when PipeWire is not available.
+/// The device for the default source when PipeWire is not available, or on macOS when the first
+/// attempt failed.
 priv fn fallback_device(devices: Vec<Device>) -> i32 fails { Error } {
     for d in devices {
         if d.is_default_candidate { return d.id }

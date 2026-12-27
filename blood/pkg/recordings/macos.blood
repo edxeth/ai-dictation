@@ -1,0 +1,10 @@
+// UNTESTED: written on Linux, never run on a Mac. To test it there: `local-ai-dictation bridge`, one
+// dictation, then `ls -ld "$TMPDIR/local-ai-dictation-$(id -u)"`.
+namespace lad.recordings
+
+/// macOS has no `/proc`. std knows only the effective user ID; it differs from the real one, which
+/// Python uses, only in a program that runs with another user's rights, and this app never does.
+priv fn mac_user_id() -> u64 fails { std.Malformed } {
+    let .Some(id) = std.os.current_euid() else { fail std.Malformed { at: 0 } }
+    id.to_u64()
+}

@@ -6,6 +6,11 @@
 # Needs: bash, curl, cmake, ninja, a C++ compiler and glslc (shaderc). The
 # Vulkan headers are fetched, and the Vulkan loader is opened at run time
 # (vulkan_loader.c), so neither has to be installed to build.
+#
+# On a Mac with Apple silicon it builds Metal instead of Vulkan, and needs only
+# bash, curl, cmake, ninja and Xcode's command line tools. That part is
+# UNTESTED: it was written on Linux and never run. To test it: run this script,
+# then "blood test pkg/tcpp -k 'linked library'" from blood/.
 set -euo pipefail
 
 # The version the Python app pins (transcribe-cpp==0.6.0), and the Khronos
@@ -16,16 +21,29 @@ KHRONOS_TAG=vulkan-sdk-1.4.350.0
 VULKAN_HEADERS_SHA256=70270d10bf2c1e074a06ee37a50b75d332993d1b80a1d9526eeed2da6d82ed22
 SPIRV_HEADERS_SHA256=9905d9341f20388adb852c77dd982f2c4d539fd68e6c1f1bcebf034715f2d1d5
 
+system=$(uname -s)
+if [[ $system == Darwin && $(uname -m) != arm64 ]]; then
+  echo "On a Mac this needs Apple silicon, as Blood itself does" >&2
+  exit 1
+fi
+
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/native
 work=$root/build
 mkdir -p "$work"
 
+# Reads "<sha256>  <file>" lines. A Mac need not have sha256sum.
+if [[ $system == Darwin ]]; then
+  check_sha256() { shasum -a 256 "$@"; }
+else
+  check_sha256() { sha256sum "$@"; }
+fi
+
 # fetch <directory> <repository> <tag> <sha256>
 fetch() {
   local archive=$work/$1.tar.gz
-  if ! echo "$4  $archive" | sha256sum --check --status 2>/dev/null; then
+  if ! echo "$4  $archive" | check_sha256 --check --status 2>/dev/null; then
     curl -fsSL "https://github.com/$2/archive/refs/tags/$3.tar.gz" -o "$archive"
-    echo "$4  $archive" | sha256sum --check --quiet
+    echo "$4  $archive" | check_sha256 --check --quiet
   fi
   rm -rf "${work:?}/$1"
   mkdir "$work/$1"
@@ -33,6 +51,25 @@ fetch() {
 }
 
 fetch transcribe handy-computer/transcribe.cpp "$TRANSCRIBE_TAG" "$TRANSCRIBE_SHA256"
+
+# The options of transcribe.cpp's own Metal wheel (pyproject.toml): the shaders
+# are embedded, and GGML_NATIVE=OFF keeps the build running on every Apple chip.
+# macOS 15 is the oldest that Blood supports. The C++ runtime is part of macOS.
+if [[ $system == Darwin ]]; then
+  cmake -S "$work/transcribe" -B "$work/transcribe/build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+    -DCMAKE_INSTALL_PREFIX="$root" -DCMAKE_INSTALL_LIBDIR=lib \
+    -DTRANSCRIBE_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF \
+    -DTRANSCRIBE_BUILD_TESTS=OFF -DTRANSCRIBE_BUILD_EXAMPLES=OFF
+  cmake --build "$work/transcribe/build"
+  rm -rf "$root/lib" "$root/include"
+  cmake --install "$work/transcribe/build"
+  rm -rf "$work"
+  echo "Built transcribe.cpp $TRANSCRIBE_TAG with Metal in $root"
+  exit
+fi
+
 fetch vulkan-headers KhronosGroup/Vulkan-Headers "$KHRONOS_TAG" "$VULKAN_HEADERS_SHA256"
 fetch spirv-headers KhronosGroup/SPIRV-Headers "$KHRONOS_TAG" "$SPIRV_HEADERS_SHA256"
 

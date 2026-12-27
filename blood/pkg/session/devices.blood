@@ -112,8 +112,10 @@ pub struct StatusBar {
     priv process: str
 }
 
-/// `.None` unless `LOCAL_AI_DICTATION_WAYBAR_SIGNAL` is a number.
+/// `.None` unless `LOCAL_AI_DICTATION_WAYBAR_SIGNAL` is a number, and always on macOS, which has
+/// neither Waybar nor real-time signals.
 pub fn StatusBar.from_env() -> Option<StatusBar> needs { std.sys.Env } {
+    if std.os.target() is .MacOs { return .None }
     let signal = (std.sys.Env.var("LOCAL_AI_DICTATION_WAYBAR_SIGNAL") ?? "").trim()
     if signal.is_empty() { return .None }
     for byte in std.bytes.of_str(signal) {

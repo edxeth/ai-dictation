@@ -344,7 +344,7 @@ test "any other run error fails the transcription" {
     }
 }
 
-test "the plan names the device and file from the driver files alone" {
+test "the plan names the device and file from the driver files alone, and on a Mac always its GPU" {
     provide { std.sys.MemFs } {
         assert plan(cohere_nano(), true)? == (.Cpu, "cohere-transcribe-2.0-nano-Q8_0.gguf")
         assert plan(parakeet_ultra(), true)? == (.Cpu, "parakeet-ultra-F16.gguf")
@@ -353,4 +353,8 @@ test "the plan names the device and file from the driver files alone" {
         assert plan(cohere_2b(), false)? == (.Igpu, "cohere-transcribe-2.0-Q4_K_M.gguf")
         assert plan(parakeet_ultra(), true)? == (.Igpu, "parakeet-ultra-Q8_0.gguf")
     }
+    assert mac_plan(cohere_2b()) == (.Igpu, "cohere-transcribe-2.0-Q4_K_M.gguf")
+    let apple = Device { handle: 7, kind: "metal", description: "Apple M4" }
+    assert metal_device([cpu(), apple]) is .Some(device) && device.handle == 7
+    assert metal_device([cpu()]) is .None
 }

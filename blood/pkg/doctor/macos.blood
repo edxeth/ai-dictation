@@ -1,0 +1,18 @@
+// UNTESTED: written on Linux, never run on a Mac. To test it there: `local-ai-dictation doctor` and
+// `local-ai-dictation doctor --backend whisper --json`, and compare the device list with System
+// Settings > Sound > Input.
+namespace lad.doctor
+
+const MAC_NO_DEVICE: str = "Connect a microphone, and check System Settings > Sound > Input."
+/// `lad.tcpp` runs Cohere and Parakeet Ultra on Metal; PyTorch's Metal device is not used.
+const MAC_NO_CUDA: str = "No Mac has CUDA. The Cohere backends and Parakeet Ultra use the GPU of the Mac; choose one of them for speed."
+
+/// The section keeps its place and its words, because scripts read them, but nothing here uses
+/// PulseAudio.
+priv fn mac_pulse() -> Map<str, std.json.Value> {
+    section([
+        ("status", .Str("not_configured"))
+        ("transport", .Str("none"))
+        ("detail", .Str("macOS records through Core Audio, not PulseAudio"))
+    ])
+}

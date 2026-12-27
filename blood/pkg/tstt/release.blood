@@ -41,9 +41,9 @@ priv fn thread_count(cpus: u64) -> u64 {
     std.num.min(MAX_THREADS, cpus)
 }
 
-/// Whether the release has a program for this processor.
+/// Whether the release has a program for this system and processor. It has none for macOS.
 pub fn Install.is_supported(install: Install) -> bool {
-    install.cpu is .X86_64
+    std.os.target() is .Linux && install.cpu is .X86_64
 }
 
 /// Whether every release file is cached. Checks presence only; `load` verifies the contents.

@@ -15,5 +15,12 @@ Package {
             libs: ["transcribe", "ggml", "ggml-cpu", "ggml-vulkan", "ggml-base", "stdc++", "gcc_eh", "m"]
             ld_flags: ["-pthread"]
         }
+        // UNTESTED: from what transcribe.cpp's cmake/transcribe-install.cmake lists for a static build
+        // with Metal. Never linked on a Mac.
+        macos: Link {
+            lib_dirs: ["native/lib"]
+            libs: ["transcribe", "ggml", "ggml-cpu", "ggml-metal", "ggml-base", "c++"]
+            frameworks: ["Accelerate", "Foundation", "Metal", "MetalKit"]
+        }
     }
 }

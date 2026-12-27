@@ -1,6 +1,7 @@
 namespace lad.mic
 
-/// The C half of this package (`native/mic.c`). Its functions are thread-safe.
+/// The C half of this package: `native/mic.c` on Linux, `native/mic_macos.m` on macOS. Its functions
+/// are thread-safe.
 pub shareable extern service Native {
     priv fn open(remote: std.ffi.CStr) -> u64 = "lad_mic_open";
     priv fn close(mic: u64) = "lad_mic_close";
@@ -42,7 +43,8 @@ pub enum Source {
 }
 
 /// A connection to PipeWire. While it is open, recordings start sooner and WirePlumber keeps
-/// microphones marked `node.slow-resume` ready. It reconnects by itself after a PipeWire restart.
+/// microphones marked `node.slow-resume` ready. It reconnects by itself after a PipeWire restart. On
+/// macOS it holds nothing and changes nothing.
 pub linear struct Mic { priv raw: u64 }
 
 /// Never fails: without PipeWire, `record` uses PortAudio instead.

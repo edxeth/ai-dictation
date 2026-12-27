@@ -34,9 +34,11 @@ priv fn issues(report: lad.core.DoctorReport, backend: lad.core.Backend, devices
     if no_devices {
         issues.push(issue(.AudioNoInputDevice, .Fail,
             "No audio input devices were detected.",
-            "Check microphone routing, Pulse/ALSA configuration, or device permissions."))
+            if std.os.target() is .MacOs { MAC_NO_DEVICE } else { "Check microphone routing, Pulse/ALSA configuration, or device permissions." }))
     }
-    if devices_failed || (no_devices && text(report.pulse, "status") == "unreachable") {
+    if devices_failed && std.os.target() is .MacOs {
+        issues.push(issue(.AudioBackendUnreachable, .Fail, "Core Audio did not list its devices.", MAC_NO_DEVICE))
+    } else if devices_failed || (no_devices && text(report.pulse, "status") == "unreachable") {
         issues.push(issue(.AudioBackendUnreachable, .Fail,
             "Audio backend appears unreachable: ${text(report.pulse, "detail")}",
             "Verify PulseAudio connectivity and that the selected backend is reachable from this shell."))
@@ -50,7 +52,11 @@ priv fn issues(report: lad.core.DoctorReport, backend: lad.core.Backend, devices
     if runs_on_pytorch(backend) && !has_cuda {
         issues.push(issue(.CudaUnavailable, .Warn,
             "CUDA is unavailable; dictation can still run on CPU.",
-            "Install a CUDA-enabled PyTorch build and verify NVIDIA driver access if GPU inference is required."))
+            if std.os.target() is .MacOs {
+                MAC_NO_CUDA
+            } else {
+                "Install a CUDA-enabled PyTorch build and verify NVIDIA driver access if GPU inference is required."
+            }))
     }
     if flag(report.model, "checked") { model_issues(mut issues, report.model, backend, has_cuda) }
     issues
