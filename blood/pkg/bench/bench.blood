@@ -1,0 +1,227 @@
+/// Measures the speech engine on a WAV file, and the start of the microphone. The caller provides the
+/// engine as `lad.core.Engine` and the C half as `lad.bench.Native`.
+namespace lad.bench
+
+/// What `lad.core.Engine` allows an inference: this, and `LIMIT_PER_AUDIO_SECOND_NS` for each second.
+const LIMIT_NS: u64 = 20_000_000_000
+const LIMIT_PER_AUDIO_SECOND_NS: u64 = 3_000_000_000
+/// The rate and the frame, 10 ms, in which the app records.
+const SAMPLE_RATE: u32 = 16000
+const FRAME_SAMPLES: u64 = 160
+
+pub struct Options {
+    /// A mono PCM16 WAV file.
+    pub fixture: str
+    pub runs: u64 = 5
+    /// Whether the engine was told to stay on the CPU. It names the device when the engine does not.
+    pub cpu: bool = false
+    /// Fails without the file of the expected transcript, instead of leaving the comparison out.
+    pub check_expected: bool = false
+}
+
+/// The keys of Python's `benchmark --json`, and after them what only this app measures. Python does
+/// not warm the engine up, so its first run can be slower.
+@derive(std.Json)
+pub struct Report {
+    @std.Json(flatten)
+    pub transcription: lad.core.BenchmarkReport
+    pub warm_up_ms: f64
+    /// For each run, from the last audio sample to the text, on the way that the app takes: an engine
+    /// with a stream gets the audio at the speed of speech and only has to finish. Any other engine
+    /// starts at the stop, so its times are `run_ms`. Empty when the fixture is not 16 kHz, the only
+    /// rate that the app records. What the app waits for the end of a word is not included.
+    pub stop_to_text_ms: Vec<f64>
+    pub median_stop_to_text_ms: Option<f64>
+    pub p95_stop_to_text_ms: Option<f64>
+    /// The most memory this process ever held.
+    pub peak_rss_bytes: Option<u64>
+    /// The same for the programs that the engine started, such as the Python helper; 0 without any.
+    /// `.None` where the system does not tell.
+    pub programs_peak_rss_bytes: Option<u64>
+}
+
+pub enum Error {
+    NoRuns
+    NotLocal { fixture: str }
+    NotNamedWav { fixture: str }
+    NotFound { fixture: str }
+    NotWav { fixture: str, reason: str }
+    NoExpectedTranscript { path: str }
+    Unreadable { path: str, reason: str }
+    Engine(lad.core.AppError)
+    Microphone(lad.mic.Error)
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut s: str) {
+        match e {
+            .NoRuns => s.push("Benchmark runs must be a positive integer")
+            .NotLocal(fixture) => s.push("Fixture path must be local: $fixture")
+            .NotNamedWav(fixture) => s.push("Fixture must be a WAV file: $fixture")
+            .NotFound(fixture) => s.push("Fixture file not found: $fixture")
+            .NotWav { fixture, reason } => s.push("Fixture is not a readable WAV file: $fixture ($reason)")
+            .NoExpectedTranscript(path) => s.push("Expected transcript sidecar not found: $path")
+            .Unreadable { path, reason } => s.push("Could not read $path: $reason")
+            .Engine(error) => s.push("$error")
+            .Microphone(error) => s.push("Microphone: $error")
+        }
+    }
+}
+
+/// Runs the benchmark and prints its report, as one line of JSON or as text. Returns the exit status;
+/// it fails only when standard output does. What libraries print meanwhile goes to standard error.
+pub fn run(options: Options, json: bool) -> u8 needs {
+    lad.core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Native
+} fails { std.sys.IoError } {
+    let saved = Native.divert_stdout()
+    let measured = try measure(options)
+    Native.restore_stdout(saved)
+    match measured {
+        .Ok(report) => {
+            std.sys.Stdio.write_out(if json { "${std.json.encode(report)}\n" } else { report.to_text() })?
+            lad.core.EXIT_OK
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Benchmark error: $e")
+            lad.core.EXIT_ERROR
+        }
+    }
+}
+
+/// Loads the engine, warms it up and transcribes the fixture `options.runs` times. The engine is
+/// closed by whoever provides it.
+pub fn measure(options: Options) -> Report needs { lad.core.Engine, std.sys.Fs, std.sys.Clock, Native } fails { Error } {
+    if options.runs == 0 { fail .NoRuns }
+    let audio = read_fixture(options.fixture)?
+    let expected_text = expected_transcript(options.fixture)?
+    if options.check_expected && expected_text.is_none() {
+        fail .NoExpectedTranscript(expected_transcript_path(options.fixture))
+    }
+
+    let started = std.sys.Clock.now()
+    lad.core.Engine.load() catch { e => fail .Engine(e) }
+    let loaded = std.sys.Clock.now()
+    lad.core.Engine.warm_up() catch { e => fail .Engine(e) }
+    let warm = std.sys.Clock.now()
+
+    let run_ns: Vec<u64> = []
+    let stop_to_text_ns: Vec<u64> = []
+    let result = lad.core.TranscriptionResult { text: "" }
+    for _ in 0..options.runs {
+        let from = std.sys.Clock.now()
+        result = lad.core.Engine.transcribe(audio.samples, audio.sample_rate) catch { e => fail .Engine(e) }
+        let run = std.sys.Clock.now() - from
+        run_ns.push(run)
+        if audio.sample_rate == SAMPLE_RATE { stop_to_text_ns.push(stream(audio.samples)? ?? run) }
+    }
+
+    let transcribing: u64 = 0
+    for ns in run_ns { transcribing += ns }
+    let normalized = normalize_transcript(result.text)
+    let normalized_match: Option<bool> = match expected_text {
+        .Some(expected) => .Some(normalized == normalize_transcript(expected))
+        .None => .None
+    }
+    let device = result.device ?? lad.core.Engine.device() ?? if options.cpu { "cpu" } else { "cuda" }
+    Report {
+        transcription: lad.core.BenchmarkReport {
+            fixture: options.fixture.clone()
+            runs: options.runs
+            device
+            load_ms: ms(loaded - started)
+            run_ms: [ms(ns) for ns in run_ns]
+            mean_transcribe_ms: ms(transcribing) / options.runs.to_f64()
+            median_transcribe_ms: median_ms(run_ns) ?? 0.0
+            p95_transcribe_ms: p95_ms(run_ns) ?? 0.0
+            total_ms: ms(loaded - started + transcribing)
+            transcript: result.text.clone()
+            normalized_transcript: .Some(normalized)
+            expected_text
+            normalized_match
+        }
+        warm_up_ms: ms(warm - loaded)
+        stop_to_text_ms: [ms(ns) for ns in stop_to_text_ns]
+        median_stop_to_text_ms: median_ms(stop_to_text_ns)
+        p95_stop_to_text_ms: p95_ms(stop_to_text_ns)
+        peak_rss_bytes: std.perf.peak_rss_bytes()
+        programs_peak_rss_bytes: programs_peak()
+    }
+}
+
+/// Gives the engine 16 kHz audio as a microphone does, and returns the time from its end to the text.
+/// `.None` when the engine has no stream.
+priv fn stream(samples: [i16]) -> Option<u64> needs { lad.core.Engine, std.sys.Clock } fails { Error } {
+    if !(lad.core.Engine.start_stream() catch { e => fail .Engine(e) }) { return .None }
+    defer lad.core.Engine.end_stream()
+    errdefer lad.core.Engine.cancel_stream()
+    let ns = stream_to_text(samples) catch { e => fail .Engine(e.error) }
+    .Some(ns)
+}
+
+priv fn stream_to_text(samples: [i16]) -> u64 needs { lad.core.Engine, std.sys.Clock } fails { lad.core.StreamError } {
+    let started = std.sys.Clock.now()
+    let sent: u64 = 0
+    while sent < samples.len() {
+        let end = std.num.min(sent + FRAME_SAMPLES, samples.len())
+        // A frame is there once its last sample was spoken.
+        let wait = (started + audio_ns(end)).saturating_sub(std.sys.Clock.now())
+        std.sys.Clock.sleep(std.time.nanos(wait))
+        lad.core.Engine.send_audio(samples[sent..end])?
+        sent = end
+    }
+    let stop = started + audio_ns(samples.len())
+    let until = stop + LIMIT_NS + audio_ns(samples.len()) / 1_000_000_000 * LIMIT_PER_AUDIO_SECOND_NS
+    lad.core.Engine.wait_ready(.Some(until))?
+    let _ = lad.core.Engine.finish_stream(.Some(until))?
+    std.sys.Clock.now() - stop
+}
+
+priv fn audio_ns(samples: u64) -> u64 { samples * 1_000_000_000 / SAMPLE_RATE.to_u64() }
+
+/// The lines of Python's `benchmark`, and after them those of the other measurements.
+pub fn Report.to_text(r: Report) -> str {
+    let t = r.transcription
+    let s = "fixture: ${t.fixture}\nruns: ${t.runs}\ndevice: ${t.device}\n"
+    push_number(mut s, "load_ms", .Some(t.load_ms))
+    push_number(mut s, "mean_transcribe_ms", .Some(t.mean_transcribe_ms))
+    push_number(mut s, "median_transcribe_ms", .Some(t.median_transcribe_ms))
+    push_number(mut s, "p95_transcribe_ms", .Some(t.p95_transcribe_ms))
+    push_number(mut s, "total_ms", .Some(t.total_ms))
+    s.push("transcript: ${t.transcript}\n")
+    if t.normalized_match is .Some(matches) { s.push("normalized_match: ${if matches { "True" } else { "False" }}\n") }
+    push_number(mut s, "warm_up_ms", .Some(r.warm_up_ms))
+    push_number(mut s, "median_stop_to_text_ms", r.median_stop_to_text_ms)
+    push_number(mut s, "p95_stop_to_text_ms", r.p95_stop_to_text_ms)
+    push_number(mut s, "peak_rss_mb", megabytes(r.peak_rss_bytes))
+    push_number(mut s, "programs_peak_rss_mb", megabytes(r.programs_peak_rss_bytes))
+    s
+}
+
+priv fn push_number(mut s: str, name: str, value: Option<f64>) {
+    let shown = if value is .Some(x) { std.text.fmt_f64_fixed_ties_even(x, 3) } else { "unknown" }
+    s.push("$name: $shown\n")
+}
+
+priv fn megabytes(bytes: Option<u64>) -> Option<f64> { bytes.map { move b => b.to_f64() / 1e6 } }
+
+priv fn ms(ns: u64) -> f64 { ns.to_f64() / 1e6 }
+
+priv fn sorted(values: Vec<u64>) -> Vec<u64> {
+    let ordered = values.clone()
+    ordered.sort()
+    ordered
+}
+
+priv fn median_ms(ns: Vec<u64>) -> Option<f64> {
+    if ns.is_empty() { return .None }
+    let ordered = sorted(ns)
+    let middle = ordered.len() / 2
+    if ordered.len() % 2 == 1 { return .Some(ms(ordered[middle])) }
+    .Some((ms(ordered[middle - 1]) + ms(ordered[middle])) / 2.0)
+}
+
+/// The smallest value that 95 of 100 do not exceed.
+priv fn p95_ms(ns: Vec<u64>) -> Option<f64> {
+    if ns.is_empty() { return .None }
+    .Some(ms(sorted(ns)[(ns.len() * 95 + 99) / 100 - 1]))
+}

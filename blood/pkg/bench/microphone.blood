@@ -1,0 +1,39 @@
+// The start of the microphone: what the user waits for between the key press and the first word.
+namespace lad.bench
+
+@derive(std.Json)
+pub struct MicrophoneReport {
+    /// For each trial, from the start request to the first captured sample.
+    pub start_to_first_sample_ms: Vec<f64>
+    pub median_start_to_first_sample_ms: Option<f64>
+}
+
+/// Starts `trials` recordings, each after `idle` without one, and stops each at its first sample, which
+/// is dropped. As in the app, one connection stays open; opening it is not measured.
+pub fn measure_microphone(source: lad.mic.Source, trials: u64, idle: std.time.Duration) -> MicrophoneReport needs {
+    lad.mic.Native, std.sys.Clock
+} fails { Error } {
+    if trials == 0 { fail .NoRuns }
+    let mic = lad.mic.Mic.open()
+    defer lad.mic.Mic.close(move mic)
+    let ns: Vec<u64> = []
+    for _ in 0..trials {
+        std.sys.Clock.sleep(idle)
+        ns.push(first_sample_ns(mic, source) catch { e => fail .Microphone(e) })
+    }
+    MicrophoneReport {
+        start_to_first_sample_ms: [ms(x) for x in ns]
+        median_start_to_first_sample_ms: median_ms(ns)
+    }
+}
+
+priv fn first_sample_ns(mic: lad.mic.Mic, source: lad.mic.Source) -> u64 needs {
+    lad.mic.Native, std.sys.Clock
+} fails { lad.mic.Error } {
+    let sample: [i16; 1] = [0]
+    let start = std.sys.Clock.now()
+    let capture = mic.record(source, SAMPLE_RATE)?
+    defer lad.mic.Capture.close(move capture)
+    if capture.read(mut sample)? == 0 { fail .Unavailable("the recording ended before its first sample") }
+    std.sys.Clock.now() - start
+}

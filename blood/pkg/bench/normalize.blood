@@ -1,0 +1,143 @@
+// Transcript normalization: two transcripts match when they differ only in case, punctuation, spacing
+// and compatibility forms. It equals Python's `unicodedata.normalize("NFKC", text).lower()` with
+// everything but `isalnum()` characters as space. `std.text` has lower case and letters too, but from
+// a newer Unicode version and by other rules.
+namespace lad.bench
+
+const HANGUL_FIRST: u32 = 0xAC00
+const HANGUL_COUNT: u32 = 11172
+const LEAD_FIRST: u32 = 0x1100
+const LEAD_COUNT: u32 = 19
+const VOWEL_FIRST: u32 = 0x1161
+const VOWEL_COUNT: u32 = 21
+/// One before the first trailing consonant: 0 stands for none.
+const TRAIL_BASE: u32 = 0x11A7
+const TRAIL_COUNT: u32 = 28
+
+const CAPITAL_SIGMA: u32 = 0x3A3
+const FINAL_SIGMA: u32 = 0x3C2
+const CAPITAL_I_WITH_DOT: u32 = 0x130
+
+/// `text` in lower case, its words separated by one space, without punctuation.
+pub fn normalize_transcript(text: str) -> str {
+    let chars = decompose(text)
+    order_marks(mut chars)
+    compose(mut chars)
+    let out = ""
+    let gap = false
+    for i in 0..chars.len() {
+        let c = lower_at(chars, i)
+        if is_alnum(c) {
+            if gap && !out.is_empty() { out.push(" ") }
+            out.push_scalar(c)
+            // Python lowers it to an i and a dot above, and the dot is no letter.
+            gap = chars[i] == CAPITAL_I_WITH_DOT
+        } else {
+            gap = true
+        }
+    }
+    out
+}
+
+pub fn normalized_exact_match(actual: str, expected: str) -> bool {
+    normalize_transcript(actual) == normalize_transcript(expected)
+}
+
+priv fn decompose(text: str) -> Vec<u32> {
+    let chars: Vec<u32> = Vec.with_capacity(text.len())
+    for char in text.chars() {
+        let c: u32 = char
+        if c >= HANGUL_FIRST && c < HANGUL_FIRST + HANGUL_COUNT {
+            let index = c - HANGUL_FIRST
+            chars.push(LEAD_FIRST + index / (VOWEL_COUNT * TRAIL_COUNT))
+            chars.push(VOWEL_FIRST + index / TRAIL_COUNT % VOWEL_COUNT)
+            if index % TRAIL_COUNT > 0 { chars.push(TRAIL_BASE + index % TRAIL_COUNT) }
+        } else if position(DECOMPOSED, c) is .Some(i) {
+            for part in DECOMPOSITIONS[DECOMPOSITION_STARTS[i]..DECOMPOSITION_STARTS[i + 1]] { chars.push(part) }
+        } else {
+            chars.push(c)
+        }
+    }
+    chars
+}
+
+/// Sorts each run of marks by combining class; marks of one class keep their order.
+priv fn order_marks(mut chars: Vec<u32>) {
+    for i in 1..chars.len() {
+        let mark = chars[i]
+        let class = combining_class(mark)
+        let at = i
+        while class > 0 && at > 0 && combining_class(chars[at - 1]) > class {
+            chars[at] = chars[at - 1]
+            at -= 1
+        }
+        chars[at] = mark
+    }
+}
+
+/// Joins each letter with the marks and letters after it that no other mark blocks.
+priv fn compose(mut chars: Vec<u32>) {
+    let kept: u64 = 0
+    let starter: Option<u64> = .None
+    // Class of the last kept character.
+    let last: u32 = 0
+    for i in 0..chars.len() {
+        let c = chars[i]
+        let class = combining_class(c)
+        if starter is .Some(at) && (at + 1 == kept || last < class) && pair(chars[at], c) is .Some(whole) {
+            chars[at] = whole
+            continue
+        }
+        if class == 0 { starter = .Some(kept) }
+        last = class
+        chars[kept] = c
+        kept += 1
+    }
+    chars.truncate(kept)
+}
+
+/// The character that `first` and `second` compose to.
+priv fn pair(first: u32, second: u32) -> Option<u32> {
+    if first >= LEAD_FIRST && first < LEAD_FIRST + LEAD_COUNT && second >= VOWEL_FIRST && second < VOWEL_FIRST + VOWEL_COUNT {
+        return .Some(HANGUL_FIRST + ((first - LEAD_FIRST) * VOWEL_COUNT + second - VOWEL_FIRST) * TRAIL_COUNT)
+    }
+    if first >= HANGUL_FIRST && first < HANGUL_FIRST + HANGUL_COUNT && (first - HANGUL_FIRST) % TRAIL_COUNT == 0
+        && second > TRAIL_BASE && second < TRAIL_BASE + TRAIL_COUNT {
+        return .Some(first + second - TRAIL_BASE)
+    }
+    let .Some(i) = position(PAIRS, first.to_u64() << 32 | second.to_u64()) else { return .None }
+    .Some(PAIR_RESULTS[i])
+}
+
+/// The lower case of `chars[i]`. A sigma at the end of a word has a form of its own.
+priv fn lower_at(chars: [u32], i: u64) -> u32 {
+    let c = chars[i]
+    if c == CAPITAL_SIGMA && ends_word(chars, i) { return FINAL_SIGMA }
+    if c == CAPITAL_I_WITH_DOT { return 'i' }
+    if position(UPPER, c) is .Some(at) { LOWER[at] } else { c }
+}
+
+/// Whether a cased letter comes before `chars[i]` and none after it, case-ignorable ones skipped.
+priv fn ends_word(chars: [u32], i: u64) -> bool {
+    let before = i
+    while before > 0 && is_case_ignorable(chars[before - 1]) { before -= 1 }
+    let after = i + 1
+    while after < chars.len() && is_case_ignorable(chars[after]) { after += 1 }
+    before > 0 && is_cased(chars[before - 1]) && !(after < chars.len() && is_cased(chars[after]))
+}
+
+priv fn is_alnum(c: u32) -> bool { properties(c) & 0x100 != 0 }
+
+priv fn is_cased(c: u32) -> bool { properties(c) & 0x200 != 0 }
+
+priv fn is_case_ignorable(c: u32) -> bool { properties(c) & 0x400 != 0 }
+
+priv fn combining_class(c: u32) -> u32 { properties(c) & 0xFF }
+
+priv fn properties(c: u32) -> u32 {
+    PROPERTY_RUNS[PROPERTY_RUNS.partition_point({ run => run >> 11 <= c }) - 1] & 0x7FF
+}
+
+priv fn position<T: std.Ord>(sorted: [T], x: T) -> Option<u64> {
+    (try sorted.binary_search_by { item => item.cmp(x) }).ok()
+}

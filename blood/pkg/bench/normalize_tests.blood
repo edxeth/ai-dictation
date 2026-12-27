@@ -1,0 +1,73 @@
+namespace lad.bench
+
+test "text is compared without case, punctuation, spacing and full-width forms" {
+    assert normalize_transcript("  Ｈｅｌｌｏ，\nWORLD!!  ") == "hello world"
+    assert normalized_exact_match("Hello, world!!!", "hello world")
+}
+
+test "other words are no match" {
+    assert !normalized_exact_match("hello there", "hello world")
+}
+
+test "every code point normalizes as in Python" {
+    let sha = std.crypto.Sha256.new()
+    for c in 0..0x110000u32 {
+        if c >= 0xD800 && c <= 0xDFFF { continue }
+        add_line(mut sha, std.text.from_scalar(c))
+    }
+    assert std.enc.hex_32(sha.finish()) == PYTHON_CODE_POINTS
+}
+
+test "100,000 random strings normalize as in Python" {
+    let sha = std.crypto.Sha256.new()
+    let state: u64 = 1
+    for _ in 0..100_000 { add_line(mut sha, random_text(mut state)) }
+    assert std.enc.hex_32(sha.finish()) == PYTHON_RANDOM_STRINGS
+}
+
+priv fn add_line(mut sha: std.crypto.Sha256, text: str) {
+    sha.update(normalize_transcript(text))
+    sha.update("\n")
+}
+
+/// `RANGES` of unicode_tables.py, which draws the same strings.
+const RANGES: [(u32, u32); 22] = [
+    (0x20, 0x7E)
+    (0xA0, 0x24F)
+    (0x300, 0x36F)
+    (0x386, 0x3CE)
+    (0x3A3, 0x3A3)
+    (0x5B0, 0x5C7)
+    (0x64B, 0x655)
+    (0x915, 0xDDF)
+    (0xF40, 0xFBC)
+    (0x1100, 0x11FF)
+    (0x1110, 0x1114)
+    (0x1174, 0x1177)
+    (0x11A6, 0x11A9)
+    (0xAC00, 0xAC1D)
+    (0x1E00, 0x1FFE)
+    (0x2000, 0x2BFF)
+    (0x3040, 0x33FF)
+    (0xAC00, 0xD7A3)
+    (0xF900, 0xFFEF)
+    (0x11080, 0x11940)
+    (0x1D100, 0x1D7FF)
+    (0x0, 0x10FFFF)
+]
+
+priv fn random_text(mut state: u64) -> str {
+    let text = ""
+    for _ in 0..1 + pick(mut state, 12) {
+        let (first, last) = RANGES[pick(mut state, 22)]
+        let c = first + pick(mut state, last - first + 1)
+        text.push_scalar(if c >= 0xD800 && c <= 0xDFFF { 0x3A3 } else { c })
+    }
+    text
+}
+
+@overflow(wrap)
+priv fn pick(mut state: u64, count: u32) -> u32 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    (state >> 33).to_u32() % count
+}

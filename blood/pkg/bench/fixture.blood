@@ -1,0 +1,49 @@
+// The WAV file of the benchmark, and beside it the file with the expected transcript.
+namespace lad.bench
+
+const WAV_SUFFIX: str = ".wav"
+
+priv fn read_fixture(fixture: str) -> lad.recordings.Audio needs { std.sys.Fs } fails { Error } {
+    if fixture.contains("://") { fail .NotLocal(fixture.clone()) }
+    if !is_named_wav(fixture) { fail .NotNamedWav(fixture.clone()) }
+    if !is_file(fixture)? { fail .NotFound(fixture.clone()) }
+    lad.recordings.read(fixture) catch {
+        lad.recordings.NotWav { reason, .. } => fail .NotWav { fixture: fixture.clone(), reason }
+        std.sys.IoError { path, kind } => fail unreadable(fixture, std.sys.IoError { path, kind })
+    }
+}
+
+/// Whether the name has a stem and ends in ".wav", in any case.
+priv fn is_named_wav(path: str) -> bool {
+    let bytes = std.bytes.of_str(path)
+    let count = bytes.len()
+    count > WAV_SUFFIX.len() && bytes[count - WAV_SUFFIX.len() - 1] != '/'
+        && std.text.ascii_lower_str(path).ends_with(WAV_SUFFIX)
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(stat) => stat.kind is .File
+        .Err(e) => if e.kind is .NotFound | .NotDir { false } else { fail unreadable(path, e) }
+    }
+}
+
+priv fn unreadable(path: str, e: std.sys.IoError) -> Error { .Unreadable { path: path.clone(), reason: "$e" } }
+
+/// `speech.wav` has its transcript in `speech.expected.txt`.
+pub fn expected_transcript_path(fixture: str) -> str {
+    let stem = if is_named_wav(fixture) { fixture.len() - WAV_SUFFIX.len() } else { fixture.len() }
+    "${fixture[..stem]}.expected.txt"
+}
+
+/// The expected transcript of a fixture as it stands in its file, with `\n` line ends as Python reads
+/// it. `.None` when there is no such file.
+pub fn expected_transcript(fixture: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let path = expected_transcript_path(fixture)
+    if !is_file(path)? { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail .Unreadable { path, reason: "it is not UTF-8" }
+        std.sys.IoError { path: named, kind } => fail unreadable(path, std.sys.IoError { path: named, kind })
+    }
+    .Some(text.replace("\r\n", "\n").replace("\r", "\n"))
+}

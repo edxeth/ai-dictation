@@ -1,0 +1,261 @@
+namespace lad.bench
+
+/// What Python's `benchmark` prints for `write_fixture` with `--runs 2 --check-expected`, as JSON and as
+/// text, when its engine and its clock do what `FakeEngine` does.
+const PYTHON_JSON: str = r#"{"schema_version": 1, "fixture": "speech.wav", "runs": 2, "device": "igpu", "load_ms": 250.0, "run_ms": [125.0, 375.0], "mean_transcribe_ms": 250.0, "median_transcribe_ms": 250.0, "p95_transcribe_ms": 375.0, "total_ms": 750.0, "transcript": "hello \"wo\u0308rld\"\nfin", "normalized_transcript": "hello w\u00f6rld fin", "expected_text": "Hello, W\u00d6RLD \u2013 \ufb01n!!\n", "normalized_match": true}"#
+const PYTHON_TEXT: str = """
+    fixture: speech.wav
+    runs: 2
+    device: igpu
+    load_ms: 250.000
+    mean_transcribe_ms: 250.000
+    median_transcribe_ms: 250.000
+    p95_transcribe_ms: 375.000
+    total_ms: 750.000
+    transcript: hello "wo\u{308}rld"
+    fin
+    normalized_match: True
+
+    """
+
+const EXPECTED_TRANSCRIPT: str = "Hello, WÖRLD – \u{FB01}n!!\r\n"
+const FIXTURE_SAMPLES: u64 = 400
+
+struct Plan {
+    priv streams: bool = false
+    /// The call that fails.
+    priv broken: str = ""
+}
+
+struct Seen {
+    priv calls: Vec<str> = []
+    /// Samples of the open stream, and when it opened.
+    priv sent: u64 = 0
+    priv opened: u64 = 0
+    /// Whether audio came before it could have been spoken.
+    priv early: bool = false
+    priv load_stdout: str = ""
+}
+
+shareable service EngineLog { fn seen() -> Seen; }
+
+/// Loads in 250 ms, warms up in 40 ms, transcribes in 125 ms and then in 375 ms, and finishes a stream
+/// in 30 ms.
+layer FakeEngine(move plan: Plan): lad.core.Engine, EngineLog needs {
+    std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs
+} {
+    let state: std.sync.Mutex<Seen> = std.sync.Mutex.new(Seen {})
+
+    fn load() fails { lad.core.AppError } {
+        let stdout = std.sys.Fs.read_link("/proc/self/fd/1") ?? ""
+        state.with { mut s => s.load_stdout = stdout.clone() }
+        take(state, plan, "load", 250)?
+    }
+    fn device() -> Option<str> { .Some("igpu") }
+    fn warm_up() fails { lad.core.AppError } { take(state, plan, "warm_up", 40)? }
+    fn transcribe(samples: [i16], sample_rate: u32) -> lad.core.TranscriptionResult fails { lad.core.AppError } {
+        let second = state.with { mut s => s.calls.contains("transcribe") }
+        take(state, plan, "transcribe", if second { 375 } else { 125 })?
+        lad.core.TranscriptionResult { text: if second { "hello \"wo\u{308}rld\"\nfin" } else { "first" } }
+    }
+    fn start_stream() -> bool fails { lad.core.AppError } {
+        if !plan.streams { return false }
+        take(state, plan, "start_stream", 0)?
+        let now = std.sys.Clock.now()
+        state.with { mut s =>
+            s.opened = now
+            s.sent = 0
+        }
+        true
+    }
+    fn send_audio(samples: [i16]) fails { lad.core.StreamError } {
+        if plan.broken == "send_audio" { fail lad.core.StreamError { error: broken("send_audio") } }
+        let now = std.sys.Clock.now()
+        state.with { mut s =>
+            s.sent += samples.len()
+            if now - s.opened < s.sent * 62_500 { s.early = true }
+        }
+    }
+    fn finish_stream(until: Option<u64>) -> lad.core.TranscriptionResult fails { lad.core.StreamError } {
+        take(state, plan, "finish_stream", 30) catch { e => fail lad.core.StreamError { error: e } }
+        lad.core.TranscriptionResult { text: "streamed" }
+    }
+    fn cancel_stream() { state.with { mut s => s.calls.push("cancel_stream") } }
+    fn end_stream() { state.with { mut s => s.calls.push("end_stream") } }
+    fn seen() -> Seen { state.with { mut s => s.clone() } }
+}
+
+priv fn take(state: std.sync.Mutex<Seen>, plan: Plan, call: str, duration_ms: i64) needs {
+    std.sys.Clock.TestControl
+} fails { lad.core.AppError } {
+    state.with { mut s => s.calls.push(call.clone()) }
+    std.sys.Clock.Test.advance(std.time.millis(duration_ms))
+    if plan.broken == call { fail broken(call) }
+}
+
+priv fn broken(call: str) -> lad.core.AppError {
+    lad.core.AppError { code: .ModelTranscribeFailed, message: "$call failed" }
+}
+
+/// 25 ms of silence at 16 kHz.
+priv fn write_fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_wav("speech.wav", 16000)?
+    std.sys.Fs.write("speech.expected.txt", std.bytes.of_str(EXPECTED_TRANSCRIPT))?
+}
+
+priv fn write_wav(path: str, sample_rate: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wav = std.bytes.Bytes.new()
+    wav.push_str("RIFF")
+    wav.push_u32_le(36 + 2 * FIXTURE_SAMPLES.to_u32())
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16)
+    wav.push_u16_le(1)
+    wav.push_u16_le(1)
+    wav.push_u32_le(sample_rate)
+    wav.push_u32_le(2 * sample_rate)
+    wav.push_u16_le(2)
+    wav.push_u16_le(16)
+    wav.push_str("data")
+    wav.push_u32_le(2 * FIXTURE_SAMPLES.to_u32())
+    for _ in 0..FIXTURE_SAMPLES { wav.push_u16_le(0) }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move wav))?
+}
+
+priv fn options() -> Options { Options { fixture: "speech.wav", runs: 2, check_expected: true } }
+
+test "the JSON report holds what Python's does for the same engine, and the times of this app" {
+    provide { FakeEngine(Plan {}), std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture, Native } {
+        write_fixture()?
+        assert run(options(), true)? == 0
+        let printed = std.sys.Stdio.Capture.stdout_text()?
+        let ours: lad.core.BenchmarkReport = std.json.decode(printed)?
+        let python: lad.core.BenchmarkReport = std.json.decode(PYTHON_JSON)?
+        assert std.json.encode(ours) == std.json.encode(python)
+        let report: Report = std.json.decode(printed)?
+        assert report.warm_up_ms == 40.0
+        // Without a stream the engine starts at the stop.
+        assert report.stop_to_text_ms == [125.0, 375.0]
+        assert report.median_stop_to_text_ms == .Some(250.0)
+        assert report.p95_stop_to_text_ms == .Some(375.0)
+        assert (report.peak_rss_bytes ?? 0) > 1_000_000
+    }
+}
+
+test "the text report starts with Python's lines" {
+    provide { FakeEngine(Plan {}), std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture, Native } {
+        write_fixture()?
+        assert run(options(), false)? == 0
+        let printed = std.sys.Stdio.Capture.stdout_text()?
+        assert printed.starts_with(PYTHON_TEXT)
+        assert printed.contains("\nwarm_up_ms: 40.000\nmedian_stop_to_text_ms: 250.000\np95_stop_to_text_ms: 375.000\npeak_rss_mb: ")
+    }
+}
+
+test "an engine with a stream hears the fixture at the speed of speech, and only its finish counts" {
+    provide { FakeEngine(Plan { streams: true }), std.sys.Clock.Test, std.sys.MemFs, Native } {
+        write_fixture()?
+        let report = measure(options())?
+        let seen = EngineLog.seen()
+        assert report.stop_to_text_ms == [30.0, 30.0]
+        assert report.transcription.run_ms == [125.0, 375.0]
+        assert seen.sent == FIXTURE_SAMPLES
+        assert !seen.early
+        assert seen.calls == [
+            "load", "warm_up"
+            "transcribe", "start_stream", "finish_stream", "end_stream"
+            "transcribe", "start_stream", "finish_stream", "end_stream"
+        ]
+    }
+}
+
+test "a stream that fails is cancelled and ended, and its error reported" {
+    provide { FakeEngine(Plan { streams: true, broken: "send_audio" }), std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture, Native } {
+        write_fixture()?
+        assert run(options(), true)? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "Benchmark error: MODEL_TRANSCRIBE_FAILED: send_audio failed\n"
+        assert EngineLog.seen().calls == ["load", "warm_up", "transcribe", "start_stream", "cancel_stream", "end_stream"]
+    }
+}
+
+test "a fixture at another rate than the app's has no time from stop to text" {
+    provide { FakeEngine(Plan {}), std.sys.Clock.Test, std.sys.MemFs, Native } {
+        write_wav("speech.wav", 8000)?
+        let report = measure(Options { fixture: "speech.wav", runs: 1 })?
+        assert report.transcription.run_ms == [125.0]
+        assert report.stop_to_text_ms.is_empty()
+    }
+}
+
+test "without an expected transcript there is no comparison, and --check-expected fails before the load" {
+    provide { FakeEngine(Plan {}), std.sys.Clock.Test, std.sys.MemFs, Native } {
+        write_wav("speech.wav", 16000)?
+        assert refusal(options()) == "Expected transcript sidecar not found: speech.expected.txt"
+        assert EngineLog.seen().calls.is_empty()
+        let report = measure(Options { fixture: "speech.wav", runs: 1 })?
+        assert report.transcription.expected_text.is_none()
+        assert report.transcription.normalized_match.is_none()
+    }
+}
+
+test "what is no local WAV file is refused with Python's message" {
+    provide { FakeEngine(Plan {}), std.sys.Clock.Test, std.sys.MemFs, Native } {
+        write_fixture()?
+        std.sys.Fs.write("text.wav", std.bytes.of_str("not a sound"))?
+        std.sys.Fs.make_dir_all("folder.wav")?
+        assert refusal(Options { fixture: "speech.wav", runs: 0 }) == "Benchmark runs must be a positive integer"
+        assert refusal(Options { fixture: "https://host/a.wav" }) == "Fixture path must be local: https://host/a.wav"
+        assert refusal(Options { fixture: "speech.mp3" }) == "Fixture must be a WAV file: speech.mp3"
+        assert refusal(Options { fixture: "folder/.wav" }) == "Fixture must be a WAV file: folder/.wav"
+        assert refusal(Options { fixture: "missing.WAV" }) == "Fixture file not found: missing.WAV"
+        assert refusal(Options { fixture: "folder.wav" }) == "Fixture file not found: folder.wav"
+        assert refusal(Options { fixture: "text.wav" }).starts_with("Fixture is not a readable WAV file: text.wav")
+    }
+}
+
+priv fn refusal(options: Options) -> str needs { lad.core.Engine, std.sys.Fs, std.sys.Clock, Native } {
+    match try measure(options) {
+        .Ok(_) => "",
+        .Err(e) => "$e",
+    }
+}
+
+@target(os: "linux")
+test "while the engine works, standard output goes to standard error" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bench")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fixture = tmp.join("speech.wav")?
+        provide { FakeEngine(Plan {}), std.sys.Clock.Test, std.sys.Stdio.Capture, Native } {
+            write_wav(fixture, 16000)?
+            let stdout = std.sys.Fs.read_link("/proc/self/fd/1")?
+            assert run(Options { fixture, runs: 1 }, true)? == 0
+            assert EngineLog.seen().load_stdout == std.sys.Fs.read_link("/proc/self/fd/2")?
+            assert std.sys.Fs.read_link("/proc/self/fd/1")? == stdout
+        }
+    }
+}
+
+test "19 of 20 runs take at most the 95th percentile" {
+    // Python's _p95 gives the same for these lists.
+    assert p95_ms([(20 - i) * 1_000_000 for i in 0..20u64]) == .Some(19.0)
+    assert p95_ms([(21 - i) * 1_000_000 for i in 0..21u64]) == .Some(20.0)
+}
+
+test "the memory of the engine's programs counts those that they started" {
+    provide { std.sys.MemFs } {
+        for (path, content) in [
+            ("/proc/self/task/10/children", "")
+            ("/proc/self/task/11/children", "20 21 ")
+            ("/proc/20/status", "Name:\thelper\nVmPeak:\t  900 kB\nVmHWM:\t  300 kB\nVmRSS:\t  200 kB\n")
+            ("/proc/20/task/20/children", "30 ")
+            ("/proc/30/status", "VmHWM:\t   50 kB\n")
+            ("/proc/30/task/30/children", "")
+        ] {
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            std.sys.Fs.write(path, std.bytes.of_str(content))?
+        }
+        // 21 has just ended.
+        assert running_programs_peak("self") == .Some(350 * 1024)
+    }
+}

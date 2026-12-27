@@ -1,0 +1,45 @@
+// This process and the programs it started, as the system sees them.
+namespace lad.bench
+
+/// The C half of this package (`native/process.c`).
+pub shareable extern service Native {
+    priv fn divert_stdout() -> i32 = "lad_bench_divert_stdout";
+    priv fn restore_stdout(saved: i32) = "lad_bench_restore_stdout";
+    priv fn finished_programs_peak() -> u64 = "lad_bench_finished_programs_peak";
+}
+
+/// The peak resident bytes of the programs that this process started: of all that still run, or of the
+/// largest that has ended. `.None` without Linux's `/proc`.
+priv fn programs_peak() -> Option<u64> needs { std.sys.Fs, Native } {
+    let .Some(running) = running_programs_peak("self") else { return .None }
+    let ended = Native.finished_programs_peak()
+    // Linux counts what this process held when it started a program as the program's own.
+    if ended <= (std.perf.peak_rss_bytes() ?? 0) { return .Some(running) }
+    .Some(std.num.max(running, ended))
+}
+
+/// The sum over the programs that process `pid` started and those that they started.
+priv fn running_programs_peak(pid: str) -> Option<u64> needs { std.sys.Fs } {
+    let threads = std.sys.Fs.list("/proc/$pid/task") catch { std.sys.IoError { .. } => return .None }
+    let sum: u64 = 0
+    for thread in threads {
+        // A program or thread that ends meanwhile has no files any more.
+        let children = std.sys.Fs.read_text("/proc/$pid/task/${thread.name}/children") ?? ""
+        for child in children.split(" ") {
+            if child.is_empty() { continue }
+            sum += peak_of(std.sys.Fs.read_text("/proc/$child/status") ?? "")
+            sum += running_programs_peak(child) ?? 0
+        }
+    }
+    .Some(sum)
+}
+
+/// The line `VmHWM:     1234 kB` of a `/proc/PID/status`, in bytes.
+priv fn peak_of(status: str) -> u64 {
+    for line in status.lines() {
+        if line.starts_with("VmHWM:") {
+            return (std.num.parse_u64(line.replace("VmHWM:", "").replace("kB", "").trim()) ?? 0) * 1024
+        }
+    }
+    0
+}
