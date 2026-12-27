@@ -1,0 +1,43 @@
+namespace lad.tray.check
+
+/// Shows the tray icon in your desktop bar for 8 seconds, or until you choose Quit, and prints
+/// the time to open it and each click. The tooltip goes through the four states.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        provide { lad.tray.Native, std.tasks.PoolTasks } { show()? }
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("tray check failed: $e")
+            1
+        }
+    }
+}
+
+priv fn show() needs { std.sys.Stdio, std.tasks.Tasks, lad.tray.Native } fails { lad.tray.Error } {
+    let start = std.perf.now_ns()
+    let tray = lad.tray.Tray.open("AI Dictation", lad.tray.app_menu("Ctrl+Alt+R"))?
+    std.sys.Stdio.eprintln("opened in ${(std.perf.now_ns() - start) / 1000} us")
+    defer lad.tray.Tray.close(move tray)
+    let remote = tray.remote()
+    let ending: Result<(), lad.tray.Error> = .Ok(())
+    scope {
+        let states = fork {
+            defer remote.stop()
+            for status in [lad.tray.Status.Idle, .Recording, .Transcribing, .Error] {
+                remote.set_status(status)
+                std.tasks.sleep(std.time.millis(2000))?
+            }
+        }
+        ending = try print_events(tray)
+        std.tasks.Task.cancel(move states)
+    }
+    ending?
+}
+
+priv fn print_events(tray: lad.tray.Tray) needs { std.sys.Stdio, lad.tray.Native } fails { lad.tray.Error } {
+    while tray.next()? is .Some(event) {
+        std.sys.Stdio.eprintln("$event")
+        if event is .Chosen("quit") { return }
+    }
+}

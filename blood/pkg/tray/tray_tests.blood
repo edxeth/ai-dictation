@@ -1,0 +1,264 @@
+namespace lad.tray
+
+// Each test runs its own D-Bus bus in a temporary folder. `busctl` (systemd's D-Bus code) plays the
+// bar, `dbus-test-tool` owns the watcher's name, and `dbus-monitor` shows what the watcher is sent.
+// Expected names, types and values come from the StatusNotifierItem and com.canonical.dbusmenu
+// specifications and from the current tray in desktop/electrobun/src/bun/index.ts.
+
+const WATCHER: str = "org.kde.StatusNotifierWatcher"
+const ITEM: str = "org.kde.StatusNotifierItem"
+const MENU: str = "com.canonical.dbusmenu"
+
+priv fn spawn(argv: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    // The kernel stops the program when the test ends early, for example on a timeout.
+    let guarded: Vec<str> = ["setpriv", "--pdeathsig", "KILL", "--"]
+    guarded.append_cloned(argv)
+    std.sys.spawn_io(std.sys.argv_command(guarded), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, ..std.sys.SpawnOptions.piped()
+    })?
+}
+
+/// Everything the program printed, up to the first output that holds `text`.
+priv fn output_until(mut program: std.sys.IoChild, text: str) -> str fails { std.sys.IoError } {
+    let seen = std.bytes.Bytes.new()
+    let shown = ""
+    while !shown.contains(text) {
+        if program.read_stdout_within(mut seen, 5000000000)? == 0 { break }
+        shown = std.text.from_utf8_lossy(seen)
+    }
+    shown
+}
+
+priv fn start_bus(address: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let daemon = spawn(["dbus-daemon", "--session", "--nofork", "--print-address", "--address=$address"])?
+    errdefer std.sys.IoChild.abort(move daemon)
+    assert output_until(mut daemon, "\n")?.starts_with(address)
+    daemon
+}
+
+/// Shows every message to the watcher and every signal of the item.
+priv fn start_monitor(address: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let monitor = spawn(["dbus-monitor", "--address", address.clone(), "interface=$WATCHER", "type=signal,interface=$ITEM"])?
+    errdefer std.sys.IoChild.abort(move monitor)
+    assert output_until(mut monitor, "NameLost")?.contains("NameLost")
+    monitor
+}
+
+priv fn start_watcher(address: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let watcher = std.sys.argv_command(["dbus-test-tool", "echo", "--session", "--name=$WATCHER"])
+    watcher.env = .Some(["PATH=/usr/bin:/bin", "DBUS_SESSION_BUS_ADDRESS=$address"])
+    std.sys.spawn_io(watcher, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped()
+    })?
+}
+
+/// Runs busctl on the private bus and returns what it prints, its errors included.
+priv fn busctl(address: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("busctl")
+    command.args = ["--address=$address", "--timeout=5", "--"]
+    command.args.append_cloned(args)
+    let output = std.sys.Process.run_status(command)?
+    "${output.stdout}${output.stderr}".trim()
+}
+
+/// Waits for the next registration that reaches the watcher's name and returns the item's name.
+priv fn next_registration(mut monitor: std.sys.IoChild) -> str fails { std.sys.IoError } {
+    let start = "string \"$ITEM"
+    let seen = output_until(mut monitor, start)?
+    assert seen.contains("destination=$WATCHER") && seen.contains("member=RegisterStatusNotifierItem")
+    let rest = seen.split(start)[1].split("\"")
+    "$ITEM${rest[0]}"
+}
+
+priv fn events_until_stop(tray: Tray) -> Vec<Event> needs { Native } fails { Error } {
+    let events: Vec<Event> = []
+    while tray.next()? is .Some(event) { events.push(event) }
+    events
+}
+
+test "the icon registers with the bar's watcher when the bar starts, and again when the bar restarts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("tray")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let address = "unix:path=${tmp.path()}/bus"
+        let bus = start_bus(address)?
+        defer std.sys.IoChild.abort(move bus)
+        let monitor = start_monitor(address)?
+        defer std.sys.IoChild.abort(move monitor)
+        let tray = open_on(address, "AI Dictation", app_menu("Ctrl+Alt+R"))?
+        defer Tray.close(move tray)
+        let name = next_registration(mut monitor)?
+        let remote = tray.remote()
+        let events: Result<Vec<Event>, Error> = .Ok([])
+        scope {
+            let bar = fork {
+                defer remote.stop()
+                let watched = start_monitor(address)?
+                defer std.sys.IoChild.abort(move watched)
+                for _ in 0..2u64 {
+                    let watcher = start_watcher(address)?
+                    defer std.sys.IoChild.abort(move watcher)
+                    assert next_registration(mut watched)? == name
+                }
+            }
+            events = try events_until_stop(tray)
+            std.tasks.Task.join(move bar)?
+        }
+        assert events?.is_empty()
+    }
+}
+
+test "the bar reads the icon, title, status and tooltip, and hears when the session state changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("tray")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let address = "unix:path=${tmp.path()}/bus"
+        let bus = start_bus(address)?
+        defer std.sys.IoChild.abort(move bus)
+        let monitor = start_monitor(address)?
+        defer std.sys.IoChild.abort(move monitor)
+        let tray = open_on(address, "AI Dictation", app_menu("Ctrl+Alt+R"))?
+        defer Tray.close(move tray)
+        let name = next_registration(mut monitor)?
+        let remote = tray.remote()
+        let events: Result<Vec<Event>, Error> = .Ok([])
+        scope {
+            let bar = fork {
+                defer remote.stop()
+                let read: Vec<str> = ["get-property", name.clone(), "/StatusNotifierItem", ITEM]
+                let fixed = read.clone()
+                fixed.append_cloned(["Category", "Id", "Title", "Status", "ItemIsMenu", "Menu"])
+                assert busctl(address, fixed)?.lines() == [
+                    "s \"ApplicationStatus\""
+                    "s \"local-ai-dictation\""
+                    "s \"AI Dictation\""
+                    "s \"Active\""
+                    "b false"
+                    "o \"/MenuBar\""
+                ]
+                let icon = read.clone()
+                icon.push("IconPixmap")
+                assert busctl(address, icon)?.starts_with("a(iiay) 2 24 24 2304 ")
+
+                let signals = start_monitor(address)?
+                defer std.sys.IoChild.abort(move signals)
+                let changing = read.clone()
+                changing.append_cloned(["Status", "ToolTip"])
+                remote.set_status(.Recording)
+                assert output_until(mut signals, "member=NewToolTip")?.contains("path=/StatusNotifierItem")
+                assert busctl(address, changing)?.lines() == [
+                    "s \"Active\""
+                    "(sa(iiay)ss) \"\" 0 \"AI Dictation\" \"Recording\""
+                ]
+                remote.set_status(.Error)
+                assert output_until(mut signals, "string \"NeedsAttention\"")?.contains("member=NewStatus")
+                assert busctl(address, changing)?.lines() == [
+                    "s \"NeedsAttention\""
+                    "(sa(iiay)ss) \"\" 0 \"AI Dictation\" \"The last dictation failed\""
+                ]
+            }
+            events = try events_until_stop(tray)
+            std.tasks.Task.join(move bar)?
+        }
+        assert events?.is_empty()
+    }
+}
+
+test "a click on the icon and a click on each menu item arrive as their events" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("tray")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let address = "unix:path=${tmp.path()}/bus"
+        let bus = start_bus(address)?
+        defer std.sys.IoChild.abort(move bus)
+        let monitor = start_monitor(address)?
+        defer std.sys.IoChild.abort(move monitor)
+        let tray = open_on(address, "AI Dictation", app_menu("Ctrl+Alt_R"))?
+        defer Tray.close(move tray)
+        let name = next_registration(mut monitor)?
+        let remote = tray.remote()
+        let events: Result<Vec<Event>, Error> = .Ok([])
+        scope {
+            let bar = fork {
+                defer remote.stop()
+                let _ = busctl(address, ["call", name.clone(), "/StatusNotifierItem", ITEM, "Activate", "ii", "0", "0"])?
+                let menu: Vec<str> = ["call", name.clone(), "/MenuBar", MENU]
+                let layout = menu.clone()
+                layout.append_cloned(["GetLayout", "iias", "0", "-1", "0"])
+                // Item 0 is the menu. "__" is how the protocol writes the character "_".
+                let shown: Vec<str> = [
+                    "u(ia{sv}av) 1 0 1 \"children-display\" s \"submenu\" 4"
+                    "(ia{sv}av) 1 1 \"label\" s \"Open AI Dictation\" 0"
+                    "(ia{sv}av) 2 1 \"label\" s \"Toggle Recording (Ctrl+Alt__R)\" 0"
+                    "(ia{sv}av) 3 1 \"type\" s \"separator\" 0"
+                    "(ia{sv}av) 4 1 \"label\" s \"Quit\" 0"
+                ]
+                assert busctl(address, layout)? == std.text.join(shown, " ")
+                // Only a click on an action counts: not a pointer over it, nor the separator.
+                for sent in ["1 hovered", "3 clicked", "1 clicked", "2 clicked"] {
+                    let event = menu.clone()
+                    event.append_cloned(["Event", "isvu"])
+                    event.append_cloned(sent.split(" "))
+                    event.append_cloned(["i", "0", "0"])
+                    let _ = busctl(address, event)?
+                }
+                let group = menu.clone()
+                group.append_cloned(["EventGroup", "a(isvu)", "2", "4", "clicked", "i", "0", "0", "0", "closed", "i", "0", "0"])
+                assert busctl(address, group)? == "ai 0"
+            }
+            events = try events_until_stop(tray)
+            std.tasks.Task.join(move bar)?
+        }
+        assert events? == [
+            .Activated
+            .Chosen { id: "open" }
+            .Chosen { id: "toggle" }
+            .Chosen { id: "quit" }
+        ]
+    }
+}
+
+test "a session bus that ends is reported" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("tray")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let address = "unix:path=${tmp.path()}/bus"
+        let bus = start_bus(address)?
+        errdefer std.sys.IoChild.abort(move bus)
+        let tray = open_on(address, "AI Dictation", [])?
+        std.sys.IoChild.abort(move bus)
+        let ending = try tray.next()
+        Tray.close(move tray)
+        assert ending is .Err(.Lost)
+    }
+}
+
+test "without a session bus the tray is unavailable, with the reason" {
+    provide { Native } {
+        let opened = try open_on("unix:path=/nonexistent/bus", "AI Dictation", [])
+        match move opened {
+            .Ok(tray) => {
+                Tray.close(move tray)
+                assert false
+            }
+            .Err(e) => {
+                assert e is .Unavailable(reason) && reason.contains("/nonexistent/bus")
+            }
+        }
+    }
+}
+
+test "another task can still set the status and stop after the tray closed" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("tray")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let address = "unix:path=${tmp.path()}/bus"
+        let bus = start_bus(address)?
+        defer std.sys.IoChild.abort(move bus)
+        let tray = open_on(address, "AI Dictation", [])?
+        let remote = tray.remote()
+        Tray.close(move tray)
+        remote.set_status(.Idle)
+        remote.stop()
+    }
+}

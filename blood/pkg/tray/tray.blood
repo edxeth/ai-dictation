@@ -1,0 +1,129 @@
+namespace lad.tray
+
+/// The C half of this package. Its functions are thread-safe.
+pub shareable extern service Native {
+    priv fn open(address: [u8], title: [u8], menu: [u8], mut reason: [u8]) -> u64 = "lad_tray_open";
+    priv fn next(tray: u64) -> i32 = "lad_tray_next";
+    priv fn close(tray: u64) = "lad_tray_close";
+    priv fn id(tray: u64) -> u64 = "lad_tray_id";
+    priv fn set_status(id: u64, attention: bool, text: [u8]) = "lad_tray_set_status";
+    priv fn stop(id: u64) = "lad_tray_stop";
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// This system has no D-Bus library or no session bus. The app can run without a tray.
+    Unavailable { reason: str }
+    /// The session bus closed the connection, so the icon is gone.
+    Lost
+}
+
+@derive(Eq, Show)
+pub enum Item {
+    /// `id` comes back in `Event.Chosen`. `label` must not be empty or hold a NUL.
+    Action { id: str, label: str }
+    Separator
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// A click on the icon. macOS opens the menu instead, so it never sends this.
+    Activated
+    /// The `Item.Action` with this `id` was chosen in the menu.
+    Chosen { id: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Status { Idle, Recording, Transcribing, Error }
+
+/// The menu of the desktop app, with the actions `open`, `toggle` and `quit`.
+pub fn app_menu(hotkey: str) -> Vec<Item> {
+    [
+        .Action { id: "open", label: "Open AI Dictation" }
+        .Action { id: "toggle", label: "Toggle Recording ($hotkey)" }
+        .Separator
+        .Action { id: "quit", label: "Quit" }
+    ]
+}
+
+/// The app's icon in the desktop bar. The task that owns it waits in `next`; `remote` serves the
+/// other tasks.
+pub linear struct Tray {
+    priv raw: u64
+    /// One per menu item; empty for a separator.
+    priv ids: Vec<str>
+}
+
+/// Shows the icon in every bar that follows the StatusNotifierItem standard, also in one that
+/// starts or restarts later. Without such a bar this succeeds and nothing is visible. The tooltip
+/// holds only `title` until the first `Remote.set_status`.
+pub fn Tray.open(title: str, menu: Vec<Item>) -> Tray needs { Native } fails { Error } {
+    open_on("", title, menu)?
+}
+
+/// Like `Tray.open`, on the D-Bus bus at `address`; an empty `address` is the user's session bus.
+priv fn open_on(address: str, title: str, menu: Vec<Item>) -> Tray needs { Native } fails { Error } {
+    let ids: Vec<str> = []
+    // Each label ends with a NUL, and an empty label is a separator.
+    let labels = std.bytes.Bytes.new()
+    for item in menu {
+        match item {
+            .Action { id, label } => {
+                ids.push(id.clone())
+                labels.push_str(label)
+            }
+            .Separator => ids.push("")
+        }
+        labels.push_byte(0)
+    }
+    let reason: [u8; 256] = [0; 256]
+    let raw = Native.open(address, title, labels, mut reason)
+    if raw == 0 {
+        let end = std.bytes.find_byte_opt(reason, 0) ?? reason.len()
+        fail .Unavailable(std.text.from_utf8_lossy(reason[0..end]))
+    }
+    Tray { raw, ids }
+}
+
+/// Blocks until the user clicks. `.None` means that `Remote.stop` was called.
+///
+/// On Linux the bar's questions about the icon and the menu are answered in here, so call it
+/// again soon after each event.
+pub fn Tray.next(t: Tray) -> Option<Event> needs { Native } fails { Error } {
+    let code = Native.next(t.raw)
+    if code == -2 { fail .Lost }
+    if code == -1 { return .None }
+    if code == 0 { return .Some(.Activated) }
+    .Some(.Chosen(t.ids[(code - 1).to_u64()].clone()))
+}
+
+/// Removes the icon.
+pub fn Tray.close(move t: Tray) needs { Native } {
+    let Tray { raw, ids: _ } = t
+    Native.close(raw)
+}
+
+/// Reaches an open tray from any task, also while its owner waits in `next`. Does nothing once the
+/// tray is closed.
+@derive(Copy)
+pub struct Remote { priv id: u64 }
+
+pub fn Tray.remote(t: Tray) -> Remote needs { Native } {
+    Remote { id: Native.id(t.raw) }
+}
+
+/// Shows the state in the tooltip. `Error` also asks the bar to draw attention to the icon.
+pub fn Remote.set_status(r: Remote, status: Status) needs { Native } {
+    let text = match status {
+        .Idle => "Ready"
+        .Recording => "Recording"
+        .Transcribing => "Transcribing…"
+        .Error => "The last dictation failed"
+    }
+    Native.set_status(r.id, status == .Error, text)
+}
+
+/// Makes the current or the following `Tray.next` return `.None`.
+pub fn Remote.stop(r: Remote) needs { Native } {
+    Native.stop(r.id)
+}

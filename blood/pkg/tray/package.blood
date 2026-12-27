@@ -1,0 +1,20 @@
+/// `lad.tray`: the app's icon in the desktop bar. One C interface has two implementations:
+/// `native/tray_linux.c` (StatusNotifierItem over D-Bus) and `native/tray_macos.m` (NSStatusItem).
+Package {
+    name: "lad.tray"
+    version: "0.1.0"
+    entry: "lad.tray.check.main"
+    ffi: Ffi {
+        symbols: ["lad_tray_*"]
+        linux: Link {
+            c_sources: ["native/tray_linux.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-I/usr/include/dbus-1.0"]
+        }
+        macos: Link {
+            c_sources: ["native/tray_macos.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit"]
+        }
+    }
+}
