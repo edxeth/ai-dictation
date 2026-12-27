@@ -66,7 +66,8 @@ pub fn capture(
             audio.clear()
             return
         }
-        if count < frame { return }
+        // The recording has ended. The next read tells whether the microphone broke off.
+        if count < frame { continue }
         if voice_stop is .Some(v) {
             let current = v
             if current.auto_stop.push(current.detector.is_speech(audio.view_of()[start..])) { return }

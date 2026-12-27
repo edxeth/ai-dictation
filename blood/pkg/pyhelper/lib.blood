@@ -13,6 +13,9 @@ const WAIT_PER_AUDIO_SECOND: u64 = 3
 const EXIT_WAIT_NS: u64 = 5 * NS_PER_SECOND
 /// How long one wait for room in a full pipe lasts. It ends early when the helper exits.
 const WRITE_WAIT_NS: u64 = 1_000_000
+/// The recording waits for `send_audio`. The helper reads all the time, also during an inference, so
+/// one that leaves its pipe full for this long no longer works.
+const STREAM_WAIT_NS: u64 = NS_PER_SECOND
 /// Audio is converted and written in pieces of this many samples, half the smallest pipe.
 const PIECE_SAMPLES: u64 = 16384
 const HEADER_BYTES: u64 = 4
@@ -182,9 +185,10 @@ pub fn Helper.transcribe(mut h: Helper, samples: [i16], sample_rate: u32) -> Tra
 }
 
 /// Passes on 16000 Hz audio while it is recorded. Whisper on CUDA transcribes it meanwhile.
-/// Needs a loaded helper: this does not start one, because a load would hold up the capture.
+/// Needs a loaded helper: this does not start one, because a load would hold up the capture. For the
+/// same reason it fails with `TimedOut` after a second.
 pub fn Helper.send_audio(mut h: Helper, samples: [i16]) needs { std.sys.Process } fails { Error } {
-    h.send(TRANSCRIBE_FAILED, AUDIO, [], samples, deadline_after(h.options.timeout_ns))?
+    h.send(TRANSCRIBE_FAILED, AUDIO, [], samples, deadline_after(STREAM_WAIT_NS))?
     h.streamed += samples.len()
 }
 

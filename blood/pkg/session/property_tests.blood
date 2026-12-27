@@ -1,69 +1,127 @@
-// Two clients press keys in any order while the engine answers, fails or stays blank.
+// Clients press keys in any order while the engine answers, fails, hangs or stays blank, and while the
+// bridge shuts down.
 namespace lad.session
 
 const PRESSES: u64 = 8
+/// With `hurried_limits`, a stop gives up after 1.5 s and a shutdown after 0.7 s. The rest is for a
+/// busy machine.
+const STOP_BOUND_NS: u64 = 4 * SECOND
+const SHUTDOWN_BOUND_NS: u64 = 2 * SECOND
+
+@derive(Copy, Show)
+enum Key {
+    Start
+    Stop
+    Toggle
+    Clear
+}
+
+/// Presses one key and gives what was wrong with the answer. Only an engine that `may_hang` lets a
+/// stop time out.
+priv fn press(c: Controller, key: Key, may_hang: bool) -> Vec<str> needs {
+    lad.core.Engine, Microphone, std.sys.Clock, std.sys.Stdio
+} {
+    let began = std.sys.Clock.now()
+    let answer = match key {
+        .Start => try c.start()
+        .Stop => try c.stop()
+        .Toggle => try c.toggle()
+        .Clear => Result<Payload, Error>.Ok(c.clear_history())
+    }
+    let took = std.sys.Clock.now() - began
+    let faults: Vec<str> = []
+    match answer {
+        .Ok(payload) => faults = faults_of(payload, is_shutting_down(c))
+        .Err(.InvalidState(_)) => {}
+        .Err(.TimedOut(text)) => if !may_hang || !text.contains("Recording kept: ") { faults.push(text.clone()) }
+    }
+    if took > STOP_BOUND_NS { faults.push("$key took ${took / MS} ms") }
+    let now = c.session_payload()
+    faults.append_move(faults_of(now, is_shutting_down(c)))
+    faults
+}
 
 /// One client. It gives what was wrong with the payloads that it saw.
-priv fn press_keys(c: Controller, seed: u64) -> Vec<str> needs {
+priv fn press_keys(c: Controller, seed: u64, may_hang: bool) -> Vec<str> needs {
     lad.core.Engine, Microphone, std.sys.Clock, std.sys.Stdio
 } {
     let tape = std.tape.fresh(seed)
     let faults: Vec<str> = []
     for _ in 0..PRESSES {
-        let answer = match tape.pick(6) {
-            0 => try c.start()
-            1 | 2 => try c.stop()
-            3 | 4 => try c.toggle()
-            _ => Result<Payload, Error>.Ok(c.clear_history())
+        let key: Key = match tape.pick(6) {
+            0 => .Start
+            1 | 2 => .Stop
+            3 | 4 => .Toggle
+            _ => .Clear
         }
-        match answer {
-            .Ok(payload) => faults.append_move(faults_of(payload))
-            .Err(.InvalidState(_)) => {}
-            .Err(.TimedOut(text)) => faults.push(text.clone())
-        }
-        faults.append_move(faults_of(c.session_payload()))
+        faults.append_move(press(c, key, may_hang))
         std.sys.Clock.sleep(std.time.millis(tape.pick(60).to_i64()))
     }
     faults
 }
 
-/// What each state promises to clients.
-priv fn faults_of(p: Payload) -> Vec<str> {
+/// What each state promises to clients. A shutdown leaves the last error in place, as in bridge.py.
+priv fn faults_of(p: Payload, shutdown: bool) -> Vec<str> {
     let started = p.started_at.is_some()
     let recorded = p.recording_started_at.is_some()
+    let message = message_of(p)
+    // Without audio only the model can have failed.
+    let explained = message.contains("Recording kept: ") || !recorded && message.starts_with("MODEL_IMPORT_FAILED: ")
     let valid = match p.state {
-        .Stopped => !started && p.last_error.is_none()
+        .Stopped => !started && (p.last_error.is_none() || explained && (shutdown || !recorded))
         .Starting => started && !recorded && p.last_error.is_none()
         .Recording | .Transcribing => started && recorded && p.last_error.is_none()
         .Idle => !started && p.last_error.is_none()
-        .Error => !started && message_of(p).contains("Recording kept: ")
+        // bridge.py keeps the start time only when the stop timed out.
+        .Error => explained && (!started || message.starts_with("Timed out waiting for session to stop"))
     }
     if valid { [] } else { ["${p.state.id()} with ${std.json.encode(p)}"] }
 }
 
-priv fn any_answers(mut tape: std.Tape) -> Vec<Answer> {
+/// Answers for more sessions than the clients can start.
+priv fn any_answers(mut tape: std.Tape, may_hang: bool) -> Vec<Answer> {
     let answers: Vec<Answer> = []
     for _ in 0..40 {
-        answers.push(match tape.pick(6) {
+        answers.push(match if may_hang { 3 + tape.pick(7) } else { tape.pick(6) } {
             0 | 1 => .Text("words")
             2 => .Text(" ")
             3 => .Fails(stream_error("out of memory", false))
             4 => .Fails(stream_error("connection reset", true))
-            _ => .NotReady(stream_error("handshake timed out", true))
+            5 => .NotReady(stream_error("handshake timed out", true))
+            6 => .Held("late words")
+            7 => .Stuck("late words")
+            8 => .Breaks(stream_error("the helper ended", false))
+            _ => .Breaks(stream_error("connection reset", true))
         })
     }
     answers
 }
 
-priv fn press_from_two_clients(c: Controller, seed: u64) -> Vec<str> needs {
+priv fn press_from_two_clients(c: Controller, seed: u64, may_hang: bool) -> Vec<str> needs {
     lad.core.Engine, Microphone, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
 } {
     scope {
-        let other = fork { press_keys(c, seed + 1_000_000) }
-        let faults = press_keys(c, seed)
+        let other = fork { press_keys(c, seed + 1_000_000, may_hang) }
+        let faults = press_keys(c, seed, may_hang)
         faults.append_move(std.tasks.Task.join_ok(move other))
         faults
     }
+}
+
+/// Without a running recording: each one with all of the speech is on the disk, whole and once, and
+/// only a pasted one counts as delivered.
+priv fn check_recordings(c: Controller) needs { MicControl, DesktopControl, std.sys.Fs } {
+    let files = [samples_of(path) for path in all_kept(c)]
+    let takes = MicControl.look().takes
+    // Each take with all of the speech has its file, and there is no other file.
+    for take in takes {
+        if take.len() >= 2 * TENTH { assert files.count({ file => file == take }) >= 1 }
+    }
+    for file in files { assert takes.contains(file) }
+    assert files.len() >= takes.count { take => take.len() >= 2 * TENTH }
+    assert files.len() <= takes.len()
+    assert kept(c, "delivered").len() == DesktopControl.look().pastes.len()
+    assert !MicControl.look().open
 }
 
 test "any order of presses and engine outcomes keeps the states valid and loses no recording" (seed: u64) {
@@ -71,27 +129,17 @@ test "any order of presses and engine outcomes keeps the states valid and loses 
         let tape = std.tape.fresh(seed)
         let streams = tape.bool()
         let replay: Option<u64> = if tape.bool() { .Some(MS) } else { .None }
-        EngineControl.plan(any_answers(mut tape), streams, replay)
+        EngineControl.plan(any_answers(mut tape, false), streams, replay)
         MicControl.change({ mut s => s.greeting = speech(2) })
         with_controller(test_options(.Willow)) { c =>
-            assert press_from_two_clients(c, seed) == []
+            assert press_from_two_clients(c, seed, false) == []
             // Also a recording that the shutdown interrupts counts.
             let _ = try c.start()
             assert await_past_start(c)
             c.shutdown()
             assert await_end(c)
-
-            let files = [samples_of(path) for path in all_kept(c)]
-            let takes = MicControl.look().takes
-            // Each take with all of the speech has its file, and there is no other file.
-            for take in takes {
-                if take.len() >= 2 * TENTH { assert files.count({ file => file == take }) >= 1 }
-            }
-            for file in files { assert takes.contains(file) }
-            assert files.len() >= takes.count { take => take.len() >= 2 * TENTH }
-            assert files.len() <= takes.len()
-            assert kept(c, "delivered").len() == DesktopControl.look().pastes.len()
-            assert !EngineControl.look().open && !MicControl.look().open
+            check_recordings(c)
+            assert !EngineControl.look().open
         }?
     }
 }
@@ -99,4 +147,166 @@ test "any order of presses and engine outcomes keeps the states valid and loses 
 /// Waits until the running session recorded its speech, or is over.
 priv fn await_past_start(c: Controller) -> bool needs { MicControl, std.sys.Clock } {
     eventually() { MicControl.look().delivered.len() >= 2 * TENTH || c.session_payload().state is .Idle | .Error }
+}
+
+/// Short waits, so that a hanging engine reaches each of them.
+priv fn hurried_limits() -> Limits {
+    Limits {
+        stop_wait_ns: 500 * MS, local_wait_per_audio_second_ns: 0, finalize_ns: 300 * MS, replay_margin_ns: MS,
+        shutdown_wait_ns: 700 * MS, ..test_limits()
+    }
+}
+
+priv fn no_model() -> lad.core.AppError { lad.core.AppError { code: .ModelImportFailed, message: "no model" } }
+
+/// What fails at the moment of the shutdown.
+@derive(Copy)
+enum Breakdown {
+    Nothing
+    /// A call that hangs ends, with its text or its error.
+    Engine
+    Microphone
+}
+
+/// A client of `/events` until the bridge shuts down. It gives what was wrong with the payloads.
+priv fn follow_all(c: Controller) -> Vec<str> needs { std.sys.Clock } {
+    let faults: Vec<str> = []
+    let seen: u64 = 0
+    while true {
+        let began = std.sys.Clock.now()
+        let (next, payload) = c.wait_for_update(.Some(seen), PATIENCE_NS)
+        let .Some(health) = payload else {
+            if std.sys.Clock.now() - began >= PATIENCE_NS { faults.push("a client of /events did not hear of the shutdown") }
+            break
+        }
+        faults.append_move(faults_of(health.session, is_shutting_down(c)))
+        seen = next
+    }
+    faults
+}
+
+/// Waits a second at most for the state.
+priv fn await_moment(c: Controller, state: Phase) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + SECOND
+    while std.sys.Clock.now() < deadline {
+        let (version, now) = c.state.with { mut s => (s.version, s.state) }
+        if now == state { return }
+        let _ = wait_until(c, deadline.saturating_sub(std.sys.Clock.now()), .ChangedSince(version))
+    }
+}
+
+priv fn break_down(what: Breakdown) needs { MicControl, EngineControl } {
+    match what {
+        .Nothing => {}
+        .Engine => for _ in 0..3 { EngineControl.release() }
+        .Microphone => MicControl.change({ mut s =>
+            s.coming = speech(1).slice(0, 50)
+            s.read_error = .Some(.Interrupted("the device was removed"))
+        })
+    }
+}
+
+/// A stop, a toggle, a shutdown and a failure within 2 ms, in any order.
+priv fn shut_down_among_presses(c: Controller, mut tape: std.Tape, may_hang: bool) -> Vec<str> needs {
+    lad.core.Engine, EngineControl, Microphone, MicControl, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} {
+    let what: Breakdown = match tape.pick(4) { 0 => .Nothing, 1 => .Microphone, _ => .Engine }
+    let delays = [std.time.nanos(tape.pick(2 * MS)) for _ in 0..4]
+    scope {
+        let stopping = fork {
+            std.sys.Clock.sleep(delays[0])
+            press(c, .Stop, may_hang)
+        }
+        let toggling = fork {
+            std.sys.Clock.sleep(delays[1])
+            press(c, .Toggle, may_hang)
+        }
+        let breaking = fork {
+            std.sys.Clock.sleep(delays[2])
+            break_down(what)
+        }
+        std.sys.Clock.sleep(delays[3])
+        let began = std.sys.Clock.now()
+        c.shutdown()
+        let took = std.sys.Clock.now() - began
+        let faults = std.tasks.Task.join_ok(move stopping)
+        faults.append_move(std.tasks.Task.join_ok(move toggling))
+        std.tasks.Task.join_ok(move breaking)
+        if took > SHUTDOWN_BOUND_NS { faults.push("the shutdown took ${took / MS} ms") }
+        faults
+    }
+}
+
+/// Two clients press keys, a third follows the state, and the bridge shuts down at the moment that
+/// `seed` chooses.
+priv fn shut_down_in_use(c: Controller, seed: u64, may_hang: bool) -> Vec<str> needs {
+    lad.core.Engine, EngineControl, Microphone, MicControl, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} {
+    let tape = std.tape.fresh(seed + 2_000_000)
+    scope {
+        let following = fork { follow_all(c) }
+        let pressing = fork { press_from_two_clients(c, seed, may_hang) }
+        match seed % 4 {
+            0 => await_moment(c, .Starting)
+            1 => await_moment(c, .Recording)
+            2 => await_moment(c, .Transcribing)
+            _ => std.sys.Clock.sleep(std.time.millis(tape.pick(2000).to_i64()))
+        }
+        let faults = shut_down_among_presses(c, mut tape, may_hang)
+        faults.append_move(std.tasks.Task.join_ok(move pressing))
+        faults.append_move(std.tasks.Task.join_ok(move following))
+        faults
+    }
+}
+
+/// Lets the calls that hang end, until the worker is done.
+priv fn await_worker(c: Controller) -> bool needs { EngineControl, std.sys.Clock } {
+    eventually() {
+        EngineControl.release()
+        c.state.with { mut s => !s.running && !s.model_loading }
+    }
+}
+
+test "a shutdown at any moment, among presses and failures, ends in time and loses no recording" (seed: u64) {
+    provide { Machine } {
+        let tape = std.tape.fresh(seed)
+        // The seeds that run by default reach each moment, with an engine that hangs and without.
+        let may_hang = seed / 4 % 2 == 1
+        let streams = tape.bool()
+        let replay: Option<u64> = if tape.bool() { .Some(MS) } else { .None }
+        EngineControl.plan(any_answers(mut tape, may_hang), streams, replay)
+        MicControl.change({ mut s => s.greeting = speech(2) })
+        match tape.pick(14) {
+            0 => EngineControl.setup({ mut s => s.load_error = .Some(no_model()) })
+            1 => EngineControl.setup({ mut s => s.open_error = .Some(no_model()) })
+            2 => EngineControl.setup({ mut s => s.load_held = true })
+            3 => EngineControl.setup({ mut s => s.warm_up_held = true })
+            4 | 5 => EngineControl.setup({ mut s => s.lost_after = .Some(TENTH) })
+            6 | 7 => EngineControl.setup({ mut s =>
+                s.lost_after = .Some(TENTH)
+                s.refuses = true
+            })
+            8 | 9 => MicControl.change({ mut s =>
+                s.greeting = speech(3).slice(0, 2 * TENTH + 50)
+                s.read_error = .Some(.Interrupted("the device was removed"))
+            })
+            _ => {}
+        }
+        let options = Options {
+            vad: tape.pick(4) == 0, min_speech_ms: 90, max_silence_ms: 300, limits: hurried_limits(), ..test_options(.Willow)
+        }
+        with_controller(move options) { c =>
+            if tape.bool() { c.start_model_warmup() }
+            assert shut_down_in_use(c, seed, may_hang) == []
+            // The process would end here, so the recordings must be on the disk.
+            check_recordings(c)
+            // A call that still hangs must not change what was reported.
+            assert await_worker(c)
+            let last = c.session_payload()
+            assert faults_of(last, true) == []
+            assert last.state == .Stopped || may_hang && message_of(last).starts_with("Timed out waiting for session to stop")
+            check_recordings(c)
+            assert !EngineControl.look().open
+        }?
+    }
 }

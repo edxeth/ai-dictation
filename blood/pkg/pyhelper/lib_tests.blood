@@ -87,6 +87,16 @@ const REAL_HELPER: str = """
     helper.main()
     """
 
+/// Answers the load, then reads nothing more.
+const STOPS_READING: str = """
+    import json, struct, sys, time
+    sys.stdin.buffer.raw.read(4096)
+    body = b'{"ok": true}'
+    sys.stdout.buffer.write(struct.pack("<I", len(body)) + body)
+    sys.stdout.flush()
+    time.sleep(60)
+    """
+
 const EXITS: i16 = -1
 const HANGS: i16 = -2
 const PRINTS: i16 = -3
@@ -231,20 +241,28 @@ test "a helper that hangs is killed at the timeout and started again" {
 
 test "a helper that stops reading cannot block a long recording past the timeout" {
     provide { std.sys.SystemProcess } {
-        let script = """
-            import json, struct, sys, time
-            sys.stdin.buffer.raw.read(4096)
-            body = b'{"ok": true}'
-            sys.stdout.buffer.write(struct.pack("<I", len(body)) + body)
-            sys.stdout.flush()
-            time.sleep(60)
-            """
-        let h = Helper.new(Options { command: python(script), backend: "bark", timeout_ns: TEST_TIMEOUT_NS })
+        let h = Helper.new(Options { command: python(STOPS_READING), backend: "bark", timeout_ns: TEST_TIMEOUT_NS })
         defer Helper.close(move h)
         // Twice what the pipe holds, but less than a second of audio, which would add time.
         let samples: Vec<i16> = Vec.filled(64000, 1)
         let failed = try h.transcribe(samples, 192000)
         assert failed is .Err(e) && e.kind == .TimedOut
+    }
+}
+
+// `lad.core.Engine.send_audio` promises a second at most, because the capture waits for it. In Python
+// the audio goes into a buffer, which never blocks.
+test "a helper that stops reading holds up the capture for a second at most" {
+    provide { std.sys.SystemProcess } {
+        let h = Helper.new(Options { command: python(STOPS_READING), backend: "whisper", timeout_ns: 5 * NS_PER_SECOND })
+        defer Helper.close(move h)
+        let _ = h.load()?
+        let began = std.perf.now_ns()
+        // Twice what the pipe holds.
+        let failed = try h.send_audio(Vec.filled<i16>(64000, 1))
+        assert failed is .Err(e) && e.kind == .TimedOut
+        // One more second for a busy machine.
+        assert std.perf.now_ns() - began < 2 * NS_PER_SECOND
     }
 }
 

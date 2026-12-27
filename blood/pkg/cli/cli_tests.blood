@@ -186,6 +186,31 @@ test "a bridge of the Python app at the same address is found, and this process 
     provide { Process.Listed, std.sys.Env.Empty } { assert bridge_pids("127.0.0.1", 40125) == [4321] }
 }
 
+/// A process that `bridge_pids` takes for the bridge at `port`, and that ends at SIGTERM.
+priv fn stand_in(port: u16) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", "read line", "local-ai-dictation", "bridge", "--host", "127.0.0.1", "--port", "$port"]
+    std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+}
+
+// cli.py asks pgrep again, which does not find an ended process. `gui` is the parent of the bridge
+// that it started and does not reap it while the window is open.
+test "a restart does not wait for an ended bridge that its parent has not reaped" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        // No other process has this port on its command line.
+        let port = std.sys.Net.local_port(listener)?
+        let bridge = stand_in(port)?
+        defer std.sys.IoChild.abort(move bridge)
+        assert wait_until(END_WAIT_NS, { => bridge_pids("127.0.0.1", port).len() == 1 })
+        let began = std.sys.Clock.now()
+        end_bridges("127.0.0.1", port)
+        assert std.sys.Clock.now() - began < END_WAIT_NS / 2
+        assert bridge.try_wait()? == .Some(.Signal { number: SIGTERM.to_u8() })
+    }
+}
+
 // test_restart_bridge_uses_requested_custom_endpoint
 test "a restart uses the launcher script for the default address only" {
     provide { Process.Listed, std.sys.MemFs, std.sys.Env.Test } {

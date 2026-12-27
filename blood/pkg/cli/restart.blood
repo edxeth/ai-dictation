@@ -13,14 +13,18 @@ const RECHECK_MS: i64 = 10
 priv fn restart_bridge(host: str, port: u16) needs {
     std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process
 } fails { Problem } {
+    end_bridges(host, port)
+    start_bridge(host, port)?
+    if !wait_until(READY_WAIT_NS, { => answers(host, port) }) {
+        fail Problem { message: "bridge restart failed for $host:$port" }
+    }
+}
+
+priv fn end_bridges(host: str, port: u16) needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
     let old = bridge_pids(host, port)
     for pid in old { send_signal(pid, SIGTERM) }
     if !wait_until(END_WAIT_NS, { => !old.any({ pid => is_alive(pid) }) }) {
         for pid in old { send_signal(pid, SIGKILL) }
-    }
-    start_bridge(host, port)?
-    if !wait_until(READY_WAIT_NS, { => answers(host, port) }) {
-        fail Problem { message: "bridge restart failed for $host:$port" }
     }
 }
 
@@ -87,7 +91,18 @@ priv fn send_signal(pid: u64, signal: i32) needs { std.sys.Process } {
     std.sys.Process.kill(pid, signal) ?? ()
 }
 
-priv fn is_alive(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)).is_ok() }
+/// Whether a process still runs. One that ended stays in the process list until its parent reaps it,
+/// and `gui` does not reap the bridge that it started.
+priv fn is_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if (try std.sys.Process.kill(pid, 0)).is_err() { return false }
+    // Not `pgrep` again: an ending process loses its command line before it frees the port.
+    let command = std.sys.command("ps")
+    command.args = ["-o", "stat=", "-p", "$pid"]
+    let .Ok(found) = try std.sys.Process.run_status(command) else { return true }
+    let state = found.stdout.trim()
+    // With "l", as Linux shows it, other threads of the process still run.
+    !state.starts_with("Z") || state.contains("l")
+}
 
 priv fn answers(host: str, port: u16, limit_ns: u64 = HEALTH_WAIT_NS) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll } {
     let reply: Option<lad.bridge.Reply> = try lad.bridge.request(host, port, "GET", "/health", limit_ns)

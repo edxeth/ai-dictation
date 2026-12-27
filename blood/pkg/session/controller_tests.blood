@@ -652,6 +652,29 @@ test "the press after a capture failure shows it with the kept audio, and the ne
     }
 }
 
+// dictation.py raises CaptureInterruptedError wherever the audio ends, and stream.read of the
+// hands-free recording fails too. The text of the first part once was pasted as if it were all.
+test "a microphone that breaks off within a frame is an error too, which delivers no text and keeps the audio" {
+    let audio = speech(4)
+    audio.append_copy(speech(1).slice(0, 50))
+    for vad in [false, true] {
+        provide { Machine } {
+            MicControl.change({ mut s => s.read_error = .Some(.Interrupted("the device was removed")) })
+            with_controller(Options { vad, ..test_options(.Tstt) }) { c =>
+                MicControl.hear(audio)
+                let _ = try c.start()
+                assert await_end(c)
+                let after = c.session_payload()
+                assert after.state == .Error && after.last_transcript.is_none()
+                let recordings = kept(c, "")
+                assert message_of(after) == "The microphone stopped during the recording: the device was removed. Recording kept: ${recordings[0]}"
+                assert samples_of(recordings[0]) == audio && all_kept(c).len() == 1
+                assert EngineControl.look().heard == [] && DesktopControl.look().pastes == []
+            }?
+        }
+    }
+}
+
 test "a microphone that cannot start is logged and leaves the bridge ready" {
     provide { Machine } {
         MicControl.change({ mut s => s.start_error = .Some(.NoSuchDevice("Desk mic")) })

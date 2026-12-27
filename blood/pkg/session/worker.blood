@@ -421,7 +421,7 @@ priv fn run_e2e(c: Controller, e2e: E2e) needs { std.sys.Clock, std.sys.Stdio } 
     }
     while !wait_until(c, std.u64.MAX, .StopRequested) {}
     if is_shutting_down(c) || !enter(c, .Transcribing) { return }
-    // Without `stop_delay_ms`: in Python a stop press ends every delay, and this one began after it.
+    // No E2E stop delay here: in Python a stop press ends every delay, and that one began after it.
     log(c, "🤖 Generating...")
     c.state.with { mut s =>
         // Tests of the apps around the bridge expect it, though nothing is copied.

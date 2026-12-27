@@ -111,7 +111,8 @@ priv fn next_audio(mut s: MicScript, want: u64) -> MicStep {
         let count = std.num.min(want, s.coming.len())
         samples = s.coming.slice(0, count)
         s.coming.drop_front(count)
-        while samples.len() < want { samples.push(0) }
+        // The last samples before a break come as a short read, as from `lad.mic`.
+        if s.read_error.is_none() { while samples.len() < want { samples.push(0) } }
     }
     s.delivered.append_copy(samples)
     .Audio(samples)
@@ -129,10 +130,14 @@ enum Answer {
     Held(str)
     /// Like `Held`, but nothing but the release ends it, as with an inference in this process.
     Stuck(str)
+    /// Like `Held`, but the release makes it fail with this error.
+    Breaks(lad.core.StreamError)
 }
 
 struct EngineScript {
     priv load_error: Option<lad.core.AppError>
+    /// Fails `start_stream`.
+    priv open_error: Option<lad.core.AppError>
     /// `load` waits for `release`.
     priv load_held: bool
     priv warm_up_held: bool
@@ -199,11 +204,16 @@ layer FakeEngine: lad.core.Engine, EngineControl needs { std.sys.Clock } {
                 hold(script, gate)
                 lad.core.TranscriptionResult { text, device: .Some("cpu") }
             }
+            .Breaks(e) => {
+                hold(script, gate)
+                fail e.error
+            }
         }
     }
     fn start_stream() -> bool fails { lad.core.AppError } {
         script.with { mut s =>
             if s.streams {
+                if s.open_error is .Some(e) { fail e.clone() }
                 assert !s.open
                 s.open = true
                 s.cancelled = false
@@ -237,12 +247,12 @@ layer FakeEngine: lad.core.Engine, EngineControl needs { std.sys.Clock } {
                 lad.core.TranscriptionResult { text, device: .Some("cuda") }
             }
             .Held(text) => {
-                script.with { mut s => s.holding += 1 }
-                while !gate.acquire_timeout(1, std.time.millis(5)) {
-                    if script.with({ mut s => s.cancelled }) { fail stream_error("cancelled", true) }
-                    if until is .Some(limit) && std.sys.Clock.now() >= limit { fail stream_error("Timed out waiting", true) }
-                }
+                await_release(script, gate, until)?
                 lad.core.TranscriptionResult { text, device: .Some("cuda") }
+            }
+            .Breaks(e) => {
+                await_release(script, gate, until)?
+                fail e
             }
         }
     }
@@ -276,7 +286,7 @@ layer FakeEngine: lad.core.Engine, EngineControl needs { std.sys.Clock } {
 
 priv fn new_engine_script() -> std.sync.Mutex<EngineScript> {
     std.sync.Mutex.new(EngineScript {
-        load_error: .None, load_held: false, warm_up_held: false, streams: false, replay_ns: .None,
+        load_error: .None, open_error: .None, load_held: false, warm_up_held: false, streams: false, replay_ns: .None,
         answers: [.Text("fake transcript")], lost_after: .None, refuses: false, log: [],
         loads: 0, warm_ups: 0, aborted: false, heard: [], open: false, cancelled: false, cancels: 0, holding: 0,
     })
@@ -285,6 +295,17 @@ priv fn new_engine_script() -> std.sync.Mutex<EngineScript> {
 priv fn hold(script: std.sync.Mutex<EngineScript>, gate: std.sync.Semaphore) {
     script.with { mut s => s.holding += 1 }
     gate.acquire(1)
+}
+
+/// `hold` for a stream, whose cancel and time limit end the wait too.
+priv fn await_release(script: std.sync.Mutex<EngineScript>, gate: std.sync.Semaphore, until: Option<u64>) needs { std.sys.Clock } fails {
+    lad.core.StreamError
+} {
+    script.with { mut s => s.holding += 1 }
+    while !gate.acquire_timeout(1, std.time.millis(5)) {
+        if script.with({ mut s => s.cancelled }) { fail stream_error("cancelled", true) }
+        if until is .Some(limit) && std.sys.Clock.now() >= limit { fail stream_error("Timed out waiting", true) }
+    }
 }
 
 priv fn answer_for(s: EngineScript, index: u64) -> Answer { s.answers[std.num.min(index, s.answers.len() - 1)].clone() }
