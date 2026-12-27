@@ -139,12 +139,15 @@ fn confirm_clear_id() -> ui.Id { ui.key("window").child("veil").child("panel").c
 fn cancel_start_id() -> ui.Id { ui.key("window").child("veil").child("panel").child("cancel") }
 fn clear_history_id() -> ui.Id { page_id().child("logbook").child("top").child("clear") }
 
+/// The Control and Alt keys. Blood UI calls the Control key `cmd` on every system but macOS, and there `ctrl`.
+priv fn toggle_mods() -> ui.Mods { if std.os.macos() { ui.Mods { ctrl: true, opt: true } } else { ui.Mods { cmd: true, opt: true } } }
+
 fn draw(s: State, mut v: ui.View<Msg>) {
     let (w, h) = (v.width(), v.height())
     let m = Metrics.of(w, h)
     let ground = v.style(ui.Style { bg: .Some(ink(0x090705)) })
     v.stack("window", ui.Box { style: ground, h: .Fill }) { mut v =>
-        v.key(.Char { ch: 0x72 }, ui.Mods { ctrl: true, opt: true }, .ToggleRecording)
+        v.key(.Char { ch: 0x72 }, toggle_mods(), .ToggleRecording)
         step_keys(s, mut v)
         scroll_keys(mut v)
         frame(s, m, w, h, mut v)

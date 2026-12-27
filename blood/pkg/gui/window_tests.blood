@@ -822,3 +822,24 @@ test "the pointer is a text pointer over text that can be selected, and only the
         }
     }
 }
+
+/// The Option or Alt key, and the key that Blood UI calls `ctrl`, in the modifiers of a posted key.
+const ALT: u32 = 4
+const CTRL: u32 = 8
+
+// Blood UI reports the Control key of a Linux keyboard as its command key, and the Super key as `ctrl`.
+test "Control+Alt+R starts a recording, and neither R with the other key of the pair nor R with fewer keys does" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(1)
+        defer Desk.close(move d)
+        let (control, other) = if std.os.macos() { (CTRL, COMMAND) } else { (COMMAND, CTRL) }
+        for mods in [other | ALT, control, ALT, 0] {
+            let _ = d.runner.with_window(ui.app.MAIN) { mut w => let _ = w.post_event(ui.engine.EV_KEY, mods, 0x72, 0) }
+            d.run()
+            assert d.sent.is_empty()
+        }
+        let _ = d.runner.with_window(ui.app.MAIN) { mut w => let _ = w.post_event(ui.engine.EV_KEY, control | ALT, 0x72, 0) }
+        d.run()
+        assert d.sent == [Job.Start]
+    }
+}
