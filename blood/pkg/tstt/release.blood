@@ -1,0 +1,137 @@
+namespace lad.tstt
+
+/// One file of the release, with its line in the release's SHA256SUMS.
+priv struct Asset {
+    name: str
+    sha256: str
+}
+
+/// Where the release is kept and how it will run, read once from the environment. Plain data, so
+/// a background task can load it.
+pub struct Install {
+    pub dir: str
+    url: str
+    assets: Vec<Asset>
+    cpu: std.os.CpuArch
+    threads: u64
+    temp_dir: str
+}
+
+pub fn Install.from_env() -> Install needs { std.sys.Env, std.os.Libc } fails { Error } {
+    let .Some(cache) = std.sys.cache_dir() else {
+        fail .Io { path: "HOME", kind: std.sys.IoKind.NotFound }
+    }
+    Install {
+        dir: std.path.join(cache, "local-ai-dictation/tstt/$RELEASE_TAG")
+        url: "https://github.com/spelabs-ai/tstt/releases/download/$RELEASE_TAG"
+        assets: [
+            Asset { name: PROGRAM, sha256: "973d4a87634bb1aaa10a2db7342637620e4f2ec3cad1115b398ef16bf14ca840" }
+            Asset { name: MODEL, sha256: "2a817b96d9c9e134d413fbab0d6815bc95dd320a9bafb75f8d03434f04bfbc70" }
+            Asset { name: "MODELS-LICENSE.txt", sha256: "78de8aa73ade91a4fc273e76c0722905732d4c47fa6f9fb19aae76b316fd2984" }
+        ]
+        cpu: std.os.host_cpu()
+        threads: thread_count(std.os.cpu_count())
+        temp_dir: std.sys.temp_dir()
+    }
+}
+
+/// More threads than the processor has would only compete for it.
+priv fn thread_count(cpus: u64) -> u64 {
+    std.num.min(MAX_THREADS, cpus)
+}
+
+/// Whether the release has a program for this processor.
+pub fn Install.is_supported(install: Install) -> bool {
+    install.cpu is .X86_64
+}
+
+/// Whether every release file is cached. Checks presence only; `load` verifies the contents.
+pub fn Install.is_cached(install: Install) -> bool needs { std.sys.Fs } {
+    for asset in install.assets {
+        if !is_file(std.path.join(install.dir, asset.name)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Downloads the release files that are missing and checks every one against its pinned SHA-256:
+/// a cached file can have changed since its download, and one of them is a program.
+pub fn Install.load(install: Install) -> Engine needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if !install.is_supported() {
+        fail .Unsupported("aarch64")
+    }
+    std.sys.Fs.make_dir_all(install.dir) catch { e => fail io_error(e) }
+    for asset in install.assets {
+        let path = std.path.join(install.dir, asset.name)
+        if !is_file(path) {
+            download(install, asset, path)?
+            continue
+        }
+        let actual = sha256_file(path) catch { e => fail io_error(e) }
+        if actual != asset.sha256 {
+            fail .Changed { path, actual, expected: asset.sha256.clone(), dir: install.dir.clone() }
+        }
+    }
+    Engine {
+        program: std.path.join(install.dir, PROGRAM)
+        model: std.path.join(install.dir, MODEL)
+        threads: install.threads
+        temp_dir: install.temp_dir.clone()
+        run_limit: RUN_LIMIT
+        runs: std.sync.Mutex.new(Runs { closed: false, pids: [] })
+    }
+}
+
+/// Fetches one file under a temporary name and gives it its own only once verified, so that an
+/// interrupted or concurrent download never leaves a file that a later load would trust.
+priv fn download(install: Install, asset: Asset, path: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Error }
+{
+    let url = "${install.url}/${asset.name}"
+    let temporary = std.path.join(install.dir, temp_name(asset.name))
+    errdefer discard(temporary)
+    let cmd = std.sys.command("curl")
+    for arg in ["--fail", "--silent", "--show-error", "--location", "--connect-timeout", "60", "--speed-limit", "1", "--speed-time", "60"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.arg(mut cmd, "--output")
+    std.sys.arg(mut cmd, temporary)
+    std.sys.arg(mut cmd, url)
+    let out = std.sys.Process.run_status(cmd) catch { e => fail io_error(e) }
+    if out.status != std.sys.Exit.Code(0) {
+        fail .Download { url, detail: out.stderr.trim() }
+    }
+    let actual = sha256_file(temporary) catch { e => fail io_error(e) }
+    if actual != asset.sha256 {
+        fail .Corrupt { url, actual, expected: asset.sha256.clone() }
+    }
+    publish(temporary, path, if asset.name == PROGRAM { 0o755 } else { 0o644 }) catch { e => fail io_error(e) }
+}
+
+priv fn publish(temporary: str, path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(temporary, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+    std.sys.Fs.rename(temporary, path)?
+}
+
+priv fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunk = std.bytes.Bytes.with_capacity(1 << 20)
+    let hash = std.crypto.Sha256.new()
+    while std.sys.Fs.read_some(fd, mut chunk)? > 0 {
+        hash.update(chunk)
+        chunk.clear()
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}

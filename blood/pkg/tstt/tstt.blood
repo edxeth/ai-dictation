@@ -1,0 +1,171 @@
+/// tstt Accurate: NVIDIA parakeet-tdt_ctc-110m (int8) on the CPU, English only.
+///
+/// The engine runs the static tstt release program once per utterance and never touches a GPU.
+/// The program is MIT licensed; the model is CC-BY-4.0 by NVIDIA, and its license file is kept
+/// beside it.
+namespace lad.tstt
+
+pub const RELEASE_TAG: str = "v0.2.0"
+pub const MODEL_ID: str = "spelabs-ai/tstt v0.2.0 accurate.q8.tstt"
+
+const PROGRAM: str = "tstt-linux-x86_64"
+const MODEL: str = "accurate.q8.tstt"
+/// More threads were slower on an 8-core Ryzen 7 5800H.
+const MAX_THREADS: u64 = 8
+const SECOND: u64 = 1_000_000_000
+/// A hung program fails the utterance before the bridge gives up on it after 30 s, and the second
+/// added per second of audio is less than the bridge adds. The program needs about 0.02 s.
+const RUN_LIMIT: u64 = 20 * SECOND
+
+pub enum Error {
+    /// The release has no program for this processor.
+    Unsupported { cpu: str }
+    /// A release file could not be fetched; `detail` is what curl said.
+    Download { url: str, detail: str }
+    /// `url` did not arrive as released, and was deleted.
+    Corrupt { url: str, actual: str, expected: str }
+    /// A cached file changed since its download; it is neither run nor replaced.
+    Changed { path: str, actual: str, expected: str, dir: str }
+    /// `abort` was called.
+    Closed
+    TimedOut { limit_ns: u64 }
+    /// The program failed; `detail` holds how it ended and what it said.
+    Failed { detail: str }
+    Io { path: str, kind: std.sys.IoKind }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Unsupported(cpu) => "the tstt $RELEASE_TAG release has no Linux binary for $cpu"
+        .Download { url, detail } => "could not download $url: $detail"
+        .Corrupt { url, actual, expected } => "$url has SHA256 $actual, expected $expected"
+        .Changed { path, actual, expected, dir } => "cached file $path has SHA256 $actual, expected $expected; delete $dir to download the release again"
+        .Closed => "tstt engine was closed"
+        .TimedOut(limit_ns) => "tstt did not finish within ${std.text.fmt_f64_fixed(limit_ns.to_f64() / SECOND.to_f64(), 1)} s and was stopped"
+        .Failed(detail) => "tstt $detail"
+        .Io { path, kind } => "$path: ${kind.message()}"
+    }
+}
+
+priv fn io_error(e: std.sys.IoError) -> Error {
+    .Io { path: e.path.clone(), kind: e.kind }
+}
+
+/// A loaded engine, to be ended with `close`. `transcribe` and `abort` may be called from several
+/// tasks at once. Its lock makes it linear; declared `linear`, no task could borrow it.
+pub struct Engine {
+    priv program: str
+    priv model: str
+    priv threads: u64
+    priv temp_dir: str
+    priv run_limit: u64
+    priv runs: std.sync.Mutex<Runs>
+}
+
+/// The running programs, kept so that `abort` can stop them.
+priv struct Runs {
+    closed: bool
+    pids: Vec<u64>
+}
+
+pub struct Transcript {
+    pub text: str
+}
+
+/// Transcribes mono PCM16 audio of any sample rate.
+pub fn Engine.transcribe(e: Engine, samples: [i16], sample_rate: u32) -> Transcript
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Error }
+{
+    let path = std.path.join(e.temp_dir, temp_name("local-ai-dictation-tstt.wav"))
+    let wav = wav_16k(samples, sample_rate)
+    // 32000 bytes are one second.
+    let limit = e.run_limit + wav.len() * (SECOND / 32000)
+    defer discard(path)
+    write_private(path, wav) catch { err => fail io_error(err) }
+    Transcript { text: e.run(path, limit)? }
+}
+
+/// Stops the running programs, if any: their calls and every later one fail with `Closed`.
+pub fn Engine.abort(e: Engine) needs { std.sys.Process } {
+    e.runs.with { mut runs =>
+        runs.closed = true
+        for pid in runs.pids {
+            std.sys.Process.kill(pid, std.sys.SIGKILL) ?? ()
+        }
+    }
+}
+
+pub fn Engine.close(move e: Engine) {
+    let Engine { runs, .. } = move e
+    let _ = std.sync.Mutex.into_inner(move runs)
+}
+
+priv fn Engine.run(e: Engine, path: str, limit: u64) -> str needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(e.program)
+    std.sys.arg(mut cmd, "-m")
+    std.sys.arg(mut cmd, e.model)
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "${e.threads}")
+    std.sys.arg(mut cmd, path)
+    std.sys.timeout(mut cmd, limit)
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, ..std.sys.SpawnOptions.piped() }
+    // Started under the lock, so that `abort` either prevents the start or sees the process.
+    let child = e.runs.with { mut runs =>
+        if runs.closed {
+            fail Error.Closed
+        }
+        let started = std.sys.spawn_io(cmd, options) catch { err => fail io_error(err) }
+        runs.pids.push(started.pid().to_u64())
+        started
+    }
+    let output = std.bytes.Bytes.new()
+    let read = try read_all(mut child, mut output)
+    // Forgotten before the process is reaped, so that `abort` never signals a reused id.
+    let pid = child.pid().to_u64()
+    let closed = e.runs.with { mut runs =>
+        runs.pids.retain { running => running != pid }
+        runs.closed
+    }
+    if closed {
+        child.abort()
+        fail .Closed
+    }
+    if read is .Err(err) {
+        child.abort()
+        fail run_error(err, limit)
+    }
+    let end = child.close() catch { err => fail run_error(err, limit) }
+    let said = end.stderr.trim()
+    match end.status {
+        .Code(0) => std.text.from_utf8_lossy(output).trim()
+        .Code(code) => fail .Failed("exited with status $code: $said")
+        .Signal(number) => fail .Failed("was stopped by signal $number: $said")
+        .Unknown => fail .Failed("ended in an unknown way: $said")
+    }
+}
+
+priv fn read_all(mut child: std.sys.IoChild, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+    while child.read_stdout_some(mut into)? > 0 {}
+}
+
+priv fn run_error(e: std.sys.IoError, limit: u64) -> Error {
+    if e.kind is .TimedOut { .TimedOut(limit) } else { io_error(e) }
+}
+
+/// A name no other task or process uses.
+priv fn temp_name(leaf: str) -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    ".$pid-$nonce-$leaf"
+}
+
+/// Speech is private: only this user may read the file.
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn discard(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}

@@ -1,0 +1,61 @@
+namespace lad.tstt
+
+/// The program reads 16 kHz WAV only and does not resample.
+const MODEL_RATE: u32 = 16000
+
+/// A mono PCM16 WAV file of `samples` at the model's rate.
+priv fn wav_16k(samples: [i16], sample_rate: u32) -> std.bytes.Bytes {
+    let count = if sample_rate == MODEL_RATE {
+        samples.len()
+    } else {
+        samples.len() * MODEL_RATE.to_u64() / sample_rate.to_u64() + 1
+    }
+    let out = std.bytes.Bytes.with_capacity(44 + 2 * count)
+    out.push_str("RIFF")
+    out.push_u32_le(0)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(MODEL_RATE)
+    out.push_u32_le(2 * MODEL_RATE)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(0)
+    if sample_rate == MODEL_RATE {
+        for sample in samples {
+            out.push_u16_le(sample.to_u16())
+        }
+    } else {
+        push_resampled(mut out, samples, sample_rate)
+    }
+    let size = out.len().to_u32()
+    out.put_u32_le(4, size - 8)
+    out.put_u32_le(40, size - 44)
+    out
+}
+
+/// Linear interpolation, sample for sample what Python's `audioop.ratecv` makes.
+priv fn push_resampled(mut out: std.bytes.Bytes, samples: [i16], sample_rate: u32) {
+    let common = gcd(sample_rate, MODEL_RATE)
+    let step = (sample_rate / common).to_i64()
+    let rate = (MODEL_RATE / common).to_i64()
+    let ahead = -rate
+    let previous: i64 = 0
+    let current: i64 = 0
+    for sample in samples {
+        previous = current
+        current = sample.to_i64() * 65536
+        ahead += rate
+        while ahead >= 0 {
+            let mixed = (previous * ahead + current * (rate - ahead)) / rate
+            out.push_u16_le((mixed >> 16).to_u16())
+            ahead -= step
+        }
+    }
+}
+
+priv fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
