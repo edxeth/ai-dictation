@@ -1,0 +1,102 @@
+namespace lad.gui
+
+priv const HEALTH: str = """
+    {"schema_version":1,"ok":true,"bridge":{"model_backend":"whisper"},"session":{"schema_version":1,
+    "state":"recording","started_at":10.0,"recording_started_at":12.5,"last_completed_at":9.0,
+    "clipboard_copied_at":null,"last_transcript":null,"last_error":null,"model_loaded":true,"model_loading":false,
+    "history":[{"id":"tx-1","completed_at":9.0,"payload":{"schema_version":1,"transcript":" Hello. ","device":"e2e",
+    "metadata":{"e2e_mode":true,"truncated":true,"warning":"see the recording"}}},
+    {"id":"tx-2","completed_at":9.5,"payload":{"schema_version":1,"transcript":"","metadata":{"cancelled_before_recording":true}}}],
+    "config":{"backend":"whisper","cpu":false},"stderr_tail":["one"]}}
+    """
+
+priv fn open() -> State { State.new(Settings { bridge_url: "http://127.0.0.1:9001", hotkey: "Control+Alt+R" }) }
+
+priv fn seen(phase: Phase) -> Event {
+    .Seen { session: Session { phase, model_loaded: true, running: .Some(.Whisper) }, saved: .Whisper }
+}
+
+/// The jobs that one message starts.
+priv fn jobs(mut s: State, move msg: Msg) -> Vec<Job> {
+    let started: Vec<Job> = []
+    s.act(move msg, { move job => started.push(move job) })
+    started
+}
+
+test "a health payload gives the state, the logbook flags and the cue times" {
+    provide { std.sys.Clock.Live } {
+        let (session, times) = read_session(HEALTH, .TwelveHour)?
+        assert session.phase is .Recording && session.running == .Some(.Whisper)
+        assert session.history[0].text == "Hello." && session.history[0].flag == .Some("Cut off, end may be missing")
+        assert session.history[1].cancelled && session.history[1].text == ""
+        assert times == CueTimes { recording: true, started_at: .Some(12.5), completed_at: .Some(9.0) }
+    }
+}
+
+test "a session event split over two reads arrives once and whole" {
+    let reader = EventReader.new()
+    let got: Vec<str> = []
+    reader.feed("HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: keepalive\n\nevent: session\ndata: {\"a\"", { json => got.push(json.clone()) })?
+    assert got.is_empty()
+    reader.feed(":1}\n\n", { json => got.push(json.clone()) })?
+    assert got.len() == 1 && got[0] == "{\"a\":1}"
+}
+
+test "a bridge address without host or port gets 127.0.0.1:8765" {
+    assert Endpoint.parse("http://localhost:9001/") == Endpoint { host: "localhost", port: 9001 }
+    assert Endpoint.parse("nonsense") == Endpoint { host: "127.0.0.1", port: 8765 }
+}
+
+test "the recording button starts, cancels and stops, and is locked while the bridge transcribes" {
+    let s = open()
+    let _ = s.observe(seen(.Idle))
+    assert jobs(mut s, .ToggleRecording) == [Job.Start]
+    assert !s.can_toggle()
+    let _ = s.observe(seen(.Starting))
+    assert s.toggle_label() == "Cancel loading" && s.can_toggle()
+    assert jobs(mut s, .ToggleRecording) == [Job.Stop]
+    let _ = s.observe(.Done { job: .Stop, error: .None })
+    let _ = s.observe(seen(.Transcribing))
+    assert !s.can_toggle() && !s.can_switch()
+}
+
+test "an unreachable bridge shows its command and locks the recording button" {
+    let s = open()
+    let _ = s.observe(.Lost { reason: "refused", saved: .Willow })
+    assert s.toggle_label() == "Bridge offline" && !s.can_toggle()
+    assert s.log_text() == "refused"
+    assert s.command() == "local-ai-dictation bridge --host 127.0.0.1 --port 9001 --backend willow"
+}
+
+test "a tone plays once per new time and never for a time before the window opened" {
+    let cues = Cues { since: 10.0 }
+    assert cues.next(CueTimes { completed_at: .Some(9.0) }) == .None
+    let recording = CueTimes { recording: true, started_at: .Some(12.0) }
+    assert cues.next(recording) == .Some(.Start)
+    assert cues.next(recording) == .None
+    assert cues.next(CueTimes { completed_at: .Some(13.0) }) == .Some(.Complete)
+}
+
+test "each session action has its bridge route, and the model switch and the copy have none yet" {
+    assert Job.Start.route() == .Some("/session/start") && Job.Stop.route() == .Some("/session/stop")
+    assert Job.Toggle.route() == .Some("/session/toggle") && Job.Clear.route() == .Some("/session/clear-history")
+    assert Job.SwitchModel.route().is_none()
+}
+
+test "a paragraph keeps its own line breaks and all its letters, and no line is wider than its room" {
+    let v = ui.View.new<Msg>(16, 540.0, 1080.0)
+    let f = font(14.0, FACE_SANS, 1.65)
+    let text = "two short\n\nand anunbreakablewordthatisfarwiderthantheroom at the end"
+    let lines = lines_of(mut v, text, f, 100.0)
+    assert lines[1] == "" || lines[2] == ""
+    let kept: u64 = 0
+    for line in lines {
+        assert v.measure_text(line, f) <= 100.5
+        kept += line.replace(" ", "").len()
+    }
+    assert kept == text.replace(" ", "").replace("\n", "").len()
+}
+
+test "a shortcut setting is shown with one spelling of the control key" {
+    assert hotkey_text("ctrl + Alt+D") == "Control+Alt+D"
+}

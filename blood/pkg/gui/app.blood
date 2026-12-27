@@ -1,0 +1,272 @@
+/// The running program: one thread draws, one follows the bridge, and a few send requests.
+namespace lad.gui
+
+/// The C half of this package (`native/host.c`). Its functions are thread-safe.
+pub shareable extern service Native {
+    priv fn pipe(mut ends: [i32]) -> u32 = "lad_gui_pipe";
+    priv fn wake(fd: i32) = "lad_gui_wake";
+    priv fn drain(fd: i32) = "lad_gui_drain";
+    priv fn close(fd: i32) = "lad_gui_close";
+    priv fn twelve_hour() -> u32 = "lad_gui_twelve_hour";
+    priv fn cue_open() -> u64 = "lad_gui_cue_open";
+    priv fn cue_play(cue: u64, hertz: f64, peak: f64) = "lad_gui_cue_play";
+    priv fn cue_close(cue: u64) = "lad_gui_cue_close";
+    priv fn cue_tone(hertz: f64, peak: f64, mut out: [f32]) = "lad_gui_cue_tone";
+    priv fn face_for(base: [u8], c: u32, lang: u32, mut name: [u8]) -> u32 = "lad_gui_face_for";
+    priv fn emoji(text: [u8], edge: u32, mut rgba: [u8]) -> u32 = "lad_gui_emoji";
+}
+
+/// The time between two tries to reach a lost bridge, as in the Electrobun app.
+const RETRY_MS: i64 = 750
+
+/// The pipe that wakes the window when an event waits for it.
+@derive(Copy)
+pub struct Bell {
+    priv heard: i32
+    priv rung: i32
+}
+
+fn Bell.open() -> Option<Bell> needs { Native } {
+    let ends: [i32; 2] = [-1, -1]
+    if Native.pipe(mut ends) == 0 { .None } else { .Some(Bell { heard: ends[0], rung: ends[1] }) }
+}
+
+fn Bell.close(b: Bell) needs { Native } {
+    Native.close(b.heard)
+    Native.close(b.rung)
+}
+
+/// Hands an event to the window.
+fn post_event(events: std.sync.Channel<Event>, bell: Bell, move event: Event) needs { Native } {
+    let _ = events.send(move event)
+    Native.wake(bell.rung)
+}
+
+// The window as the tray and other callers outside it use it, from any thread.
+
+pub fn show(events: std.sync.Channel<Event>, bell: Bell) needs { Native } { post_event(events, bell, .Show) }
+pub fn hide(events: std.sync.Channel<Event>, bell: Bell) needs { Native } { post_event(events, bell, .Hide) }
+pub fn toggle(events: std.sync.Channel<Event>, bell: Bell) needs { Native } { post_event(events, bell, .Toggle) }
+pub fn quit(events: std.sync.Channel<Event>, bell: Bell) needs { Native } { post_event(events, bell, .Quit) }
+
+/// The model of the state file. A file that names no known model counts as the default one.
+priv fn saved_backend() -> lad.core.Backend needs { std.sys.Env, std.sys.Fs } {
+    lad.core.get_backend() catch { lad.core.InvalidValue { .. } => lad.core.DEFAULT_BACKEND }
+}
+
+/// The pitch in hertz and the loudest amplitude of a tone, as in the Electrobun app.
+fn Cue.sound(c: Cue) -> (f64, f64) {
+    match c {
+        .Start => (1046.0, 0.62)
+        .Complete => (740.0, 0.56)
+    }
+}
+
+/// Follows the bridge until the window closes, and plays the tones without a detour through the window. The window hears only of changes, so it never draws
+/// the same thing twice.
+priv fn follow(at: Endpoint, style: ClockStyle, events: std.sync.Channel<Event>, bell: Bell) needs { Native, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let last: Option<Event> = .None
+    let cues = Cues { since: std.sys.Clock.wall().ns.to_f64() / 1000000000.0 }
+    // Opened with the first state, so that it does not delay the window. 0 on a system without sound.
+    let speaker: Option<u64> = .None
+    defer Native.cue_close(speaker ?? 0)
+    loop {
+        try {
+            watch(at, { json =>
+                let event = try {
+                    let (session, times) = read_session(json, style)?
+                    if speaker.is_none() { speaker = .Some(Native.cue_open()) }
+                    if cues.next(times) is .Some(cue) {
+                        let (hertz, peak) = cue.sound()
+                        Native.cue_play(speaker ?? 0, hertz, peak)
+                    }
+                    Event.Seen { session: move session, saved: saved_backend() }
+                } catch {
+                    std.json.Bad { .. } => Event.Lost { reason: "The bridge sent a state that this window cannot read", saved: saved_backend() }
+                }
+                tell(events, bell, mut last, move event)
+            })?
+        } catch { RequestError { message } => tell(events, bell, mut last, .Lost { reason: message.clone(), saved: saved_backend() }) }
+        try { std.tasks.sleep(std.time.millis(RETRY_MS))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+priv fn tell(events: std.sync.Channel<Event>, bell: Bell, mut last: Option<Event>, move event: Event) needs { Native } {
+    if last is .Some(before) && before == event { return }
+    post_event(events, bell, event.clone())
+    last = .Some(move event)
+}
+
+/// Shows the tray icon until `Remote.stop`. Hands the icon's remote to `remotes`, or closes it when
+/// this system has no tray; the window then runs without one.
+priv fn serve_tray(hotkey: str, remotes: std.sync.Channel<lad.tray.Remote>, events: std.sync.Channel<Event>, bell: Bell) needs { Native, lad.tray.Native, std.sys.Stdio } {
+    let tray = try { lad.tray.Tray.open("AI Dictation", lad.tray.app_menu(hotkey))? } catch {
+        error => {
+            std.sys.Stdio.eprintln("local-ai-dictation: no tray icon: $error")
+            std.sync.Channel.close(remotes)
+            return
+        }
+    }
+    defer lad.tray.Tray.close(move tray)
+    let _ = remotes.send(tray.remote())
+    Native.wake(bell.rung)
+    loop {
+        match try tray.next() {
+            .Ok(.Some(event)) => match event {
+                .Activated => show(events, bell)
+                .Chosen { id } => match id {
+                    "open" => show(events, bell)
+                    "toggle" => toggle(events, bell)
+                    "quit" => quit(events, bell)
+                    _ => {}
+                }
+            }
+            // The session bus ended, and the icon with it.
+            .Ok(.None) | .Err(_) => return
+        }
+    }
+}
+
+/// The tray icon as the window's thread sees it.
+@derive(Copy)
+priv struct Icon {
+    remote: Option<lad.tray.Remote> = .None
+    shown: Option<lad.tray.Status> = .None
+}
+
+/// Shows the state of the bridge in the icon once it is there.
+priv fn Icon.follow(mut icon: Icon, s: State, remotes: std.sync.Channel<lad.tray.Remote>) needs { lad.tray.Native } {
+    if icon.remote.is_none() { icon.remote = remotes.try_recv().ok() }
+    let status = s.tray_status()
+    if icon.remote is .Some(remote) && icon.shown != .Some(status) {
+        remote.set_status(status)
+        icon.shown = .Some(status)
+    }
+}
+
+fn hotkey_text(raw: str) -> str {
+    let parts: Vec<str> = []
+    for part in raw.split("+") {
+        let key = part.trim()
+        parts.push(if key == "ctrl" || key == "Ctrl" || key == "CommandOrControl" || key == "CmdOrCtrl" { "Control" } else { key })
+    }
+    std.text.join(parts, "+")
+}
+
+fn Settings.from_env() -> Settings needs { std.sys.Env } {
+    Settings {
+        bridge_url: std.sys.Env.var("LOCAL_AI_DICTATION_BRIDGE_URL") ?? "http://127.0.0.1:8765",
+        command: std.sys.Env.var("LOCAL_AI_DICTATION_BRIDGE_COMMAND"),
+        hotkey: hotkey_text(std.sys.Env.var("LOCAL_AI_DICTATION_HOTKEY") ?? "Control+Alt+R"),
+    }
+}
+
+/// The window as the runner should have it now. It stays hidden until its fonts are there.
+fn window(ready: bool, s: State) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(540.0, 1080.0),
+            initial_origin: .Some(ui.app.Point.new(220.0, 120.0)),
+            visible: ready && s.visible,
+        },
+        capacity: 1024,
+    }
+}
+
+/// Opens the window and draws until the user closes it. Returns false when no window could open.
+priv fn run_window(move settings: Settings, jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>, bell: Bell, mut icon: Icon, remotes: std.sync.Channel<lad.tray.Remote>) -> bool needs { ui.WindowHost, Native, lad.tray.Native } {
+    let state = State.new(move settings)
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer runner.close()
+    let ready = false
+    runner.wake_now()
+    loop {
+        let alive = runner.next(
+            mut state,
+            { s, mut shell =>
+                shell.window_with(ui.app.MAIN, "AI Dictation", window(ready, s))
+                shell.fd(bell.heard, .Wake)
+            },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds, jobs, events, bell) },
+        )
+        // Without a window the loop would spin for ever, because only a window waits for events.
+        if runner.has_open_error(ui.app.MAIN) { return false }
+        if !alive { return true }
+        icon.follow(state, remotes)
+        if !ready {
+            ready = runner.with_window(ui.app.MAIN) { mut w => register_fonts(mut w, mut state.glyphs) }
+            state.new_text = true
+            runner.invalidate_all()
+            runner.wake_now()
+        }
+        if ready && state.new_text {
+            let news = false
+            let _ = runner.with_window(ui.app.MAIN) { mut w => news = state.prepare_text(mut w) }
+            if news {
+                runner.invalidate_all()
+                runner.wake_now()
+            }
+        }
+    }
+}
+
+fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>, bell: Bell) needs { Native } {
+    if !(msg is .Wake) {
+        let asked = s.confirming
+        s.act(move msg, { move job => let _ = jobs.send(move job) })
+        if s.confirming != asked { cmds.focus(if asked { clear_history_id() } else { keep_history_id() }) }
+        return
+    }
+    Native.drain(bell.heard)
+    loop {
+        match events.try_recv() {
+            .Ok(event) => {
+                if event is .Quit { cmds.quit() }
+                if event is .Toggle { s.toggle_from_outside({ move job => let _ = jobs.send(move job) }) }
+                if s.observe(move event) is .Some(serial) { cmds.after(std.time.millis(1000), .CopyExpired { serial }) }
+            }
+            .Err(_) => return
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Native, lad.tray.Native, std.tasks.PoolTasks } {
+        let settings = Settings.from_env()
+        let at = Endpoint.parse(settings.bridge_url)
+        let style: ClockStyle = if Native.twelve_hour() != 0 { .TwelveHour } else { .TwentyFourHour }
+        let .Some(bell) = Bell.open() else {
+            std.sys.Stdio.eprintln("local-ai-dictation: the system gave no pipe for the window")
+            return 1
+        }
+        let events = std.sync.Channel.new<Event>(0)
+        let jobs = std.sync.Channel.new<Job>(0)
+        let remotes = std.sync.Channel.new<lad.tray.Remote>(0)
+        let hotkey = settings.hotkey.clone()
+        let opened = false
+        scope {
+            let threads = std.tasks.scope_token()
+            let follower = provide { std.sys.Env.Snapshot } { fork { follow(at, style, events, bell) } }
+            // A cancel must overtake a start that still runs, so one worker is not enough.
+            let first = provide { std.sys.Env.Snapshot } { fork { work(at, jobs, events, bell) } }
+            let second = provide { std.sys.Env.Snapshot } { fork { work(at, jobs, events, bell) } }
+            let tray = fork { serve_tray(hotkey, remotes, events, bell) }
+            let icon = Icon {}
+            opened = provide { ui.WindowHost } { run_window(move settings, jobs, events, bell, mut icon, remotes) }
+            // The icon may still be on its way when the window closes at once.
+            if icon.remote.is_none() { icon.remote = (try remotes.recv()).ok() }
+            if icon.remote is .Some(remote) { remote.stop() }
+            std.tasks.Task.join_ok(move tray)
+            threads.cancel()
+            std.tasks.Task.join_ok(move follower)
+            std.tasks.Task.join_ok(move first)
+            std.tasks.Task.join_ok(move second)
+        }
+        std.sync.Channel.release(move remotes)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move events)
+        bell.close()
+        if opened { 0 } else { 1 }
+    }
+}

@@ -1,0 +1,200 @@
+namespace lad.gui
+
+/// What the bridge does. `Offline` is the window's own: the bridge cannot be reached.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Phase {
+    Offline
+    Stopped
+    Idle
+    Starting
+    Recording
+    Transcribing
+    Error
+}
+
+/// The bridge's word for the state, which the badge shows.
+pub fn Phase.word(p: Phase) -> str {
+    match p {
+        .Offline => "Disconnected"
+        .Stopped => "stopped"
+        .Idle => "idle"
+        .Starting => "starting"
+        .Recording => "recording"
+        .Transcribing => "transcribing"
+        .Error => "error"
+    }
+}
+
+@derive(std.Json)
+priv struct Health {
+    session: SessionJson
+}
+
+@derive(std.Json)
+priv struct SessionJson {
+    state: Phase
+    started_at: Option<f64> = .None
+    recording_started_at: Option<f64> = .None
+    last_completed_at: Option<f64> = .None
+    clipboard_copied_at: Option<f64> = .None
+    last_error: Option<str> = .None
+    model_loaded: bool = false
+    model_loading: bool = false
+    history: Vec<ItemJson> = []
+    config: ConfigJson
+    stderr_tail: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct ConfigJson {
+    backend: str
+}
+
+@derive(std.Json)
+priv struct ItemJson {
+    id: str
+    completed_at: f64
+    payload: PayloadJson
+}
+
+@derive(std.Json)
+priv struct PayloadJson {
+    transcript: str = ""
+    device: Option<str> = .None
+    metadata: Option<MetadataJson> = .None
+}
+
+@derive(std.Json)
+priv struct MetadataJson {
+    cancelled_before_recording: Option<bool> = .None
+    truncated: Option<bool> = .None
+    warning: Option<str> = .None
+}
+
+/// One transcript of the logbook, ready to draw.
+@derive(Eq, Show)
+pub struct Item {
+    pub id: str
+    /// The time of day and the device, such as `4:36:41 PM · cuda`.
+    pub caption: str
+    /// Empty when the dictation gave no text.
+    pub text: str
+    pub cancelled: bool = false
+    /// Text or audio may be missing.
+    pub flag: Option<str> = .None
+}
+
+/// What the window shows of the bridge.
+@derive(Eq)
+pub struct Session {
+    pub phase: Phase = .Offline
+    /// The time of day the current recording began.
+    pub started: str = "—"
+    pub error: Option<str> = .None
+    pub model_loaded: bool = false
+    pub model_loading: bool = false
+    /// Oldest first.
+    pub history: Vec<Item> = []
+    /// The model the bridge runs; unknown while it is offline.
+    pub running: Option<lad.core.Backend> = .None
+    pub log: Vec<str> = []
+}
+
+/// The times that decide about the two tones.
+@derive(Copy, Eq, Show)
+pub struct CueTimes {
+    pub recording: bool = false
+    pub started_at: Option<f64> = .None
+    pub completed_at: Option<f64> = .None
+}
+
+/// How the user's locale writes times.
+@derive(Copy, Eq)
+pub enum ClockStyle { TwelveHour, TwentyFourHour }
+
+/// `4:05:09 PM` or `16:05:09`.
+pub fn time_text(hour: u8, minute: u8, second: u8, style: ClockStyle) -> str {
+    let mm = two_digits(minute)
+    let ss = two_digits(second)
+    match style {
+        .TwentyFourHour => "${two_digits(hour)}:$mm:$ss"
+        .TwelveHour => {
+            let h = if hour % 12 == 0 { 12 } else { hour % 12 }
+            "$h:$mm:$ss ${if hour < 12 { "AM" } else { "PM" }}"
+        }
+    }
+}
+
+priv fn two_digits(n: u8) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn local_time(at: Option<f64>, style: ClockStyle) -> str needs { std.sys.Clock } {
+    let .Some(seconds) = at else { return "—" }
+    try {
+        let local = std.time.local(std.time.Timestamp { ns: (seconds * 1000000000.0).to_i64() })?
+        time_text(local.time.hour, local.time.minute, local.time.second, style)
+    } catch { std.sys.IoError { .. } => "—" }
+}
+
+/// Reads the JSON of `/health` or of a `session` event.
+pub fn read_session(json: str, style: ClockStyle) -> (Session, CueTimes) needs { std.sys.Clock } fails { std.json.Bad } {
+    let raw = std.json.decode<Health>(json)?.session
+    let history: Vec<Item> = Vec.with_capacity(raw.history.len())
+    for item in raw.history {
+        let meta = item.payload.metadata ?? MetadataJson {}
+        let time = local_time(.Some(item.completed_at), style)
+        let device = item.payload.device ?? ""
+        history.push(Item {
+            id: item.id.clone(),
+            caption: if device.is_empty() { time } else { "$time · $device" },
+            text: item.payload.transcript.trim(),
+            cancelled: meta.cancelled_before_recording ?? false,
+            flag: if meta.truncated ?? false { .Some("Cut off, end may be missing") } else { meta.warning.clone() },
+        })
+    }
+    let times = CueTimes {
+        recording: raw.state is .Recording,
+        started_at: either(raw.recording_started_at, raw.started_at),
+        completed_at: either(raw.clipboard_copied_at, raw.last_completed_at),
+    }
+    let log_from = if raw.stderr_tail.len() > LOG_LINES { raw.stderr_tail.len() - LOG_LINES } else { 0 }
+    let session = Session {
+        phase: raw.state,
+        started: local_time(raw.started_at, style),
+        error: raw.last_error.clone(),
+        model_loaded: raw.model_loaded,
+        model_loading: raw.model_loading,
+        history: move history,
+        running: .Some(lad.core.Backend.from_id(raw.config.backend) ?? lad.core.DEFAULT_BACKEND),
+        log: raw.stderr_tail.slice(log_from, raw.stderr_tail.len()),
+    }
+    (move session, times)
+}
+
+priv fn either(a: Option<f64>, b: Option<f64>) -> Option<f64> { if a.is_some() { a } else { b } }
+
+const LOG_LINES: u64 = 20
+
+@derive(Copy, Eq, Show)
+pub enum Cue { Start, Complete }
+
+/// Decides when a tone is due. It plays once for each new time that is not older than the window.
+@derive(Copy)
+pub struct Cues {
+    since: f64
+    started_at: Option<f64> = .None
+    completed_at: Option<f64> = .None
+}
+
+pub fn Cues.next(mut c: Cues, now: CueTimes) -> Option<Cue> {
+    let due: Option<Cue> = .None
+    if now.recording && now.started_at is .Some(at) && at >= c.since && now.started_at != c.started_at {
+        c.started_at = now.started_at
+        due = .Some(.Start)
+    }
+    if now.completed_at is .Some(at) && at >= c.since && now.completed_at != c.completed_at {
+        c.completed_at = now.completed_at
+        due = .Some(.Complete)
+    }
+    due
+}

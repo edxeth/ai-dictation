@@ -1,0 +1,295 @@
+namespace lad.gui
+
+/// What the window needs to know before it opens.
+pub struct Settings {
+    pub bridge_url: str
+    /// Shown instead of the generated bridge command when set.
+    pub command: Option<str> = .None
+    /// An accelerator such as `Control+Alt+R`, only for display: the desktop owns the key binding.
+    pub hotkey: str
+}
+
+/// Work that runs beside the window, so that the window never waits for it.
+@derive(Eq, Show)
+pub enum Job {
+    Start
+    Stop
+    /// From the tray or another caller outside the window.
+    Toggle
+    Clear
+    SwitchModel
+    Copy { id: str, text: str }
+}
+
+@derive(Eq)
+pub enum Event {
+    /// The bridge pushed its state. `saved` is the model in the state file.
+    Seen { session: Session, saved: lad.core.Backend }
+    Lost { reason: str, saved: lad.core.Backend }
+    Done { job: Job, error: Option<str> }
+    /// Start or stop a recording from outside the window.
+    Toggle
+    Show
+    Hide
+    Quit
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// Events wait in the queue.
+    Wake
+    ToggleRecording
+    SwitchModel
+    AskClear
+    CancelClear
+    ConfirmClear
+    ShowMore
+    Copy { id: str }
+    CopyExpired { serial: u64 }
+    FlipDetails
+    FlipLogs
+}
+
+const PAGE: u64 = 10
+
+@derive(Eq, Show)
+priv struct Copied { id: str, serial: u64 }
+
+pub struct State {
+    pub settings: Settings
+    pub session: Session = Session {}
+    pub saved: lad.core.Backend = lad.core.DEFAULT_BACKEND
+    /// The first answer about the bridge arrived.
+    pub known: bool = false
+    pub visible: bool = true
+    pub confirming: bool = false
+    pub details_open: bool = false
+    pub logs_open: bool = false
+    pub shown: u64 = PAGE
+    /// The failure of the last action, until the bridge reports a new state.
+    pub failure: Option<str> = .None
+    pub glyphs: Glyphs = Glyphs {}
+    /// A text came that `glyphs` may not know yet.
+    pub new_text: bool = false
+    priv pending: Option<Job> = .None
+    priv toggling: bool = false
+    priv lost_while_switching: Option<str> = .None
+    priv copied: Vec<Copied> = []
+    priv copies: u64 = 0
+}
+
+pub fn State.new(move settings: Settings) -> State { State { settings: move settings } }
+
+pub fn State.connected(s: State) -> bool { !(s.session.phase is .Offline) }
+
+/// The model that the window names as current.
+pub fn State.running(s: State) -> lad.core.Backend { s.session.running ?? s.saved }
+
+pub fn next_backend(b: lad.core.Backend) -> lad.core.Backend {
+    let all = lad.core.BACKENDS
+    for i in 0..all.len() {
+        if all[i] == b { return all[(i + 1) % all.len()] }
+    }
+    lad.core.DEFAULT_BACKEND
+}
+
+priv fn locked(s: State) -> bool { s.connected() && (s.session.model_loading || s.session.phase is .Starting | .Transcribing) }
+
+pub fn State.can_toggle(s: State) -> bool {
+    if !s.connected() || s.session.model_loading || s.session.phase is .Transcribing { return false }
+    match s.pending {
+        .None => true
+        // The start is still running while the user already wants to cancel or stop it.
+        .Some(.Start) => s.session.phase is .Starting | .Recording
+        .Some(_) => false
+    }
+}
+
+pub fn State.can_switch(s: State) -> bool { s.known && s.pending.is_none() && !locked(s) }
+
+pub fn State.can_clear(s: State) -> bool { !s.session.history.is_empty() && s.pending.is_none() && !locked(s) }
+
+pub fn State.is_copied(s: State, id: str) -> bool {
+    for c in s.copied { if c.id == id { return true } }
+    false
+}
+
+pub fn State.toggle_label(s: State) -> str {
+    if !s.known { return "Connecting…" }
+    if s.session.model_loading { return "Loading model…" }
+    match s.session.phase {
+        .Offline => "Bridge offline"
+        .Starting => "Cancel loading"
+        .Recording => "Stop recording"
+        .Transcribing => "Transcribing…"
+        .Error => "Try again"
+        .Idle | .Stopped => if s.session.model_loaded { "Start recording" } else { "Load + record" }
+    }
+}
+
+pub fn State.status(s: State) -> str {
+    if !s.known { return "Waiting for bridge status…" }
+    if s.session.model_loading { return "Bridge is warming the model. Recording will unlock automatically when ready." }
+    match s.session.phase {
+        .Offline => "Start the bridge command below, then use the button or your configured hotkey."
+        .Starting => "Preparing to record…"
+        .Recording => "Recording in progress since ${s.session.started}."
+        .Transcribing => "Audio captured. Waiting for transcript…"
+        .Error => "Bridge reachable but the backend reported an error."
+        .Idle | .Stopped => {
+            let running = s.running()
+            if running != s.saved {
+                "Bridge is using ${running.label()}. Restart the bridge to switch to ${s.saved.label()}."
+            } else if s.session.model_loaded {
+                "Model ready. Press the button or your configured hotkey to begin."
+            } else if running is .Willow {
+                "Ready. The first recording connects securely to Willow Voice."
+            } else {
+                "Ready. First recording will load the model; after that it stays warm. You can also use your configured hotkey."
+            }
+        }
+    }
+}
+
+/// The title and the message of the panel that covers the window while the bridge is busy.
+pub fn State.overlay(s: State) -> Option<(str, str)> {
+    if s.session.model_loading {
+        return .Some(("Loading model…", "The bridge is warming the model in the background. Recording will unlock automatically when it is ready."))
+    }
+    match s.session.phase {
+        .Starting => .Some(("Preparing to record…", "Recording is being prepared. Please wait a moment."))
+        .Transcribing => .Some(("Transcribing…", "Audio has been captured. Please wait while the active model generates the transcript."))
+        _ => .None
+    }
+}
+
+pub fn State.log_text(s: State) -> str {
+    let lines: Vec<str> = []
+    if s.failure is .Some(text) { lines.push(text.clone()) }
+    if s.session.error is .Some(text) { lines.push(text.clone()) }
+    for line in s.session.log { lines.push(line.clone()) }
+    if lines.is_empty() { "No bridge errors." } else { std.text.join(lines, "\n") }
+}
+
+pub fn State.command(s: State) -> str {
+    if s.settings.command is .Some(text) { return text.clone() }
+    let at = Endpoint.parse(s.settings.bridge_url)
+    "local-ai-dictation bridge --host ${at.host} --port ${at.port} --backend ${s.saved.id()}"
+}
+
+/// Looks up the fonts for new text. Returns whether the window must draw again.
+fn State.prepare_text(mut s: State, mut w: ui.Window) -> bool needs { ui.WindowHost, Native } {
+    s.new_text = false
+    let news = s.glyphs.prepare(mut w, s.log_text())
+    for item in s.session.history {
+        if s.glyphs.prepare(mut w, item.caption) { news = true }
+        if s.glyphs.prepare(mut w, item.text) { news = true }
+    }
+    news
+}
+
+/// What the tray icon tells about the bridge. It has no word for a start, so that stays "Ready", and
+/// none for a lost bridge, which asks for attention like a failed dictation.
+pub fn State.tray_status(s: State) -> lad.tray.Status {
+    match s.session.phase {
+        .Recording => .Recording
+        .Transcribing => .Transcribing
+        .Error => .Error
+        .Offline => if s.known { .Error } else { .Idle }
+        .Idle | .Stopped | .Starting => .Idle
+    }
+}
+
+/// Handles what the user did in the window. `run` starts a job beside it.
+pub fn State.act(mut s: State, move msg: Msg, run: (move Job) -> ()) {
+    match move msg {
+        .ToggleRecording => {
+            if s.confirming || !s.can_toggle() { return }
+            begin(mut s, if s.session.phase is .Starting | .Recording { .Stop } else { .Start }, run)
+        }
+        .SwitchModel => if s.can_switch() { begin(mut s, .SwitchModel, run) }
+        .AskClear => if s.can_clear() { s.confirming = true }
+        .CancelClear => s.confirming = false
+        .ConfirmClear => {
+            s.confirming = false
+            s.shown = PAGE
+            if s.can_clear() { begin(mut s, .Clear, run) }
+        }
+        .ShowMore => s.shown += PAGE
+        .Copy { id } => {
+            for item in s.session.history {
+                if item.id == id { run(.Copy { id: item.id.clone(), text: item.text.clone() }) }
+            }
+        }
+        .CopyExpired { serial } => s.copied.retain { c => c.serial != serial }
+        .FlipDetails => s.details_open = !s.details_open
+        .FlipLogs => s.logs_open = !s.logs_open
+        .Wake => {}
+    }
+}
+
+priv fn begin(mut s: State, move job: Job, run: (move Job) -> ()) {
+    s.failure = .None
+    s.pending = .Some(job.clone())
+    run(move job)
+}
+
+/// Asks for a recording to start or stop from outside the window. Does nothing while such a request
+/// still runs.
+pub fn State.toggle_from_outside(mut s: State, run: (move Job) -> ()) {
+    if s.toggling { return }
+    s.toggling = true
+    run(.Toggle)
+}
+
+/// Takes one event. Returns the serial of a new copy mark, which the caller lets expire.
+pub fn State.observe(mut s: State, move event: Event) -> Option<u64> {
+    match move event {
+        .Seen { session, saved } => {
+            if session != s.session {
+                s.failure = .None
+                s.new_text = true
+            }
+            s.session = move session
+            s.saved = saved
+            s.known = true
+            s.lost_while_switching = .None
+        }
+        .Lost { reason, saved } => {
+            s.saved = saved
+            // The switch restarts the bridge, so losing it is part of the plan.
+            if s.pending is .Some(.SwitchModel) { s.lost_while_switching = .Some(reason) } else { lose(mut s, reason) }
+        }
+        .Done { job, error } => {
+            if job is .Toggle { s.toggling = false }
+            if s.pending is .Some(running) && running == job { s.pending = .None }
+            if s.pending.is_none() && s.lost_while_switching is .Some(reason) {
+                let why = reason.clone()
+                s.lost_while_switching = .None
+                lose(mut s, why)
+            }
+            if error is .Some(text) {
+                // The bridge describes its own errors better than the failed request does.
+                if s.session.error.is_none() {
+                    s.failure = .Some(text.clone())
+                    s.new_text = true
+                }
+            } else if job is .Copy { id, .. } {
+                s.copies += 1
+                s.copied.retain { c => c.id != id }
+                s.copied.push(Copied { id: id.clone(), serial: s.copies })
+                return .Some(s.copies)
+            }
+        }
+        .Show => s.visible = true
+        .Hide => s.visible = false
+        .Toggle | .Quit => {}
+    }
+    .None
+}
+
+priv fn lose(mut s: State, reason: str) {
+    s.new_text = true
+    s.session = Session { error: .Some(reason.clone()) }
+    s.known = true
+}

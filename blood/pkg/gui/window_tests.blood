@@ -1,0 +1,141 @@
+namespace lad.gui
+
+// These run the real drawing and the real event loop in a window without a display. Input arrives
+// as posted events, the way the desktop sends it.
+
+priv linear struct Desk {
+    runner: ui.app.Runner<ui.app.Main, Msg>
+    state: State
+    sent: Vec<Job>
+    jobs: std.sync.Channel<Job>
+    events: std.sync.Channel<Event>
+    bell: Bell
+}
+
+/// Opens a window that shows `n` transcripts.
+priv fn Desk.open(n: u64) -> Desk needs { ui.WindowHost, Native } {
+    let desk = Desk {
+        runner: ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        state: State.new(Settings { bridge_url: "http://127.0.0.1:9001", hotkey: "Control+Alt+R" })
+        sent: []
+        jobs: std.sync.Channel.new<Job>(0)
+        events: std.sync.Channel.new<Event>(0)
+        bell: Bell.open() ?? Bell { heard: -1, rung: -1 }
+    }
+    let history: Vec<Item> = []
+    for i in 0..n { history.push(Item { id: "tx-$i", caption: "4:00:00 PM", text: "Transcript $i" }) }
+    post_event(desk.events, desk.bell, .Seen {
+        session: Session { phase: .Idle, model_loaded: true, running: .Some(.Whisper), history: move history }
+        saved: .Whisper
+    })
+    desk.run()
+    desk
+}
+
+priv fn Desk.close(move d: Desk) needs { ui.WindowHost, Native } {
+    let Desk { runner, state: _, sent: _, jobs, events, bell } = d
+    runner.close()
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move events)
+    bell.close()
+}
+
+/// Lets the window handle what was posted and draw.
+priv fn Desk.run(mut d: Desk) needs { ui.WindowHost, Native } {
+    let bell = d.bell
+    for _ in 0..4 {
+        d.runner.wake_now()
+        let _ = d.runner.next(
+            mut d.state,
+            { s, mut shell =>
+                shell.window_with(ui.app.MAIN, "AI Dictation", window(true, s))
+                shell.fd(bell.heard, .Wake)
+            },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds, d.jobs, d.events, bell) },
+        )
+    }
+    loop {
+        match d.jobs.try_recv() {
+            .Ok(job) => d.sent.push(move job)
+            .Err(_) => return
+        }
+    }
+}
+
+/// Posts one input event and lets the window handle it.
+priv fn Desk.input(mut d: Desk, kind: u32, a: i32, b: i32) needs { ui.WindowHost, Native } {
+    let _ = d.runner.with_window(ui.app.MAIN) { mut w => let _ = w.post_event(kind, 0, a, b) }
+    d.run()
+}
+
+priv fn Desk.click(mut d: Desk, x: i32, y: i32) needs { ui.WindowHost, Native } {
+    d.input(ui.engine.EV_MOVE, x * 16, y * 16)
+    d.input(ui.engine.EV_DOWN, x * 16, y * 16)
+    d.input(ui.engine.EV_UP, x * 16, y * 16)
+}
+
+priv fn Desk.picture(mut d: Desk) -> Vec<u8> needs { ui.WindowHost, Native } {
+    let pixels: Vec<u8> = []
+    let _ = d.runner.with_window(ui.app.MAIN) { mut w =>
+        let size = w.pixel_size()
+        pixels = Vec.filled(size.w.to_u64() * size.h.to_u64() * 4, 0)
+        let _ = w.read_pixels(mut pixels)
+    }
+    pixels
+}
+
+test "the history question takes the keyboard focus to Cancel, and gives it back when it closes" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(3)
+        defer Desk.close(move d)
+        for _ in 0..3 { d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0) }
+        d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_SPACE, 0)
+        assert d.state.confirming
+        d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE, 0)
+        assert !d.state.confirming
+        d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_SPACE, 0)
+        assert d.state.confirming
+        d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_SPACE, 0)
+        assert !d.state.confirming && d.sent.is_empty()
+        // One Tab further than Cancel is Clear.
+        d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_SPACE, 0)
+        d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0)
+        d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_SPACE, 0)
+        assert !d.state.confirming && d.sent == [Job.Clear]
+    }
+}
+
+test "the mouse wheel over the logbook scrolls it, and back to the same picture" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(9)
+        defer Desk.close(move d)
+        d.input(ui.engine.EV_MOVE, 100 * 16, 800 * 16)
+        let before = d.picture()
+        d.input(ui.engine.EV_SCROLL, 0, -96 * 16)
+        for _ in 0..20 { d.run() }
+        assert d.picture() != before
+        d.input(ui.engine.EV_SCROLL, 0, 96 * 16)
+        for _ in 0..20 { d.run() }
+        assert d.picture() == before
+    }
+}
+
+test "a hidden window stays open, follows the bridge, and answers again when it is shown" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(1)
+        defer Desk.close(move d)
+        hide(d.events, d.bell)
+        d.run()
+        assert !d.state.visible && d.runner.is_open(ui.app.MAIN)
+        post_event(d.events, d.bell, .Lost { reason: "gone", saved: .Whisper })
+        d.run()
+        assert !d.state.connected()
+        show(d.events, d.bell)
+        d.run()
+        assert d.state.visible
+        // The line that opens the bridge logs is at the foot of the window.
+        d.click(100, 1030)
+        assert d.state.logs_open
+    }
+}

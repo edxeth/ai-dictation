@@ -1,0 +1,236 @@
+/// Text in any language. Blood UI on Linux draws from one face and one fixed second face, so the
+/// window looks up a font for each other script and a picture for each emoji before it draws them.
+/// Where the system does this itself, the lookups answer "draw it as text" and nothing changes.
+namespace lad.gui
+
+/// The first face for the fonts of other scripts, after those of `look.blood`.
+const FACE_FOUND: u8 = 32
+
+/// The pixels on each side of an emoji picture, about twice its size in points.
+const EMOJI_EDGE: u32 = 36
+/// A window holds 256 pictures. An emoji beyond this number is left blank.
+const MAX_EMOJI: u64 = 240
+
+/// What the lookups found.
+pub struct Glyphs {
+    /// The family of the window's own sans face. While it is empty, everything is drawn as text.
+    priv base: str = ""
+    /// The face of a character, by `glyph_key`. 0 is the face of the text itself.
+    priv faces: Map<u32, u8> = Map.new()
+    /// `.None` for an emoji to draw as text.
+    priv emoji: Map<str, Option<ui.ImageId>> = Map.new()
+    priv registered: Set<u8> = Set.new()
+}
+
+/// A part of a line that is drawn in one go.
+@derive(Copy, Eq, Show)
+priv enum Pen {
+    Face { face: u8 }
+    Picture { image: ui.ImageId }
+    /// Not looked up yet: left blank for the one frame until it is.
+    Blank
+}
+
+@derive(Copy)
+priv struct Run { from: u64, to: u64, pen: Pen }
+
+priv fn is_plain(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 0x80 { return false } }
+    true
+}
+
+/// Japanese (1) and Korean (2) write some shared characters in their own way; 0 is any other text.
+priv fn language(text: str) -> u32 {
+    for c in text.chars() {
+        if c >= 0x3041 && c <= 0x30ff { return 1 }
+        if c >= 0xac00 && c <= 0xd7a3 { return 2 }
+    }
+    0
+}
+
+priv fn glyph_key(c: u32, lang: u32) -> u32 { c | (lang << 24) }
+
+/// Whether a character joins what is before it and so stays in its run.
+priv fn joins(c: u32) -> bool { c == 0x20 || (c >= 0x200b && c <= 0x200f) || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0x300 && c <= 0x36f) }
+
+/// The characters below U+1F000 that are drawn as emoji without being asked to.
+const SMALL_EMOJI: [(u32, u32); 37] = [
+    (0x231a, 0x231b), (0x23e9, 0x23ec), (0x23f0, 0x23f0), (0x23f3, 0x23f3), (0x25fd, 0x25fe), (0x2614, 0x2615),
+    (0x2648, 0x2653), (0x267f, 0x267f), (0x2693, 0x2693), (0x26a1, 0x26a1), (0x26aa, 0x26ab), (0x26bd, 0x26be),
+    (0x26c4, 0x26c5), (0x26ce, 0x26ce), (0x26d4, 0x26d4), (0x26ea, 0x26ea), (0x26f2, 0x26f3), (0x26f5, 0x26f5),
+    (0x26fa, 0x26fa), (0x26fd, 0x26fd), (0x2705, 0x2705), (0x270a, 0x270b), (0x2728, 0x2728), (0x274c, 0x274c),
+    (0x274e, 0x274e), (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797), (0x27b0, 0x27b0), (0x27bf, 0x27bf),
+    (0x2b1b, 0x2b1c), (0x2b50, 0x2b50), (0x2b55, 0x2b55), (0x1f000, 0x1f0ff), (0x1f18e, 0x1f19a), (0x1f1e6, 0x1f1ff),
+    (0x1f200, 0x1faff),
+]
+
+/// Whether a grapheme cluster is an emoji.
+priv fn is_emoji(cluster: str) -> bool {
+    let first = true
+    for c in cluster.chars() {
+        if c == 0xfe0f { return true }
+        if first {
+            for range in SMALL_EMOJI { if c >= range.0 && c <= range.1 { return true } }
+        }
+        first = false
+    }
+    false
+}
+
+/// Looks up what `text` needs. Returns whether anything new was found.
+fn Glyphs.prepare(mut g: Glyphs, mut w: ui.Window, text: str) -> bool needs { ui.WindowHost, Native } {
+    if is_plain(text) { return false }
+    let news = false
+    let lang = language(text)
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.cluster_at(text, at).end
+        let cluster = text[at..end]
+        at = end
+        if is_emoji(cluster) {
+            if g.emoji.contains(cluster) { continue }
+            news = true
+            let picture: Option<ui.ImageId> = .Some(ui.ImageId.none())
+            if g.emoji.len() < MAX_EMOJI {
+                let pixels: Vec<u8> = Vec.filled((EMOJI_EDGE * EMOJI_EDGE * 4).to_u64(), 0)
+                picture = if Native.emoji(cluster, EMOJI_EDGE, mut pixels) == 0 { .None } else {
+                    .Some(w.upload_image(pixels, EMOJI_EDGE.to_u64(), EMOJI_EDGE.to_u64()))
+                }
+            }
+            g.emoji.insert(cluster.clone(), picture)
+            continue
+        }
+        for c in cluster.chars() {
+            if c < 0x80 || g.faces.contains(glyph_key(c, lang)) { continue }
+            news = true
+            g.faces.insert(glyph_key(c, lang), g.find_face(mut w, c, lang))
+        }
+    }
+    news
+}
+
+priv fn Glyphs.find_face(mut g: Glyphs, mut w: ui.Window, c: u32, lang: u32) -> u8 needs { ui.WindowHost, Native } {
+    let name: [u8; 256] = [0; 256]
+    let number = Native.face_for(g.base, c, lang, mut name)
+    if number == 0 { return 0 }
+    let face = FACE_FOUND + number.to_u8()
+    if g.registered.contains(face) { return face }
+    let family = std.text.from_utf8_lossy(name[0..std.bytes.find_byte_opt(name, 0) ?? name.len()])
+    if !w.font(face, family, 0) { return 0 }
+    let _ = g.registered.insert(face)
+    face
+}
+
+/// Splits a line at each change of font.
+priv fn Glyphs.runs(g: Glyphs, text: str, lang: u32) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let missing = if g.base.is_empty() { Pen.Face { face: 0 } } else { Pen.Blank }
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.cluster_at(text, at).end
+        let cluster = text[at..end]
+        let pen = if is_emoji(cluster) {
+            match g.emoji.lookup(cluster) {
+                .None => missing
+                .Some(.None) => Pen.Face { face: 0 }
+                .Some(.Some(image)) => Pen.Picture { image }
+            }
+        } else {
+            let c = std.text.decode_char(text, at).c
+            if c < 0x80 { Pen.Face { face: 0 } } else if g.faces.lookup(glyph_key(c, lang)) is .Some(face) { Pen.Face { face } } else { missing }
+        }
+        let last = runs.len()
+        if last > 0 && (runs[last - 1].pen is .Face { .. }) && (runs[last - 1].pen == pen || joins(std.text.decode_char(text, at).c)) {
+            runs[last - 1].to = end
+        } else {
+            runs.push(Run { from: at, to: end, pen })
+        }
+        at = end
+    }
+    runs
+}
+
+priv fn pen_width<Msg>(mut v: ui.View<Msg>, text: str, pen: Pen, f: ui.Font) -> f32 {
+    match pen {
+        .Face { face } => v.measure_text(text, if face == 0 { f } else { ui.Font { face, ..f } })
+        .Picture { .. } | .Blank => 1.3 * f.size_pt
+    }
+}
+
+/// The width of one line of text in any language.
+fn Glyphs.measure<Msg>(g: Glyphs, mut v: ui.View<Msg>, text: str, lang: u32, f: ui.Font) -> f32 {
+    if is_plain(text) { return v.measure_text(text, f) }
+    let width: f32 = 0.0
+    for run in g.runs(text, lang) { width += pen_width(mut v, text[run.from..run.to], run.pen, f) }
+    width
+}
+
+/// Whether a line may break before and after a character without a space, as in Chinese and Japanese.
+priv fn is_wide(c: u32) -> bool { (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xff60) || (c >= 0x20000 && c <= 0x3ffff) }
+
+/// Whether a character must not start a line.
+priv fn ends_phrase(c: u32) -> bool {
+    match c {
+        0x3001 | 0x3002 | 0x3005 | 0x3009 | 0x300b | 0x300d | 0x300f | 0x3011 | 0x30fc | 0xff01 | 0xff09 | 0xff0c | 0xff0e | 0xff1a | 0xff1b | 0xff1f => true
+        _ => false
+    }
+}
+
+/// The parts of a word between which a line may break.
+priv fn pieces(word: str) -> Vec<str> {
+    if is_plain(word) { return [word.clone()] }
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let after_wide = false
+    while at < word.len() {
+        let c = std.text.decode_char(word, at).c
+        let wide = is_wide(c)
+        if at > from && (wide || after_wide) && !ends_phrase(c) {
+            out.push(word[from..at].clone())
+            from = at
+        }
+        after_wide = wide
+        at = std.text.cluster_at(word, at).end
+    }
+    out.push(word[from..].clone())
+    out
+}
+
+/// A paragraph in any language, `width` points wide.
+fn speech<Msg>(mut v: ui.View<Msg>, g: Glyphs, key: str, text: str, f: ui.Font, width: f32, color: ui.Color) {
+    if is_plain(text) {
+        prose(mut v, key, text, f, width, color)
+        return
+    }
+    let lang = language(text)
+    let lines = g.lines(mut v, text, f, width)
+    let pitch = f.line_height
+    let edge = 1.2 * f.size_pt
+    v.stack(key, ui.Box.fixed(width, pitch * lines.len().to_f32())) { mut v =>
+        // A group takes no more painted text once it has a child, so the pictures come last.
+        let pictures: Vec<(ui.ImageId, f32, f32)> = []
+        for i in 0..lines.len() {
+            let y = pitch * i.to_f32()
+            let x: f32 = 0.0
+            for run in g.runs(lines[i], lang) {
+                let part = lines[i][run.from..run.to]
+                let w = pen_width(mut v, part, run.pen, f)
+                match run.pen {
+                    .Face { face } => {
+                        let own = if face == 0 { f } else { ui.Font { face, ..f } }
+                        let _ = v.paint_text(part, ui.PaintText { at: ui.Rect.new(x, y, w + 2.0, pitch), color, font: own })
+                    }
+                    .Picture { image } => pictures.push((image, x + 0.05 * f.size_pt, y + (pitch - edge) / 2.0))
+                    .Blank => {}
+                }
+                x += w
+            }
+        }
+        for i in 0..pictures.len() {
+            let (image, left, top) = pictures[i]
+            v.col_ix(i, ui.Box { w: .Hug, pad: ui.Insets { left, top } }) { mut v => v.image("picture", ui.Size { w: edge, h: edge }, image) }
+        }
+        v.describe(0, text)
+    }
+}

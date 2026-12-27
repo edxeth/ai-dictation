@@ -1,0 +1,113 @@
+/// Renders the window in each of its states to PNG files, without a display:
+/// `blood run lad.gui.shots.main -- FOLDER`.
+namespace lad.gui.shots
+
+priv fn item(id: str, caption: str, text: str) -> lad.gui.Item {
+    lad.gui.Item { id: id.clone(), caption: caption.clone(), text: text.clone() }
+}
+
+priv fn logbook() -> Vec<lad.gui.Item> {
+    let items: Vec<lad.gui.Item> = []
+    for i in 0..9 { items.push(item("old-$i", "4:0$i:00 PM · cuda", "Earlier transcript number $i.")) }
+    items.push(lad.gui.Item { cancelled: true, ..item("tx-1", "4:33:02 PM", "") })
+    items.push(lad.gui.Item { flag: .Some("Cut off, end may be missing"), ..item("tx-2", "4:35:10 PM · e2e", "Please move the review to Thursday, and tell the others that the draft is in the shared folder. I will add the numbers from the last run tonight.") })
+    items.push(item("tx-3", "4:36:41 PM · e2e", "Automated bridge transcript."))
+    items
+}
+
+/// Text that fits badly: no spaces, other scripts, many lines.
+priv fn worst() -> Vec<lad.gui.Item> {
+    let long: Vec<str> = []
+    for i in 0..90 { long.push("Line $i of a long dictation that nobody interrupted.") }
+    [
+        item("w-1", "4:10:00 PM · cuda", std.text.join(long, "\n")),
+        item("w-2", "4:20:00 PM · cuda", "Donaudampfschifffahrtselektrizitätenhauptbetriebswerkbauunterbeamtengesellschaft@example-of-a-very-long-domain-name.invalid"),
+        item("w-3", "4:30:00 PM · a device name that is far too long for this line", "Žluťoučký kůň, быстрая лиса, 素早い狐, 🎙️ ok"),
+    ]
+}
+
+/// Scripts that need a font of their own, and emoji of several characters.
+priv fn languages() -> Vec<lad.gui.Item> {
+    [
+        item("l-1", "4:10:00 PM · cuda", "नमस्ते दुनिया। สวัสดีชาวโลก שלום עולם"),
+        item("l-2", "4:11:00 PM · cuda", "مرحبا بالعالم، هذا نص قصير."),
+        item("l-3", "4:12:00 PM · cuda", "한국어 문장도 잘 보입니다. 내일 오후 세 시에 회의가 있습니다."),
+        item("l-4", "4:13:00 PM · cuda", "请把会议改到星期四，并告诉其他人草稿在共享文件夹里。今晚我会加上最后一次运行的数字。"),
+        item("l-5", "4:14:00 PM · cuda", "レビューを木曜日に移動して、「下書きは共有フォルダーにあります」と皆に伝えてください。AI Dictation は今日も元気です 🎉。"),
+        item("l-6", "4:15:00 PM · cuda", "Ship it 🚀 then rest ☕ 👩‍💻 👍🏽 🇯🇵 ❤️ 1️⃣ and the text goes on after the pictures, over the end of the line 😀😀😀😀😀 done."),
+    ]
+}
+
+priv fn seen(move session: lad.gui.Session) -> lad.gui.State {
+    let s = lad.gui.State.new(lad.gui.Settings { bridge_url: "http://127.0.0.1:8765", hotkey: "Control+Alt+R" })
+    let _ = s.observe(.Seen { session: move session, saved: .Whisper })
+    s
+}
+
+priv fn at(phase: lad.gui.Phase) -> lad.gui.Session {
+    lad.gui.Session { phase, model_loaded: true, running: .Some(.Whisper), started: "4:37:05 PM", history: logbook() }
+}
+
+priv fn shoot(folder: str, name: str, move state: lad.gui.State, w: f32 = 540.0, h: f32 = 1080.0) -> bool needs { ui.WindowHost, lad.gui.Native } {
+    let runner = ui.app.Runner.open_headless<ui.app.Main, lad.gui.Msg>()
+    defer runner.close()
+    let taken = false
+    for turn in 0..4 {
+        runner.wake_now()
+        let _ = runner.next(
+            mut state,
+            { _, mut shell => shell.window(ui.app.MAIN, "AI Dictation", w, h) },
+            { _, s, mut v => lad.gui.draw(s, mut v) },
+            { mut _s, move _msg, mut _cmds => {} },
+        )
+        let _ = runner.with_window(ui.app.MAIN) { mut window =>
+            if turn == 0 {
+                lad.gui.register_fonts(mut window, mut state.glyphs)
+                let _ = state.prepare_text(mut window)
+            }
+            if turn == 3 { taken = window.screenshot("$folder/$name.png") }
+        }
+        runner.invalidate_all()
+    }
+    taken
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, lad.gui.Native } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("shots: name the folder for the pictures")
+            return 2
+        }
+        let to = args[0]
+        let new = lad.gui.State.new(lad.gui.Settings { bridge_url: "http://127.0.0.1:8765", hotkey: "Control+Alt+R" })
+        let ok = shoot(to, "connecting", move new)
+        ok = shoot(to, "idle", seen(lad.gui.Session { history: [], ..at(.Idle) })) && ok
+        ok = shoot(to, "loading", seen(lad.gui.Session { model_loading: true, model_loaded: false, ..at(.Idle) })) && ok
+        ok = shoot(to, "starting", seen(at(.Starting))) && ok
+        ok = shoot(to, "recording", seen(at(.Recording))) && ok
+        ok = shoot(to, "transcribing", seen(at(.Transcribing))) && ok
+        ok = shoot(to, "history", seen(at(.Idle))) && ok
+        let failed = seen(lad.gui.Session { error: .Some("CUDA out of memory"), log: ["loading whisper large-v3", "RuntimeError: CUDA out of memory"], ..at(.Error) })
+        failed.logs_open = true
+        ok = shoot(to, "error", move failed) && ok
+        let offline = lad.gui.State.new(lad.gui.Settings { bridge_url: "http://127.0.0.1:8765", hotkey: "Control+Alt+R" })
+        let _ = offline.observe(.Lost { reason: "Cannot reach the bridge at 127.0.0.1:8765: ConnectionRefused", saved: .Whisper })
+        offline.details_open = true
+        ok = shoot(to, "offline", move offline) && ok
+        let asking = seen(at(.Idle))
+        asking.confirming = true
+        ok = shoot(to, "clear-dialog", move asking) && ok
+        ok = shoot(to, "worst-case", seen(lad.gui.Session { history: worst(), ..at(.Idle) })) && ok
+        ok = shoot(to, "languages", seen(lad.gui.Session { history: languages(), ..at(.Idle) }), 540.0, 1500.0) && ok
+        ok = shoot(to, "long-transcript", seen(lad.gui.Session { history: [worst()[0].clone()], ..at(.Idle) }), 540.0, 3000.0) && ok
+        ok = shoot(to, "narrow", seen(at(.Idle)), 400.0, 1080.0) && ok
+        ok = shoot(to, "short", seen(at(.Idle)), 540.0, 740.0) && ok
+        ok = shoot(to, "wide", seen(at(.Idle)), 1000.0, 1080.0) && ok
+        ok = shoot(to, "very-wide", seen(at(.Idle)), 1600.0, 1080.0) && ok
+        if ok { 0 } else {
+            std.sys.Stdio.eprintln("shots: a picture could not be written to $to")
+            1
+        }
+    }
+}

@@ -1,0 +1,247 @@
+/// The colors, faces and painted surfaces of the window (index.css of the Electrobun app).
+namespace lad.gui
+
+const TEXT: u32 = 0xf4ead8
+const MUTED: u32 = 0xc1ac89
+const FAINT: u32 = 0x8d785c
+const ACCENT: u32 = 0xd6a862
+const ACCENT_STRONG: u32 = 0xf5c57d
+const ACCENT_HOT: u32 = 0xff7a4d
+const ACCENT_COOL: u32 = 0x7ac8c3
+const DANGER: u32 = 0xff8e78
+const SUCCESS: u32 = 0xa7d58c
+const WARM_WHITE: u32 = 0xfff4e5
+const WHITE: u32 = 0xffffff
+
+fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+/// A see-through color as a browser shows it on the dark surfaces here. A browser mixes encoded
+/// values, but the window mixes light, which makes the same alpha far brighter.
+fn tint(rgb: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(rgb, even_alpha(rgb, alpha)) }
+
+/// A see-through dark color, for which the two ways of mixing hardly differ.
+fn shade(rgb: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(rgb, alpha) }
+
+/// The encoded value of the surfaces that the light colors lie on.
+const GROUND: f32 = 0.07
+
+priv fn light(encoded: f32) -> f32 { std.f32.pow((encoded + 0.055) / 1.055, 2.4) }
+
+/// The opacity in light that looks like the opacity `alpha` of CSS, for the brightest channel.
+fn even_alpha(rgb: u32, alpha: f32) -> f32 {
+    let top = std.num.max(rgb >> 16, std.num.max((rgb >> 8) & 0xff, rgb & 0xff)).to_f32() / 255.0
+    (light(GROUND + (top - GROUND) * alpha) - light(GROUND)) / (light(top) - light(GROUND))
+}
+
+const FACE_SERIF: u8 = 16
+const FACE_MONO: u8 = 17
+const FACE_SANS: u8 = 18
+const FACE_SANS_BOLD: u8 = 19
+const FACE_SANS_ITALIC: u8 = 20
+
+/// The families for each face, best first: the names of index.css, then what its generic family
+/// means on Linux and macOS.
+const SERIF: [str; 8] = ["Baskerville Old Face", "Palatino Linotype", "Book Antiqua", "Georgia", "Noto Serif", "Liberation Serif", "DejaVu Serif", "Times New Roman"]
+const MONO: [str; 7] = ["Consolas", "SFMono-Regular", "SF Mono", "Liberation Mono", "Menlo", "DejaVu Sans Mono", "Noto Sans Mono"]
+const SANS: [str; 7] = ["Bahnschrift", "Aptos", "Segoe UI Variable Text", "Segoe UI", "Noto Sans", "Liberation Sans", "Helvetica Neue"]
+const SANS_ITALIC: [str; 5] = ["Aptos-Italic", "SegoeUI-Italic", "NotoSans-Italic", "LiberationSans-Italic", "HelveticaNeue-Italic"]
+
+fn register_fonts(mut w: ui.Window, mut g: Glyphs) needs { ui.WindowHost } {
+    let _ = register(mut w, FACE_SERIF, SERIF, 0)
+    let _ = register(mut w, FACE_MONO, MONO, 0)
+    g.base = register(mut w, FACE_SANS, SANS, 0)
+    let _ = register(mut w, FACE_SANS_BOLD, SANS, 3)
+    let _ = register(mut w, FACE_SANS_ITALIC, SANS_ITALIC, 0)
+}
+
+priv fn register(mut w: ui.Window, face: u8, families: [str], weight: u8) -> str needs { ui.WindowHost } {
+    for family in families { if w.font(face, family, weight) { return family.clone() } }
+    // The renderer then draws the face with its regular sans.
+    "sans-serif"
+}
+
+/// Text with the line height of CSS, which adds half the extra room above each line.
+fn font(px: f32, face: u8, line: f32) -> ui.Font {
+    ui.Font { line_height: px * line, trim_line_height: false, ..ui.Font.sized(px, face) }
+}
+
+fn text_style<Msg>(mut v: ui.View<Msg>, f: ui.Font, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: f, color: .Some(color) })
+}
+
+/// The width of one line with `spacing` points after each letter.
+fn tracked_width<Msg>(mut v: ui.View<Msg>, text: str, f: ui.Font, spacing: f32) -> f32 {
+    let width: f32 = 0.0
+    for c in text.chars() { width += v.measure_text(letter(c), f) + spacing }
+    width
+}
+
+priv fn letter(c: u32) -> str {
+    let out = ""
+    std.text.push_char(mut out, std.text.Char(c))
+    out
+}
+
+/// One line of letter-spaced text. The Linux renderer ignores `Font.letter_spacing`, so each letter
+/// is placed on its own.
+fn tracked<Msg>(mut v: ui.View<Msg>, key: str, text: str, f: ui.Font, spacing: f32, color: ui.Color) {
+    let width = tracked_width(mut v, text, f, spacing)
+    let height = f.line_height
+    // The renderer cuts letters at their box, so a tight line gets a taller box around the same middle.
+    let tall = std.num.max<f32>(height, 1.5 * f.size_pt)
+    let roomy = ui.Font { line_height: tall, ..f }
+    v.stack(key, ui.Box.fixed(width, height)) { mut v =>
+        let x: f32 = 0.0
+        for c in text.chars() {
+            let one = letter(c)
+            let w = v.measure_text(one, f)
+            let _ = v.paint_text(one, ui.PaintText { at: ui.Rect.new(x, (height - tall) / 2.0, w + 1.0, tall), color, font: roomy })
+            x += w + spacing
+        }
+        v.describe(0, text)
+    }
+}
+
+priv fn tri<Msg>(mut v: ui.View<Msg>, a: (f32, f32), b: (f32, f32), c: (f32, f32), ink_a: ui.Color, ink_b: ui.Color, ink_c: ui.Color) {
+    v.tri(ui.engine.tri_inst(a.0, a.1, b.0, b.1, c.0, c.1, ink_a, ink_b, ink_c, 1.0, ui.engine.NO_CLIP, 0))
+}
+
+/// A vertical blend over a box.
+priv fn fall<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, top: ui.Color, bottom: ui.Color) {
+    tri(mut v, (x, y), (x + w, y), (x, y + h), top, top, bottom)
+    tri(mut v, (x + w, y), (x + w, y + h), (x, y + h), top, bottom, bottom)
+}
+
+/// The light on a surface: a white wash over the upper part, and with `hot` a warm corner. `h` may be
+/// an estimate, because it only places the faint ends of the blends.
+fn sheen<Msg>(mut v: ui.View<Msg>, w: f32, h: f32, white: f32, reach: f32, hot: f32, hot_reach: f32) {
+    if hot > 0.0 {
+        let far = hot_reach * (w + h)
+        let none = tint(ACCENT_HOT, 0.0)
+        tri(mut v, (0.0, 0.0), (far, 0.0), (0.0, far), tint(ACCENT_HOT, hot), none, none)
+    }
+    fall(mut v, 0.0, 0.0, w, h * reach, tint(WHITE, white), tint(WHITE, 0.0))
+}
+
+/// The thin light along the top edge of a card.
+fn top_light<Msg>(mut v: ui.View<Msg>, w: f32) {
+    let none = tint(WARM_WHITE, 0.0)
+    let full = tint(WARM_WHITE, 0.18)
+    let left: f32 = 18.0
+    let middle = w / 2.0
+    let right = w - 18.0
+    tri(mut v, (left, 0.0), (middle, 0.0), (middle, 1.0), none, full, full)
+    tri(mut v, (left, 0.0), (middle, 1.0), (left, 1.0), none, full, none)
+    tri(mut v, (middle, 0.0), (right, 0.0), (right, 1.0), full, none, none)
+    tri(mut v, (middle, 0.0), (right, 1.0), (middle, 1.0), full, none, full)
+}
+
+const TURN: f32 = 6.2831855
+
+/// A round light that fades out at `radius`.
+priv fn spot<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, radius: f32, color: ui.Color) {
+    let steps: u64 = 40
+    let none = color.with_alpha(0.0)
+    for i in 0..steps {
+        let a = TURN * i.to_f32() / steps.to_f32()
+        let b = TURN * (i + 1).to_f32() / steps.to_f32()
+        tri(mut v, (x, y), (x + radius * std.f32.cos(a), y + radius * std.f32.sin(a)), (x + radius * std.f32.cos(b), y + radius * std.f32.sin(b)), color, none, none)
+    }
+}
+
+/// The background of the window: a dark slope at 160 degrees with a hot and a golden light.
+fn backdrop<Msg>(mut v: ui.View<Msg>, w: f32, h: f32) {
+    let (first, second, third) = (ink(0x060504), ink(0x100b07), ink(0x080604))
+    // Along the slope, one step right counts sin(160°) and one step down -cos(160°).
+    let across: f32 = 0.3420201
+    let down: f32 = 0.9396926
+    let length = w * across + h * down
+    let left = 0.44 * length / down
+    let right = (0.44 * length - w * across) / down
+    let top_right = first.mix_srgb(second, w * across / (0.44 * length))
+    let bottom_left = second.mix_srgb(third, (h * down / length - 0.44) / 0.56)
+    tri(mut v, (0.0, 0.0), (w, 0.0), (w, right), first, top_right, second)
+    tri(mut v, (0.0, 0.0), (w, right), (0.0, left), first, second, second)
+    tri(mut v, (0.0, left), (w, right), (w, h), second, second, third)
+    tri(mut v, (0.0, left), (w, h), (0.0, h), second, third, bottom_left)
+    spot(mut v, 0.82 * w, 0.12 * h, 0.24 * std.f32.sqrt(0.82 * w * 0.82 * w + 0.88 * h * 0.88 * h), tint(0xd6a862, 0.16))
+    spot(mut v, 0.0, 0.0, 0.3 * std.f32.sqrt(w * w + h * h), tint(ACCENT_HOT, 0.16))
+}
+
+/// A colored CSS shadow behind a box of the enclosing group. The shadows of `ui.Style` are black.
+fn glow<Msg>(mut v: ui.View<Msg>, at: ui.Rect, radius: f32, blur: f32, rgb: u32, alpha: f32) {
+    let steps: u64 = 24
+    let reached: f32 = 0.0
+    for i in 0..steps {
+        // From the widest ring inwards. Each ring adds what the smooth edge of a CSS blur gains there.
+        let t = (i.to_f32() + 0.5) / steps.to_f32()
+        let spread = (1.0 - 2.0 * t) * blur
+        let goal = even_alpha(rgb, alpha * t * t * (3.0 - 2.0 * t))
+        let r = std.num.max<f32>(radius + spread, 0.0)
+        let _ = v.paint_rect(ui.PaintRect { at: at.inset(-spread), fill: ui.Color.from_rgb(rgb, (goal - reached) / (1.0 - reached)), radius: r })
+        reached = goal
+    }
+}
+
+/// Breaks `text` into lines of at most `width` points, at spaces where it can. The Linux renderer
+/// ignores `Font.line_height` and ends a text after 64 lines, so the window breaks and places lines
+/// itself.
+fn lines_of<Msg>(mut v: ui.View<Msg>, text: str, f: ui.Font, width: f32) -> Vec<str> { Glyphs {}.lines(mut v, text, f, width) }
+
+/// `lines_of` for text in any language, measured with the fonts that `g` found.
+fn Glyphs.lines<Msg>(g: Glyphs, mut v: ui.View<Msg>, text: str, f: ui.Font, width: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let lang = language(text)
+    let space = v.measure_text(" ", f)
+    for part in text.split("\n") {
+        let line = ""
+        let used: f32 = 0.0
+        for word in part.split(" ") {
+            let gap = space
+            for piece in pieces(word) {
+                let w = g.measure(mut v, piece, lang, f)
+                if !line.is_empty() && used + gap + w > width {
+                    out.push(std.mem.take(mut line))
+                    used = 0.0
+                }
+                if !line.is_empty() && gap > 0.0 {
+                    line.push(" ")
+                    used += gap
+                }
+                gap = 0.0
+                if w <= width {
+                    line.push(piece)
+                    used += w
+                    continue
+                }
+                let at: u64 = 0
+                while at < piece.len() {
+                    let end = std.text.cluster_at(piece, at).end
+                    let one = piece[at..end]
+                    let step = g.measure(mut v, one, lang, f)
+                    if used + step > width {
+                        out.push(std.mem.take(mut line))
+                        used = 0.0
+                    }
+                    line.push(one)
+                    used += step
+                    at = end
+                }
+            }
+        }
+        out.push(move line)
+    }
+    out
+}
+
+/// A paragraph, `width` points wide.
+fn prose<Msg>(mut v: ui.View<Msg>, key: str, text: str, f: ui.Font, width: f32, color: ui.Color) {
+    let lines = lines_of(mut v, text, f, width)
+    let pitch = f.line_height
+    v.stack(key, ui.Box.fixed(width, pitch * lines.len().to_f32())) { mut v =>
+        for i in 0..lines.len() {
+            let _ = v.paint_text(lines[i], ui.PaintText { at: ui.Rect.new(0.0, pitch * i.to_f32(), width, pitch), color, font: f })
+        }
+        v.describe(0, text)
+    }
+}

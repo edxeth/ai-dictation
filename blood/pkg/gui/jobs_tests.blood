@@ -1,0 +1,84 @@
+namespace lad.gui
+
+/// Makes a fake `local-ai-dictation` that runs `script`, the only one that the search can find.
+priv fn install(folder: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let path = std.path.OsPath.from_str(std.path.join(folder, "local-ai-dictation"))
+    let file = std.sys.Fs.open_mode_os(path, .CreateNew, 0x1ed)? // 0755
+    defer std.sys.Fs.close(move file)?
+    std.sys.Fs.write_all(file, "#!/bin/sh\n$script\n")?
+}
+
+// The expected arguments are those of desktop/electrobun/src/bun/backend-command.ts.
+const SWITCH: str = "backend toggle --restart-bridge --host localhost --port 9001"
+
+test "the model switch runs the command on PATH, and the one in ~/.local/bin before it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lad-gui")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let at = Endpoint { host: "localhost", port: 9001 }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", "$home/bin:/usr/bin:/bin")
+            install("$home/bin", "echo \"path $$*\" > \"$$HOME/ran\"")?
+            switch_model(at)?
+            assert std.sys.Fs.read_text("$home/ran")? == "path $SWITCH\n"
+            install("$home/.local/bin", "echo \"home $$*\" > \"$$HOME/ran\"")?
+            switch_model(at)?
+            assert std.sys.Fs.read_text("$home/ran")? == "home $SWITCH\n"
+        }
+    }
+}
+
+test "a model switch that fails tells what the command wrote to its error output" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lad-gui")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", temp.path())
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            install("${temp.path()}/.local/bin", "echo 'bridge restart failed' >&2; exit 1")?
+            assert (try switch_model(Endpoint.parse(""))).err() == .Some(RequestError { message: "Could not switch the model: bridge restart failed" })
+        }
+    }
+}
+
+// The expected shape is the WebAudio pulse of the Electrobun app: a sine, 6 ms up and silent after 100 ms.
+test "each tone has its pitch and loudness, and ends after 100 ms" {
+    provide { Native } {
+        for cue in [Cue.Start, Cue.Complete] {
+            let (hertz, peak) = cue.sound()
+            let wave: Vec<f32> = Vec.filled(5280, 1.0)
+            Native.cue_tone(hertz, peak, mut wave)
+            let loudest: f32 = 0.0
+            let rises: u64 = 0
+            for i in 1..4800 {
+                loudest = std.num.max<f32>(loudest, std.f32.abs(wave[i]))
+                if wave[i - 1] <= 0.0 && wave[i] > 0.0 { rises += 1 }
+            }
+            assert loudest.to_f64() <= peak && loudest.to_f64() > 0.93 * peak
+            assert rises == (hertz / 10.0).to_u64() || rises == (hertz / 10.0).to_u64() + 1
+            for i in 4800..5280 { assert wave[i] == 0.0 }
+        }
+    }
+}
+
+test "Japanese text breaks between characters, but no line starts with a closing mark" {
+    let v = ui.View.new<Msg>(16, 540.0, 1080.0)
+    assert pieces("木曜日。AI") == ["木", "曜", "日。", "AI"]
+    let lines = lines_of(mut v, "「下書きは、共有フォルダーにあります」と皆に伝えてください。", font(14.0, FACE_SANS, 1.65), 60.0)
+    assert lines.len() > 2
+    for line in lines { assert !line.starts_with("、") && !line.starts_with("。") && !line.starts_with("」") }
+}
+
+test "the tray shows a recording, a transcription, a failure and a lost bridge" {
+    let s = State.new(Settings { bridge_url: "", hotkey: "" })
+    assert s.tray_status() == .Idle
+    for (phase, status) in [(Phase.Recording, lad.tray.Status.Recording), (.Transcribing, .Transcribing), (.Error, .Error), (.Idle, .Idle)] {
+        let _ = s.observe(.Seen { session: Session { phase }, saved: .Whisper })
+        assert s.tray_status() == status
+    }
+    let _ = s.observe(.Lost { reason: "refused", saved: .Whisper })
+    assert s.tray_status() == .Error
+}

@@ -1,0 +1,68 @@
+/// The work beside the window: requests to the bridge, the model switch and the clipboard.
+namespace lad.gui
+
+/// The bridge route of a job.
+fn Job.route(job: Job) -> Option<str> {
+    match job {
+        .Start => .Some("/session/start")
+        .Stop => .Some("/session/stop")
+        .Toggle => .Some("/session/toggle")
+        .Clear => .Some("/session/clear-history")
+        .SwitchModel | .Copy { .. } => .None
+    }
+}
+
+/// Runs jobs until the window closes.
+priv fn work(at: Endpoint, jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>, bell: Bell) needs {
+    Native, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process
+} {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let error: Option<str> = try {
+            match job {
+                .SwitchModel => switch_model(at)?
+                .Copy { text, .. } => lad.output.copy_to_clipboard(text)?
+                _ => if job.route() is .Some(path) { post(at, path)? }
+            }
+            Option<str>.None
+        } catch {
+            RequestError { message } => .Some(message.clone())
+            lad.output.ClipboardError { message } => .Some("Could not copy the transcript: $message")
+        }
+        post_event(events, bell, .Done { job: move job, error: move error })
+    }
+}
+
+/// The arguments that save the next model and restart the bridge with it.
+fn switch_arguments(at: Endpoint) -> Vec<str> {
+    ["backend", "toggle", "--restart-bridge", "--host", at.host.clone(), "--port", "${at.port}"]
+}
+
+/// Runs `local-ai-dictation`, which can take as long as the bridge needs to restart. The copy in
+/// `~/.local/bin` goes first, as in the Electrobun app: a desktop session may not have it on `PATH`.
+fn switch_model(at: Endpoint) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RequestError } {
+    let name = "local-ai-dictation"
+    let program = std.sys.which(name, .BinaryOnly)
+    let path = std.sys.Env.var("PATH") ?? ""
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        let bin = std.path.join(home, ".local/bin")
+        path = "$bin:$path"
+        let own = std.path.join(bin, name)
+        if std.sys.Fs.exists(own) ?? false { program = .Some(own) }
+    }
+    let .Some(found) = program else { fail RequestError { message: "Could not switch the model: $name is not installed" } }
+    let command = std.sys.command(found)
+    command.args = switch_arguments(at)
+    let env: Vec<str> = ["PATH=$path"]
+    for entry in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_lossy(entry.key)
+        if key != "PATH" { env.push("$key=${std.text.from_utf8_lossy(entry.value)}") }
+    }
+    command.env = .Some(move env)
+    let output = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { kind, .. } => fail RequestError { message: "Could not switch the model: $found: $kind" }
+    }
+    if output.status == std.sys.Exit.Code(0) { return }
+    let why = output.stderr.trim()
+    fail RequestError { message: if why.is_empty() { "Could not switch the model: $found ended with ${output.status}" } else { "Could not switch the model: $why" } }
+}

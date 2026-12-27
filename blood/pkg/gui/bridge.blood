@@ -1,0 +1,151 @@
+namespace lad.gui
+
+/// Where the bridge listens, from its base URL.
+@derive(Eq, Show)
+pub struct Endpoint {
+    pub host: str
+    pub port: u16
+}
+
+const DEFAULT_PORT: u16 = 8765
+const DEFAULT_HOST: str = "127.0.0.1"
+
+/// Reads `http://host:port`. Like the Electrobun app, a missing or unreadable part gets its default.
+pub fn Endpoint.parse(url: str) -> Endpoint {
+    let rest = if url.starts_with("http://") { url[7..] } else { "" }
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash]
+    let colon = authority.find(":") ?? authority.len()
+    let host = authority[0..colon].clone()
+    let port = if colon < authority.len() { std.num.parse_u64(authority[colon + 1..]) ?? 0 } else { 0 }
+    Endpoint {
+        host: if host.is_empty() { DEFAULT_HOST } else { host },
+        port: if port == 0 || port > 65535 { DEFAULT_PORT } else { port.to_u16() },
+    }
+}
+
+/// A request to the bridge failed. `message` is for the user.
+@derive(Eq, Show)
+pub struct RequestError {
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct ErrorBody {
+    detail: Option<str> = .None
+    error: Option<str> = .None
+}
+
+const READ_BYTES: u64 = 65536
+
+fn connect(at: Endpoint) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError, std.sys.DnsError, std.Malformed } {
+    let addresses = std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(at.host)?, at.port)?
+    let last: Option<std.sys.IoError> = .None
+    for address in addresses {
+        match try std.sys.Net.connect(address, .None) {
+            .Ok(fd) => return move fd,
+            .Err(error) => last = .Some(std.sys.io(error.kind, error.path)),
+        }
+    }
+    let .Some(error) = last else { fail std.sys.io(.NotFound, at.host) }
+    fail std.sys.io(error.kind, error.path)
+}
+
+/// HTTP/1.0 keeps the answer plain: no chunks, and the end of the stream ends the body.
+fn request_head(at: Endpoint, method: str, path: str, body: str) -> str {
+    let kind = if body.is_empty() { "" } else { "Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n" }
+    "$method $path HTTP/1.0\r\nHost: ${at.host}:${at.port}\r\n$kind\r\n$body"
+}
+
+/// The status of an HTTP response head such as `HTTP/1.0 200 OK`.
+fn status_of(head: str) -> u64 {
+    let parts = head.split(" ")
+    if parts.len() < 2 { 0 } else { std.num.parse_u64(parts[1]) ?? 0 }
+}
+
+/// Sends one POST with the body `{}` and waits for its answer, which for a stop can take minutes.
+pub fn post(at: Endpoint, path: str) needs { std.sys.Net, std.sys.Dns } fails { RequestError } {
+    let answer = std.bytes.Bytes.new()
+    try {
+        let fd = connect(at)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, request_head(at, "POST", path, "{}"))?
+        while std.sys.Net.recv_upto(fd, mut answer, READ_BYTES)? > 0 {}
+    } catch {
+        std.sys.IoError { path: place, kind } => fail RequestError { message: "Bridge request failed: $place: $kind" },
+        std.Malformed { .. } => fail RequestError { message: "Bridge request failed: ${at.host} is not an address" },
+        _ => fail RequestError { message: "Cannot find the address of ${at.host}" },
+    }
+    let text = std.text.from_utf8_lossy(answer)
+    let split = text.find("\r\n\r\n") ?? text.len()
+    let status = status_of(text)
+    if status >= 200 && status < 300 { return }
+    let body = std.json.decode<ErrorBody>(text[std.num.min(split + 4, text.len())..]) ?? ErrorBody {}
+    fail RequestError { message: body.detail ?? body.error ?? "Bridge request failed: $status" }
+}
+
+/// Splits a server-sent event stream into the data of its `session` events.
+pub struct EventReader {
+    priv pending: std.bytes.Bytes
+    priv in_body: bool
+    priv is_session: bool
+}
+
+pub fn EventReader.new() -> EventReader {
+    EventReader { pending: std.bytes.Bytes.new(), in_body: false, is_session: false }
+}
+
+/// Takes the bytes read so far and calls `on_session` with the JSON of each complete event.
+/// Fails when the answer is not a success.
+pub fn EventReader.feed(mut r: EventReader, bytes: [u8], on_session: str -> ()) fails { RequestError } {
+    r.pending.push_bytes(bytes)
+    let from: u64 = 0
+    let view = r.pending.view_of()
+    let lines: Vec<str> = []
+    for i in 0..view.len {
+        if view[i] == '\n' {
+            let end = if i > from && view[i - 1] == '\r' { i - 1 } else { i }
+            lines.push(std.text.from_utf8_lossy(view[from..end]))
+            from = i + 1
+        }
+    }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(view[from..])
+    r.pending = move rest
+    for line in lines {
+        if !r.in_body {
+            if line.starts_with("HTTP/") && status_of(line) != 200 {
+                fail RequestError { message: "Bridge request failed: ${status_of(line)}" }
+            }
+            if line.is_empty() { r.in_body = true }
+        } else if line.starts_with("event: ") {
+            r.is_session = line == "event: session"
+        } else if line.starts_with("data: ") {
+            if r.is_session { on_session(line[6..].clone()) }
+        } else if line.is_empty() {
+            r.is_session = false
+        }
+    }
+}
+
+/// Reads the event stream and calls `on_session` with the JSON of each state until the bridge closes
+/// it. Blocks while nothing changes.
+pub fn watch(at: Endpoint, on_session: str -> ()) needs { std.sys.Net, std.sys.Dns } fails { RequestError } {
+    let reader = EventReader.new()
+    let bytes = std.bytes.Bytes.new()
+    try {
+        let fd = connect(at)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, request_head(at, "GET", "/events", ""))?
+        while std.sys.Net.recv_upto(fd, mut bytes, READ_BYTES)? > 0 {
+            reader.feed(bytes.view_of(), on_session)?
+            bytes.clear()
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail RequestError { message: "Cannot reach the bridge at $path: $kind" },
+        RequestError { message } => fail RequestError { message: message.clone() },
+        std.Malformed { .. } => fail RequestError { message: "${at.host} is not an address" },
+        _ => fail RequestError { message: "Cannot find the address of ${at.host}" },
+    }
+    fail RequestError { message: "The bridge closed the connection" }
+}
