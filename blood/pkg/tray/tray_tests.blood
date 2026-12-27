@@ -164,6 +164,46 @@ test "the bar reads the icon, title, status and tooltip, and hears when the sess
     }
 }
 
+test "the bar hears that the app starts, and a lost bridge asks for attention until it is back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("tray")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let address = "unix:path=${tmp.path()}/bus"
+        let bus = start_bus(address)?
+        defer std.sys.IoChild.abort(move bus)
+        let monitor = start_monitor(address)?
+        defer std.sys.IoChild.abort(move monitor)
+        let tray = open_on(address, "AI Dictation", app_menu("Ctrl+Alt+R"))?
+        defer Tray.close(move tray)
+        let name = next_registration(mut monitor)?
+        let remote = tray.remote()
+        let events: Result<Vec<Event>, Error> = .Ok([])
+        scope {
+            let bar = fork {
+                defer remote.stop()
+                let read: Vec<str> = ["get-property", name.clone(), "/StatusNotifierItem", ITEM, "Status", "ToolTip"]
+                // busctl prints the bytes of "…" as octal numbers.
+                let steps: Vec<(Status, str, str, str)> = [
+                    (.Starting, "member=NewToolTip", "Active", "Starting\\342\\200\\246")
+                    (.Offline, "string \"NeedsAttention\"", "NeedsAttention", "The bridge cannot be reached")
+                    (.Idle, "string \"Active\"", "Active", "Ready")
+                ]
+                for i in 0..steps.len() {
+                    let (status, signal, shown, tip) = steps[i]
+                    let signals = start_monitor(address)?
+                    defer std.sys.IoChild.abort(move signals)
+                    remote.set_status(status)
+                    assert output_until(mut signals, signal)?.contains(signal)
+                    assert busctl(address, read)?.lines() == ["s \"$shown\"", "(sa(iiay)ss) \"\" 0 \"AI Dictation\" \"$tip\""]
+                }
+            }
+            events = try events_until_stop(tray)
+            std.tasks.Task.join(move bar)?
+        }
+        assert events?.is_empty()
+    }
+}
+
 test "a click on the icon and a click on each menu item arrive as their events" {
     provide { std.sys.Host, std.tasks.PoolTasks, Native } {
         let tmp = std.r#test.TempDir.with_prefix("tray")?

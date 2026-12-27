@@ -1,0 +1,72 @@
+/// The parts of the window that scroll, and their bars. Blood UI scrolls a group by itself but draws
+/// no bar, so the window reads after each turn where its groups stand and draws the bars from that.
+namespace lad.gui
+
+/// How far each part is scrolled, in points from the top.
+@derive(Copy, Eq, Show)
+pub struct Places {
+    pub page: f32 = 0.0
+    pub logbook: f32 = 0.0
+    pub log: f32 = 0.0
+}
+
+/// Further than any content reaches. The next layout brings such a place back to the end.
+const PAST_END: f32 = 1000000000.0
+
+fn page_id() -> ui.Id { ui.key("window").child("frame").child("shell").child("inset").child("cards").child("view") }
+fn logbook_id() -> ui.Id { page_id().child("logbook").child("list").child("view") }
+fn log_id() -> ui.Id { page_id().child("diagnostics").child("log").child("view") }
+
+/// Call after each turn of `runner`. Moves the log to its newest line when it changed, and draws
+/// again when something scrolled, so that the bars follow.
+fn follow_scrolling(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) {
+    let .Some(ix) = runner.find_slot(ui.app.MAIN) else { return }
+    let .Some(slot) = runner.take_slot(ix) else { return }
+    if s.log_grew {
+        s.log_grew = false
+        let _ = slot.session.scene.eph.scroll_by(log_id(), PAST_END, PAST_END, slot.session.scene.now_ns)
+    }
+    let now = Places {
+        page: slot.session.scene.scroll_of(page_id())
+        logbook: slot.session.scene.scroll_of(logbook_id())
+        log: slot.session.scene.scroll_of(log_id())
+    }
+    runner.restore_slot(ix, move slot)
+    if now == s.places { return }
+    s.places = now
+    runner.invalidate(ui.app.MAIN)
+    runner.wake_now()
+}
+
+/// The width of the strip that holds a bar, as in index.css. The bar leaves 2 points free around it.
+const BAR_STRIP: f32 = 10.0
+
+/// A part that scrolls, as it is drawn now.
+@derive(Copy)
+struct Reel {
+    /// How far it is scrolled.
+    at: f32
+    /// The visible height and the whole height.
+    view: f32
+    content: f32
+    /// The left edge of the bar's strip.
+    bar_x: f32
+}
+
+/// A column that is `r.view` points high and scrolls when `body` is higher, with a bar in that case.
+fn reel(mut v: ui.View<Msg>, key: str, r: Reel, style: ui.StyleId, inside: ui.Box, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { style, h: .Fixed { pt: r.view } }) { mut v =>
+        v.scroll("view", ui.Box { h: .Fixed { pt: r.view }, ..inside }) { mut v => body(mut v) }
+        let most = r.content - r.view
+        // Half a point of overflow is a rounding error and not hidden content.
+        if most > 0.5 {
+            let h = std.num.min<f32>(std.num.max<f32>(r.view * r.view / r.content, 28.0), r.view)
+            let y = (r.view - h) * std.num.min<f32>(r.at / most, 1.0)
+            v.col("bar", ui.Box { w: .Hug, pad: ui.Insets { left: r.bar_x + 2.0, top: y + 2.0 } }) { mut v =>
+                let thumb = v.style(ui.Style { bg: .Some(tint(ACCENT, 0.3)), radius: 3.0 })
+                v.rect("thumb", ui.Box { style: thumb, ..ui.Box.fixed(BAR_STRIP - 4.0, h - 4.0) })
+                v.decorative()
+            }
+        }
+    }
+}

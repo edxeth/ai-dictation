@@ -68,6 +68,9 @@ pub struct State {
     pub shown: u64 = PAGE
     /// The failure of the last action, until the bridge reports a new state.
     pub failure: Option<str> = .None
+    pub places: Places = Places {}
+    /// The log must show its newest line.
+    pub log_grew: bool = false
     pub glyphs: Glyphs = Glyphs {}
     /// A text came that `glyphs` may not know yet.
     pub new_text: bool = false
@@ -188,15 +191,16 @@ fn State.prepare_text(mut s: State, mut w: ui.Window) -> bool needs { ui.WindowH
     news
 }
 
-/// What the tray icon tells about the bridge. It has no word for a start, so that stays "Ready", and
-/// none for a lost bridge, which asks for attention like a failed dictation.
+/// What the tray icon tells about the bridge.
 pub fn State.tray_status(s: State) -> lad.tray.Status {
+    if !s.known || s.session.model_loading { return .Starting }
     match s.session.phase {
         .Recording => .Recording
         .Transcribing => .Transcribing
         .Error => .Error
-        .Offline => if s.known { .Error } else { .Idle }
-        .Idle | .Stopped | .Starting => .Idle
+        .Offline => .Offline
+        .Starting => .Starting
+        .Idle | .Stopped => .Idle
     }
 }
 
@@ -223,7 +227,10 @@ pub fn State.act(mut s: State, move msg: Msg, run: (move Job) -> ()) {
         }
         .CopyExpired { serial } => s.copied.retain { c => c.serial != serial }
         .FlipDetails => s.details_open = !s.details_open
-        .FlipLogs => s.logs_open = !s.logs_open
+        .FlipLogs => {
+            s.logs_open = !s.logs_open
+            s.log_grew = true
+        }
         .Wake => {}
     }
 }
@@ -249,6 +256,7 @@ pub fn State.observe(mut s: State, move event: Event) -> Option<u64> {
             if session != s.session {
                 s.failure = .None
                 s.new_text = true
+                s.log_grew = true
             }
             s.session = move session
             s.saved = saved
@@ -273,6 +281,7 @@ pub fn State.observe(mut s: State, move event: Event) -> Option<u64> {
                 if s.session.error.is_none() {
                     s.failure = .Some(text.clone())
                     s.new_text = true
+                    s.log_grew = true
                 }
             } else if job is .Copy { id, .. } {
                 s.copies += 1
@@ -290,6 +299,7 @@ pub fn State.observe(mut s: State, move event: Event) -> Option<u64> {
 
 priv fn lose(mut s: State, reason: str) {
     s.new_text = true
+    s.log_grew = true
     s.session = Session { error: .Some(reason.clone()) }
     s.known = true
 }

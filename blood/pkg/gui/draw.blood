@@ -116,13 +116,26 @@ priv fn details_height(s: State, m: Metrics, mut v: ui.View<Msg>) -> f32 {
 }
 
 priv fn diagnostics_height(s: State, m: Metrics, mut v: ui.View<Msg>) -> f32 {
-    let open = if s.logs_open { 14.0 + std.num.min<f32>(30.0 + 20.15 * s.glyphs.lines(mut v, s.log_text(), STATUS, m.inner - 30.0).len().to_f32(), 220.0) } else { 0.0 }
+    let open = if s.logs_open { 14.0 + log_reel(s, m, mut v).1.view } else { 0.0 }
     m.pad() + SUMMARY_H + open
+}
+
+/// The width of the log's lines, and its box, which grows with them up to 220 points.
+priv fn log_reel(s: State, m: Metrics, mut v: ui.View<Msg>) -> (f32, Reel) {
+    let text = s.log_text()
+    let room = m.inner - 30.0
+    let content = 30.0 + 20.15 * s.glyphs.lines(mut v, text, STATUS, room).len().to_f32()
+    let view = std.num.min<f32>(content, 220.0)
+    if content > view {
+        room -= BAR_STRIP
+        content = 30.0 + 20.15 * s.glyphs.lines(mut v, text, STATUS, room).len().to_f32()
+    }
+    (room, Reel { at: s.places.log, view, content, bar_x: m.inner - 1.0 - BAR_STRIP })
 }
 
 /// The controls that the keyboard focus moves to when the question about the history opens and closes.
 fn keep_history_id() -> ui.Id { ui.key("window").child("veil").child("panel").child("actions").child("cancel") }
-fn clear_history_id() -> ui.Id { ui.key("window").child("frame").child("shell").child("cards").child("deck").child("logbook").child("top").child("clear") }
+fn clear_history_id() -> ui.Id { page_id().child("logbook").child("top").child("clear") }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
     let (w, h) = (v.width(), v.height())
@@ -146,20 +159,27 @@ priv fn frame(s: State, m: Metrics, w: f32, h: f32, mut v: ui.View<Msg>) {
         v.stack("shell", ui.Box { style: shell, h: .Fill }) { mut v =>
             backdrop(mut v, w - 2.0 * FRAME, h - 2.0 * FRAME)
             let locked = s.overlay().is_some()
-            let fade = v.style(ui.Style { opacity: if locked { even_alpha(TEXT, 0.4) } else { 1.0 }, group_opacity: true })
-            let pad = ui.Insets { left: m.left, top: 9.0, right: m.right - 13.0, bottom: 15.0 }
-            v.scroll("cards", ui.Box { style: fade, h: .Fill, pad }) { mut v =>
-                v.col("deck", ui.Box { gap: m.gap(), max_w: 1080.0, pad: ui.Insets { right: 13.0 } }) { mut v =>
-                    let controls = Controls.of(s, m, mut v)
-                    let first = hero_height(s, m, mut v)
-                    let second = capture_height(s, m, controls, mut v)
-                    let fourth = details_height(s, m, mut v)
-                    let fifth = diagnostics_height(s, m, mut v)
-                    let least: f32 = if m.narrow { 260.0 } else if m.tight { 300.0 } else if m.compact() { 340.0 } else { 320.0 }
-                    let rest = m.room - first - second - fourth - fifth - 4.0 * m.gap()
+            // Without the blur of a browser, more of the page has to fade, or its words collide with the panel.
+            let fade = v.style(ui.Style { opacity: if locked { even_alpha(TEXT, 0.15) } else { 1.0 }, group_opacity: true })
+            let controls = Controls.of(s, m, mut v)
+            let first = hero_height(s, m, mut v)
+            let second = capture_height(s, m, controls, mut v)
+            let fourth = details_height(s, m, mut v)
+            let fifth = diagnostics_height(s, m, mut v)
+            let least: f32 = if m.narrow { 260.0 } else if m.tight { 300.0 } else if m.compact() { 340.0 } else { 320.0 }
+            let third = std.num.max<f32>(m.room - first - second - fourth - fifth - 4.0 * m.gap(), least)
+            // The page ends inside the rounded edge of the window: 9 points below its top and 13 above its foot.
+            v.col("inset", ui.Box { pad: ui.Insets { top: 9.0 } }) { mut v =>
+                let shell_w = w - 2.0 * FRAME
+                let cards_right = m.left + m.inner + m.pad()
+                let r = Reel {
+                    at: s.places.page, view: m.room + 2.0, content: first + second + third + fourth + fifth + 4.0 * m.gap() + 2.0,
+                    bar_x: cards_right + 2.0,
+                }
+                reel(mut v, "cards", r, fade, ui.Box { gap: m.gap(), pad: ui.Insets { left: m.left, right: shell_w - cards_right } }) { mut v =>
                     hero(s, m, first, mut v)
                     capture(s, m, controls, second, mut v)
-                    logbook(s, m, std.num.max<f32>(rest, least), mut v)
+                    logbook(s, m, third, mut v)
                     details(s, m, fourth, mut v)
                     diagnostics(s, m, fifth, mut v)
                 }
@@ -180,6 +200,8 @@ priv fn card(m: Metrics, key: str, h: f32, mut v: ui.View<Msg>, body: |mut ui.Vi
     v.col(key, ui.Box { style, h: .Fixed { pt: h }, pad: ui.Insets { left: pad, top: pad, right: pad, bottom: pad } }) { mut v =>
         let w = m.inner + 2.0 * pad
         sheen(mut v, w, h, 0.04, 0.18, 0.05, 0.44)
+        let line = ui.PaintRect { at: ui.Rect.new(1.0, 1.0, w - 2.0, h - 2.0), fill: tint(WHITE, 0.0), radius: 21.0, border_w: 1.0, border_color: tint(WARM_WHITE, 0.04) }
+        let _ = v.paint_rect(line)
         top_light(mut v, w)
         body(mut v)
     }
@@ -235,7 +257,7 @@ priv fn pill(mut v: ui.View<Msg>, key: str, text: str, look: Look, enabled: bool
     let ring = v.style(ui.Style { radius: h / 2.0 })
     v.stack(key, ui.Box { style: ring, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
         let hot = enabled && v.hover_within(v.scope_id())
-        if look is .Primary && enabled {
+        if !(look is .Secondary) && enabled {
             let (dy, blur, strength): (f32, f32, f32) = if hot { (14.0, 28.0, 0.28) } else { (10.0, 24.0, 0.22) }
             glow(mut v, ui.Rect.new(0.0, dy, w, h), h / 2.0, blur, ACCENT, strength)
         }
@@ -316,7 +338,8 @@ priv fn badge(s: State, mut v: ui.View<Msg>) {
         if s.session.phase is .Recording { pulse(w, mut v) }
         v.row("face", ui.Box { style, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets { left: 17.0, right: 17.0 } }) { mut v =>
             v.stack("dot", ui.Box.fixed(8.0, 8.0)) { mut v =>
-                glow(mut v, ui.Rect.new(0.0, 0.0, 8.0, 8.0), 4.0, 12.0, rgb, 1.0)
+                // A blur of 12 points leaves about a third of so small a dot's light.
+                glow(mut v, ui.Rect.new(0.0, 0.0, 8.0, 8.0), 4.0, 12.0, rgb, 0.35)
                 let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 8.0, 8.0), fill: color, radius: 4.0 })
             }
             tracked(mut v, "word", badge_text(s), font(BADGE_FONT_PX, FACE_SANS_BOLD, 1.2), BADGE_SPACING, color)
@@ -363,7 +386,7 @@ priv fn capture(s: State, m: Metrics, c: Controls, h: f32, mut v: ui.View<Msg>) 
                 prose(mut v, "model", if s.known { s.running().label() } else { "—" }, font(16.0, FACE_SANS, 1.2), c.info_w, ink(TEXT))
             }
             line_up(mut v, !c.beside, "actions", ui.Box { w: .Fixed { pt: c.actions_w }, gap: 12.0, align: if c.beside { .Start } else { .End } }) { mut v =>
-                pill(mut v, "switch", switch_label(s), .Secondary, s.can_switch(), wide, 0.0, 39.0, .SwitchModel)
+                pill(mut v, "switch", switch_label(s), .Secondary, s.can_switch(), .Hug, 0.0, 39.0, .SwitchModel)
                 pill(mut v, "toggle", s.toggle_label(), .Primary, s.can_toggle(), wide, 176.0, c.toggle_h, .ToggleRecording)
             }
         }
@@ -426,10 +449,20 @@ priv fn logbook(s: State, m: Metrics, h: f32, mut v: ui.View<Msg>) {
         v.spacer("a", .Fill, .Fixed { pt: if m.compact() { 12.0 } else { 16.0 } })
         prose(mut v, "count", history_text(count), font(13.0, FACE_SANS, 1.55), m.inner, ink(MUTED))
         v.spacer("b", .Fill, .Fixed { pt: 12.0 })
-        v.scroll("list", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { right: 6.0 } }) { mut v =>
-            if count == 0 { empty_logbook(m, mut v) }
+        let above = m.head() + (if m.narrow { 55.0 } else { 0.0 }) + 32.15
+        let view = std.num.max<f32>(h - m.pad() - above - (if count > s.shown { 53.0 } else { 0.0 }), 0.0)
+        // The bar takes its room from the entries, as in a browser.
+        let room = m.inner - 6.0
+        let content = entries_height(s, m, room, mut v)
+        if content > view {
+            room -= BAR_STRIP
+            content = entries_height(s, m, room, mut v)
+        }
+        let r = Reel { at: s.places.logbook, view, content, bar_x: m.inner - BAR_STRIP }
+        reel(mut v, "list", r, ui.StyleId.none(), ui.Box { gap: 12.0, pad: ui.Insets { right: m.inner - room } }) { mut v =>
+            if count == 0 { empty_logbook(m, room, mut v) }
             for i in 0..std.num.min(count, s.shown) {
-                item_card(s, s.session.history[count - 1 - i], m, mut v)
+                item_card(s, s.session.history[count - 1 - i], m, room, mut v)
             }
         }
         if count > s.shown {
@@ -437,6 +470,15 @@ priv fn logbook(s: State, m: Metrics, h: f32, mut v: ui.View<Msg>) {
             pill(mut v, "more", "Show 10 more", .Secondary, true, if m.narrow { .Fixed { pt: m.inner } } else { .Hug }, 0.0, 39.0, .ShowMore)
         }
     }
+}
+
+/// The height of all entries in cards that are `room` points wide.
+priv fn entries_height(s: State, m: Metrics, room: f32, mut v: ui.View<Msg>) -> f32 {
+    let count = s.session.history.len()
+    if count == 0 { return empty_height(m, room, mut v) }
+    let sum: f32 = -12.0
+    for i in 0..std.num.min(count, s.shown) { sum += 12.0 + item_height(s, s.session.history[count - 1 - i], room, mut v) }
+    sum
 }
 
 fn history_text(count: u64) -> str {
@@ -447,35 +489,61 @@ fn history_text(count: u64) -> str {
     }
 }
 
-priv fn empty_logbook(m: Metrics, mut v: ui.View<Msg>) {
+const EMPTY_TEXT: str = "Start a recording and completed transcripts will land here for quick copy and review."
+
+priv fn empty_font() -> ui.Font { font(13.0, FACE_SANS, 1.6) }
+priv fn empty_pad(m: Metrics) -> f32 { if m.tight { 19.0 } else { 25.0 } }
+priv fn empty_room(m: Metrics, room: f32) -> f32 { std.num.min<f32>(room - 2.0 * empty_pad(m), 318.0) }
+
+priv fn empty_height(m: Metrics, room: f32, mut v: ui.View<Msg>) -> f32 {
+    let lines = lines_of(mut v, EMPTY_TEXT, empty_font(), empty_room(m, room)).len().to_f32()
+    std.num.max<f32>(2.0 * empty_pad(m) + 58.0 + 20.8 * lines, if m.tight { 132.0 } else { 168.0 })
+}
+
+priv fn empty_logbook(m: Metrics, room: f32, mut v: ui.View<Msg>) {
     let style = well(mut v)
-    let pad: f32 = if m.tight { 19.0 } else { 25.0 }
-    let box = ui.Box { style, min_h: if m.tight { 132.0 } else { 168.0 }, gap: 8.0, justify: .Center, pad: ui.Insets { left: pad, top: pad, right: pad, bottom: pad } }
+    let pad = empty_pad(m)
+    let h = empty_height(m, room, mut v)
+    let box = ui.Box { style, h: .Fixed { pt: h }, gap: 8.0, justify: .Center, pad: ui.Insets { left: pad, top: pad, right: pad, bottom: pad } }
     v.col("empty", box) { mut v =>
         sheen(mut v, m.inner, 168.0, 0.028, 0.16, 0.0, 0.0)
         tracked(mut v, "kicker", "AWAITING FIRST PASS", font(11.0, FACE_MONO, 1.2), 1.32, ink(ACCENT_STRONG))
         heading(mut v, "title", "No transcripts yet", 28.8, 1.0, 0.0)
-        let room = std.num.min<f32>(m.inner - 6.0 - 2.0 * pad, 318.0)
-        prose(mut v, "copy", "Start a recording and completed transcripts will land here for quick copy and review.", font(13.0, FACE_SANS, 1.6), room, ink(MUTED))
+        prose(mut v, "copy", EMPTY_TEXT, empty_font(), empty_room(m, room), ink(MUTED))
     }
 }
 
-priv fn item_card(s: State, item: Item, m: Metrics, mut v: ui.View<Msg>) {
-    let room = m.inner - 6.0 - 30.0
+priv fn time_font() -> ui.Font { font(12.0, FACE_MONO, 1.5) }
+priv fn body_font() -> ui.Font { font(14.0, FACE_SANS, 1.65) }
+priv fn note_font() -> ui.Font { font(14.0, FACE_SANS_ITALIC, 1.65) }
+priv fn note(item: Item) -> str { if item.cancelled { "Cancelled before recording started." } else { "No transcript text was returned." } }
+const FLAG_H: f32 = 23.0
+
+/// The height of an entry in a card that is `outer` points wide.
+priv fn item_height(s: State, item: Item, outer: f32, mut v: ui.View<Msg>) -> f32 {
+    let room = outer - 30.0
+    let head = std.num.max<f32>(18.0 * s.glyphs.lines(mut v, item.caption, time_font(), room - 52.0).len().to_f32(), 38.0)
+    let lines = if item.text.is_empty() { lines_of(mut v, note(item), note_font(), room).len() } else { s.glyphs.lines(mut v, item.text, body_font(), room).len() }
+    30.0 + head + 10.0 + (if item.flag.is_some() { FLAG_H + 10.0 } else { 0.0 }) + 23.1 * lines.to_f32()
+}
+
+priv fn item_card(s: State, item: Item, m: Metrics, outer: f32, mut v: ui.View<Msg>) {
+    let room = outer - 30.0
     let flagged = item.cancelled || item.flag.is_some()
     let style = well(mut v)
-    v.col(item.id, ui.Box { style, gap: 10.0, pad: ui.Insets { left: 15.0, top: 15.0, right: 15.0, bottom: 15.0 } }) { mut v =>
+    let h = item_height(s, item, outer, mut v)
+    v.col(item.id, ui.Box { style, h: .Fixed { pt: h }, gap: 10.0, pad: ui.Insets { left: 15.0, top: 15.0, right: 15.0, bottom: 15.0 } }) { mut v =>
         sheen(mut v, m.inner, 100.0, 0.028, 0.16, 0.0, 0.0)
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 4.0, 100000.0), fill: if flagged { tint(DANGER, 0.4) } else { tint(ACCENT, 0.3) } })
         v.row("head", ui.Box { justify: .SpaceBetween, min_h: 38.0 }) { mut v =>
-            speech(mut v, s.glyphs, "time", item.caption, font(12.0, FACE_MONO, 1.5), room - 52.0, ink(MUTED))
+            speech(mut v, s.glyphs, "time", item.caption, time_font(), room - 52.0, ink(MUTED))
             if !item.text.is_empty() { copy_button(item, s.is_copied(item.id), mut v) }
         }
         if item.flag is .Some(text) { flag(text, mut v) }
         if item.text.is_empty() {
-            prose(mut v, "body", if item.cancelled { "Cancelled before recording started." } else { "No transcript text was returned." }, font(14.0, FACE_SANS_ITALIC, 1.65), room, ink(MUTED))
+            prose(mut v, "body", note(item), note_font(), room, ink(MUTED))
         } else {
-            speech(mut v, s.glyphs, "body", item.text, font(14.0, FACE_SANS, 1.65), room, ink(TEXT))
+            speech(mut v, s.glyphs, "body", item.text, body_font(), room, ink(TEXT))
         }
     }
 }
@@ -483,7 +551,7 @@ priv fn item_card(s: State, item: Item, m: Metrics, mut v: ui.View<Msg>) {
 priv fn flag(text: str, mut v: ui.View<Msg>) {
     let style = v.style(ui.Style { radius: 12.0, bg: .Some(tint(DANGER, 0.12)), border_w: 1.0, border: .Some(tint(DANGER, 0.34)) })
     let words = text_style(mut v, font(11.0, FACE_SANS_BOLD, 1.35), ink(DANGER))
-    v.row("flag", ui.Box { style, w: .Hug, pad: ui.Insets { left: 11.0, top: 4.0, right: 11.0, bottom: 4.0 } }) { mut v =>
+    v.row("flag", ui.Box { style, w: .Hug, h: .Fixed { pt: FLAG_H }, pad: ui.Insets { left: 11.0, top: 4.0, right: 11.0, bottom: 4.0 } }) { mut v =>
         v.text("words", text, words)
     }
 }
@@ -574,8 +642,9 @@ priv fn diagnostics(s: State, m: Metrics, h: f32, mut v: ui.View<Msg>) {
         if open {
             v.spacer("a", .Fill, .Fixed { pt: 14.0 })
             let style = well(mut v)
-            v.scroll("log", ui.Box { style, max_h: 220.0, pad: ui.Insets { left: 15.0, top: 15.0, right: 15.0, bottom: 15.0 } }) { mut v =>
-                speech(mut v, s.glyphs, "text", s.log_text(), STATUS, m.inner - 30.0, ink(MUTED))
+            let (room, r) = log_reel(s, m, mut v)
+            reel(mut v, "log", r, style, ui.Box { pad: ui.Insets { left: 15.0, top: 15.0, right: 15.0, bottom: 15.0 } }) { mut v =>
+                speech(mut v, s.glyphs, "text", s.log_text(), STATUS, room, ink(MUTED))
             }
         }
     }
@@ -588,7 +657,7 @@ priv fn over(w: f32, h: f32, panel_h: f32, title: str, message: str, mut v: ui.V
     // 0.83 in light darkens bright text as much as 0.56 does in a browser.
     let veil = v.style(ui.Style { bg: .Some(shade(0x070504, 0.83)), overlay: true })
     let panel = v.style(ui.Style {
-        radius: 22.0, bg: .Some(shade(0x1f1711, 0.98)), border_w: 1.0, border: .Some(tint(0xe1bc76, 0.34)),
+        radius: 22.0, bg: .Some(ink(0x1f1711)), border_w: 1.0, border: .Some(tint(0xe1bc76, 0.34)),
         shadow_blur: 70.0, shadow_dy: 28.0, shadow_alpha: 0.48, clip_children: true, overlay: true, blocks_input: false,
     })
     let width = std.num.min<f32>(w - 48.0, 400.0)

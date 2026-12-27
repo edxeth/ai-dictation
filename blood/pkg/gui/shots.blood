@@ -48,11 +48,11 @@ priv fn at(phase: lad.gui.Phase) -> lad.gui.Session {
     lad.gui.Session { phase, model_loaded: true, running: .Some(.Whisper), started: "4:37:05 PM", history: logbook() }
 }
 
-priv fn shoot(folder: str, name: str, move state: lad.gui.State, w: f32 = 540.0, h: f32 = 1080.0) -> bool needs { ui.WindowHost, lad.gui.Native } {
+priv fn shoot(folder: str, name: str, move state: lad.gui.State, w: f32 = 540.0, h: f32 = 1080.0, wheel: f32 = 0.0) -> bool needs { ui.WindowHost, lad.gui.Native } {
     let runner = ui.app.Runner.open_headless<ui.app.Main, lad.gui.Msg>()
     defer runner.close()
     let taken = false
-    for turn in 0..4 {
+    for turn in 0..6 {
         runner.wake_now()
         let _ = runner.next(
             mut state,
@@ -60,12 +60,18 @@ priv fn shoot(folder: str, name: str, move state: lad.gui.State, w: f32 = 540.0,
             { _, s, mut v => lad.gui.draw(s, mut v) },
             { mut _s, move _msg, mut _cmds => {} },
         )
+        lad.gui.follow_scrolling(mut runner, mut state)
         let _ = runner.with_window(ui.app.MAIN) { mut window =>
             if turn == 0 {
                 lad.gui.register_fonts(mut window, mut state.glyphs)
                 let _ = state.prepare_text(mut window)
             }
-            if turn == 3 { taken = window.screenshot("$folder/$name.png") }
+            if turn == 1 && wheel != 0.0 {
+                // Over the heading of the page, which no smaller part that scrolls covers.
+                let _ = window.post_event(ui.engine.EV_MOVE, 0, 100 * 16, 60 * 16)
+                let _ = window.post_event(ui.engine.EV_SCROLL, 0, 0, (-16.0 * wheel).to_i32())
+            }
+            if turn == 5 { taken = window.screenshot("$folder/$name.png") }
         }
         runner.invalidate_all()
     }
@@ -91,6 +97,12 @@ pub fn main() -> u8 {
         let failed = seen(lad.gui.Session { error: .Some("CUDA out of memory"), log: ["loading whisper large-v3", "RuntimeError: CUDA out of memory"], ..at(.Error) })
         failed.logs_open = true
         ok = shoot(to, "error", move failed) && ok
+        let long: Vec<str> = []
+        for i in 1..=20 { long.push("bridge log line $i") }
+        let noisy = seen(lad.gui.Session { error: .Some("CUDA out of memory"), log: move long, ..at(.Error) })
+        noisy.logs_open = true
+        noisy.log_grew = true
+        ok = shoot(to, "long-log", move noisy, 540.0, 1340.0) && ok
         let offline = lad.gui.State.new(lad.gui.Settings { bridge_url: "http://127.0.0.1:8765", hotkey: "Control+Alt+R" })
         let _ = offline.observe(.Lost { reason: "Cannot reach the bridge at 127.0.0.1:8765: ConnectionRefused", saved: .Whisper })
         offline.details_open = true
@@ -103,6 +115,8 @@ pub fn main() -> u8 {
         ok = shoot(to, "long-transcript", seen(lad.gui.Session { history: [worst()[0].clone()], ..at(.Idle) }), 540.0, 3000.0) && ok
         ok = shoot(to, "narrow", seen(at(.Idle)), 400.0, 1080.0) && ok
         ok = shoot(to, "short", seen(at(.Idle)), 540.0, 740.0) && ok
+        ok = shoot(to, "short-scrolled", seen(at(.Idle)), 540.0, 740.0, 5000.0) && ok
+        ok = shoot(to, "narrow-scrolled", seen(at(.Idle)), 400.0, 1080.0, 120.0) && ok
         ok = shoot(to, "wide", seen(at(.Idle)), 1000.0, 1080.0) && ok
         ok = shoot(to, "very-wide", seen(at(.Idle)), 1600.0, 1080.0) && ok
         if ok { 0 } else {

@@ -72,13 +72,15 @@ test "Japanese text breaks between characters, but no line starts with a closing
     for line in lines { assert !line.starts_with("、") && !line.starts_with("。") && !line.starts_with("」") }
 }
 
-test "the tray shows a recording, a transcription, a failure and a lost bridge" {
+test "the tray shows the start, a recording, a transcription, a failure and a lost bridge" {
     let s = State.new(Settings { bridge_url: "", hotkey: "" })
-    assert s.tray_status() == .Idle
-    for (phase, status) in [(Phase.Recording, lad.tray.Status.Recording), (.Transcribing, .Transcribing), (.Error, .Error), (.Idle, .Idle)] {
+    assert s.tray_status() == .Starting
+    for (phase, status) in [(Phase.Recording, lad.tray.Status.Recording), (.Transcribing, .Transcribing), (.Error, .Error), (.Starting, .Starting), (.Idle, .Idle)] {
         let _ = s.observe(.Seen { session: Session { phase }, saved: .Whisper })
         assert s.tray_status() == status
     }
+    let _ = s.observe(.Seen { session: Session { phase: .Idle, model_loading: true }, saved: .Whisper })
+    assert s.tray_status() == .Starting
     let _ = s.observe(.Lost { reason: "refused", saved: .Whisper })
-    assert s.tray_status() == .Error
+    assert s.tray_status() == .Offline
 }

@@ -34,7 +34,16 @@ pub enum Event {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Status { Idle, Recording, Transcribing, Error }
+pub enum Status {
+    Idle
+    /// The app, its bridge or a recording is getting ready.
+    Starting
+    Recording
+    Transcribing
+    Error
+    /// The app cannot reach its bridge.
+    Offline
+}
 
 /// The menu of the desktop app, with the actions `open`, `toggle` and `quit`.
 pub fn app_menu(hotkey: str) -> Vec<Item> {
@@ -112,15 +121,17 @@ pub fn Tray.remote(t: Tray) -> Remote needs { Native } {
     Remote { id: Native.id(t.raw) }
 }
 
-/// Shows the state in the tooltip. `Error` also asks the bar to draw attention to the icon.
+/// Shows the state in the tooltip. `Error` and `Offline` also ask the bar to draw attention to the icon.
 pub fn Remote.set_status(r: Remote, status: Status) needs { Native } {
     let text = match status {
         .Idle => "Ready"
+        .Starting => "Starting…"
         .Recording => "Recording"
         .Transcribing => "Transcribing…"
         .Error => "The last dictation failed"
+        .Offline => "The bridge cannot be reached"
     }
-    Native.set_status(r.id, status == .Error, text)
+    Native.set_status(r.id, status is .Error | .Offline, text)
 }
 
 /// Makes the current or the following `Tray.next` return `.None`.

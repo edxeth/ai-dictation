@@ -24,7 +24,7 @@ priv fn show() needs { std.sys.Stdio, std.tasks.Tasks, lad.tray.Native } fails {
     scope {
         let states = fork {
             defer remote.stop()
-            for status in [lad.tray.Status.Idle, .Recording, .Transcribing, .Error] {
+            for status in [lad.tray.Status.Idle, .Starting, .Recording, .Transcribing, .Error, .Offline] {
                 remote.set_status(status)
                 std.tasks.sleep(std.time.millis(2000))?
             }

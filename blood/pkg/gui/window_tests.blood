@@ -54,6 +54,7 @@ priv fn Desk.run(mut d: Desk) needs { ui.WindowHost, Native } {
             { _, s, mut v => draw(s, mut v) },
             { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds, d.jobs, d.events, bell) },
         )
+        follow_scrolling(mut d.runner, mut d.state)
     }
     loop {
         match d.jobs.try_recv() {
@@ -73,6 +74,15 @@ priv fn Desk.click(mut d: Desk, x: i32, y: i32) needs { ui.WindowHost, Native } 
     d.input(ui.engine.EV_MOVE, x * 16, y * 16)
     d.input(ui.engine.EV_DOWN, x * 16, y * 16)
     d.input(ui.engine.EV_UP, x * 16, y * 16)
+}
+
+/// Clicks the middle of a control.
+priv fn Desk.click_on(mut d: Desk, id: ui.Id) needs { ui.WindowHost, Native } {
+    let .Some(slot) = d.runner.take_slot(0) else { return }
+    let found = slot.session.scene.rect_of(id)
+    d.runner.restore_slot(0, move slot)
+    assert found.is_some()
+    if found is .Some(at) { d.click((at.x + at.w / 2.0).to_i32(), (at.y + at.h / 2.0).to_i32()) }
 }
 
 priv fn Desk.picture(mut d: Desk) -> Vec<u8> needs { ui.WindowHost, Native } {
@@ -106,6 +116,16 @@ test "the history question takes the keyboard focus to Cancel, and gives it back
     }
 }
 
+test "a click on an entry's copy button copies its text, and one on the model button switches the model" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(3)
+        defer Desk.close(move d)
+        d.click_on(logbook_id().child("tx-2").child("head").child("copy"))
+        d.click_on(page_id().child("capture").child("controls").child("actions").child("switch"))
+        assert d.sent == [Job.Copy { id: "tx-2", text: "Transcript 2" }, Job.SwitchModel]
+    }
+}
+
 test "the mouse wheel over the logbook scrolls it, and back to the same picture" {
     provide { ui.WindowHost, Native } {
         let d = Desk.open(9)
@@ -118,6 +138,130 @@ test "the mouse wheel over the logbook scrolls it, and back to the same picture"
         d.input(ui.engine.EV_SCROLL, 0, 96 * 16)
         for _ in 0..20 { d.run() }
         assert d.picture() == before
+    }
+}
+
+/// Turns the wheel over a point of the window by `dy` points of content.
+priv fn Desk.wheel(mut d: Desk, x: i32, y: i32, dy: i32) needs { ui.WindowHost, Native } {
+    d.input(ui.engine.EV_MOVE, x * 16, y * 16)
+    d.input(ui.engine.EV_SCROLL, 0, -dy * 16)
+}
+
+/// The height by which a part scrolls, as Blood UI laid it out.
+priv fn Desk.overflow(mut d: Desk, x: f32, y: f32) -> f32 {
+    let .Some(slot) = d.runner.take_slot(0) else { return -1.0 }
+    let most = match slot.session.scene.scroll_range(x, y) {
+        .Some(range) => range.most
+        .None => 0.0
+    }
+    d.runner.restore_slot(0, move slot)
+    most
+}
+
+/// Sends a state with a log of `n` lines, and keeps the logbook.
+priv fn Desk.log(mut d: Desk, n: u64) needs { ui.WindowHost, Native } {
+    let lines: Vec<str> = []
+    for i in 0..n { lines.push("line $i") }
+    post_event(d.events, d.bell, .Seen {
+        session: Session { phase: .Idle, model_loaded: true, running: .Some(.Whisper), history: d.state.session.history.clone(), log: move lines }
+        saved: .Whisper
+    })
+    d.run()
+}
+
+/// How many pixels in the column at `x` points differ between two pictures, from `top` to `foot`.
+priv fn changed_in(a: Vec<u8>, b: Vec<u8>, width: u64, x: u64, top: u64, foot: u64) -> u64 {
+    let n: u64 = 0
+    for y in top * 2..foot * 2 {
+        let at = (y * width * 2 + x * 2) * 4
+        if a[at] != b[at] || a[at + 1] != b[at + 1] || a[at + 2] != b[at + 2] { n += 1 }
+    }
+    n
+}
+
+test "the wheel scrolls the page, the logbook and the log to their ends, and each has a bar that follows" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(9)
+        defer Desk.close(move d)
+        let fits = d.picture()
+        d.log(20)
+        // Opening the log makes the page higher than the window.
+        d.click(100, 1030)
+        assert d.state.logs_open && d.state.places.page == 0.0
+        let top = d.picture()
+        // The middle of the page's bar, 7 points right of the cards.
+        assert changed_in(fits, top, 540, 514, 100, 300) > 390
+        d.wheel(100, 60, 5000)
+        let page = d.state.places.page
+        assert page > 100.0 && (page - d.overflow(100.0, 60.0)).abs() < 0.6
+        assert changed_in(top, d.picture(), 540, 514, 30, 100) > 100
+        // The log stands at the foot of the page now, at its newest line.
+        let log = d.state.places.log
+        assert log > 100.0 && (log - d.overflow(100.0, 950.0)).abs() < 0.6
+        d.wheel(100, 950, -5000)
+        assert d.state.places.log == 0.0 && d.state.places.page == page
+        d.wheel(100, 60, -5000)
+        assert d.state.places.page == 0.0
+        d.wheel(100, 700, 5000)
+        let logbook = d.state.places.logbook
+        assert logbook > 100.0 && (logbook - d.overflow(100.0, 700.0)).abs() < 0.6
+        assert d.state.places.page == 0.0
+    }
+}
+
+test "the log shows its newest line again after each update, and stays where the user put it without one" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(1)
+        defer Desk.close(move d)
+        d.click(100, 1030)
+        for n in [20u64, 30] {
+            d.log(n)
+            d.wheel(100, 60, 5000)
+            assert d.state.places.log > 200.0 && (d.state.places.log - d.overflow(100.0, 950.0)).abs() < 0.6
+            d.wheel(100, 950, -5000)
+            d.run()
+            assert d.state.places.log == 0.0
+        }
+    }
+}
+
+test "nothing behind the history question shows through its card" {
+    provide { ui.WindowHost, Native } {
+        let pictures: Vec<Vec<u8>> = []
+        for n in [1u64, 9] {
+            let d = Desk.open(n)
+            defer Desk.close(move d)
+            // The count of entries lies behind the card, and so does the top of the logbook.
+            if n == 9 { d.wheel(100, 800, 60) }
+            d.state.confirming = true
+            d.runner.invalidate_all()
+            d.run()
+            pictures.push(d.picture())
+        }
+        let inside: u64 = 0
+        for x in 80..460u64 { inside += changed_in(pictures[0], pictures[1], 540, x, 455, 625) }
+        assert inside == 0
+        assert changed_in(pictures[0], pictures[1], 540, 100, 640, 900) > 0
+    }
+}
+
+test "scrolled content stays 12 points inside the rounded edge of the window" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(9)
+        defer Desk.close(move d)
+        d.log(20)
+        d.click(100, 1030)
+        let top = d.picture()
+        d.wheel(100, 60, 60)
+        let moved = d.picture()
+        assert d.state.places.page > 0.0
+        let edge: u64 = 0
+        let within: u64 = 0
+        for x in 30..500u64 {
+            edge += changed_in(top, moved, 540, x, 0, 17) + changed_in(top, moved, 540, x, 1060, 1080)
+            within += changed_in(top, moved, 540, x, 1030, 1058)
+        }
+        assert edge == 0 && within > 0
     }
 }
 
