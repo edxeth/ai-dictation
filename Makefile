@@ -1,4 +1,4 @@
-.PHONY: check format install-hooks
+.PHONY: check format install-hooks blood-native blood-check blood-build
 
 check:
 	.venv/bin/ruff check .
@@ -15,3 +15,25 @@ format:
 
 install-hooks:
 	sh .githooks/install
+
+# The Blood port (blood/). Not part of `check`: every commit runs that, also on
+# machines without Blood. README.md lists what these targets need.
+BLOOD ?= blood
+BLOOD_NATIVE := blood/pkg/tcpp/native/lib/libtranscribe.a
+
+# Built only when it is missing: it takes minutes and downloads its sources.
+$(BLOOD_NATIVE):
+	blood/pkg/tcpp/build-native.sh
+
+blood-native: $(BLOOD_NATIVE)
+
+blood-check: blood-native
+	cd blood && $(BLOOD) check
+	cd blood && $(BLOOD) lint
+	cd blood && $(BLOOD) test
+
+# `local-ai-dictation gui` looks for the window beside its own file.
+blood-build: blood-native
+	mkdir -p blood/build
+	cd blood && $(BLOOD) build lad.cli.main -o build/local-ai-dictation
+	cd blood && $(BLOOD) build lad.gui.main -o build/local-ai-dictation-window
