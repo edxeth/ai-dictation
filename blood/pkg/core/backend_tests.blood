@@ -1,0 +1,128 @@
+namespace lad.core
+
+const STATE_FILE: str = "/state/local-ai-dictation/backend.json"
+
+/// The saved backend when the state file holds `text`.
+priv fn backend_saved_as(text: str) -> Backend needs { std.sys.Env, std.sys.Fs } fails { InvalidValue, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/state/local-ai-dictation")?
+    std.sys.write_text(STATE_FILE, text)?
+    get_backend()?
+}
+
+test "every backend keeps its id, label and place in the switching order" {
+    let expected: [(str, str); 9] = [
+        ("whisper", "Whisper"),
+        ("parakeet", "Parakeet Ultra"),
+        ("parakeet-redux", "Parakeet Redux"),
+        ("bark", "Bark 3.0"),
+        ("bark-pro", "Bark 3.0 Pro"),
+        ("cohere", "Cohere 2"),
+        ("cohere-nano", "Cohere 2 Nano"),
+        ("tstt", "tstt"),
+        ("willow", "Willow"),
+    ]
+    for i in 0..expected.len() {
+        assert BACKENDS[i].id() == expected[i].0
+        assert BACKENDS[i].label() == expected[i].1
+    }
+}
+
+test "the Kestrel runtime serves exactly the Parakeet and Bark backends" {
+    let ids = [b.id() for b in BACKENDS if b.is_kestrel()]
+    assert std.text.join(ids, " ") == "parakeet parakeet-redux bark bark-pro"
+}
+
+test "transcribe.cpp serves exactly the Cohere backends" {
+    let ids = [b.id() for b in BACKENDS if b.is_cohere()]
+    assert std.text.join(ids, " ") == "cohere cohere-nano"
+}
+
+test "a backend id is read without regard to case and surrounding whitespace" {
+    assert Backend.from_id(" Bark-Pro\n")? == Backend.BarkPro
+}
+
+test "an unknown backend id is refused by name" {
+    let shown = try { Backend.from_id("bark-ultra")?.id() } catch { e => "$e" }
+    assert shown == "Invalid backend: 'bark-ultra'"
+}
+
+test "the state file is under XDG_STATE_HOME, then HOME, then in /tmp" {
+    provide { std.sys.Env.Test } {
+        assert state_path() == "/tmp/local-ai-dictation-backend.json"
+        std.sys.Env.Test.set("HOME", "/home/u")
+        assert state_path() == "/home/u/.local/state/local-ai-dictation/backend.json"
+        std.sys.Env.Test.set("XDG_STATE_HOME", "")
+        assert state_path() == "/home/u/.local/state/local-ai-dictation/backend.json"
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state/")
+        assert state_path() == STATE_FILE
+    }
+}
+
+test "without a state file the backend is Whisper" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        assert get_backend()? == Backend.Whisper
+    }
+}
+
+test "a set backend is read back, and toggling visits every backend once" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        set_backend(.Whisper)?
+        assert get_backend()? == Backend.Whisper
+        assert std.sys.Fs.read_text(STATE_FILE)? == "{\"backend\": \"whisper\"}\n"
+        let cycle: [Backend; 9] = [
+            Backend.Parakeet,
+            Backend.ParakeetRedux,
+            Backend.Bark,
+            Backend.BarkPro,
+            Backend.Cohere,
+            Backend.CohereNano,
+            Backend.Tstt,
+            Backend.Willow,
+            Backend.Whisper,
+        ]
+        for expected in cycle {
+            assert toggle_backend()? == expected
+            assert get_backend()? == expected
+        }
+    }
+}
+
+test "setting a backend writes through a symlinked state file" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        std.sys.Fs.make_dir_all("/state/local-ai-dictation")?
+        std.sys.write_text("/dotfile.json", "{}")?
+        std.sys.Fs.symlink("/dotfile.json", STATE_FILE)?
+        set_backend(.Tstt)?
+        assert std.sys.Fs.read_text("/dotfile.json")? == "{\"backend\": \"tstt\"}\n"
+    }
+}
+
+test "a state file without a usable selection means Whisper" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        for text in ["", "{\"backend\": \"bark\"", "[\"bark\"]", "{}", "{\"backend\": null}", "{\"backend\": \"\"}"] {
+            assert backend_saved_as(text)? == Backend.Whisper
+        }
+    }
+}
+
+test "a state file that names an unknown backend fails instead of switching silently" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        let refused = try { let _ = backend_saved_as("{\"backend\": \"bark-ultra\"}")?; "" } catch {
+            InvalidValue { value, .. } => value
+            _ => ?
+        }
+        assert refused == "bark-ultra"
+    }
+}
+
+test "the backend command's JSON names the backend and the state file" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        assert std.json.encode(backend_payload(.Parakeet)) == "{\"backend\":\"parakeet\",\"state_path\":\"/state/local-ai-dictation/backend.json\"}"
+    }
+}

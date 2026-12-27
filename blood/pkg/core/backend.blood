@@ -1,0 +1,141 @@
+// The selectable speech backends, and the state file that remembers the selection.
+namespace lad.core
+
+/// A speech backend. The variants stand in switching order.
+@derive(Copy, Eq)
+pub enum Backend {
+    Whisper
+    Parakeet
+    ParakeetRedux
+    Bark
+    BarkPro
+    Cohere
+    CohereNano
+    Tstt
+    Willow
+}
+
+/// Every backend, in switching order.
+pub const BACKENDS: [Backend; 9] = [
+    Backend.Whisper,
+    Backend.Parakeet,
+    Backend.ParakeetRedux,
+    Backend.Bark,
+    Backend.BarkPro,
+    Backend.Cohere,
+    Backend.CohereNano,
+    Backend.Tstt,
+    Backend.Willow,
+]
+
+pub const DEFAULT_BACKEND: Backend = Backend.Whisper
+
+/// The id in the state file, the config file, the environment, the command line and the bridge.
+/// `parakeet` stays the id of Parakeet Ultra, so selections saved by earlier releases stay valid.
+pub fn Backend.id(b: Backend) -> str {
+    match b {
+        .Whisper => "whisper"
+        .Parakeet => "parakeet"
+        .ParakeetRedux => "parakeet-redux"
+        .Bark => "bark"
+        .BarkPro => "bark-pro"
+        .Cohere => "cohere"
+        .CohereNano => "cohere-nano"
+        .Tstt => "tstt"
+        .Willow => "willow"
+    }
+}
+
+/// The name shown to users.
+pub fn Backend.label(b: Backend) -> str {
+    match b {
+        .Whisper => "Whisper"
+        .Parakeet => "Parakeet Ultra"
+        .ParakeetRedux => "Parakeet Redux"
+        .Bark => "Bark 3.0"
+        .BarkPro => "Bark 3.0 Pro"
+        .Cohere => "Cohere 2"
+        .CohereNano => "Cohere 2 Nano"
+        .Tstt => "tstt"
+        .Willow => "Willow"
+    }
+}
+
+/// Whether the Kestrel runtime serves this backend.
+pub fn Backend.is_kestrel(b: Backend) -> bool { b is .Parakeet | .ParakeetRedux | .Bark | .BarkPro }
+
+/// Whether this backend is a Cohere Transcribe model on transcribe.cpp.
+pub fn Backend.is_cohere(b: Backend) -> bool { b is .Cohere | .CohereNano }
+
+/// The backend named `text`, ignoring case and surrounding whitespace. Empty text is refused here.
+pub fn Backend.from_id(text: str) -> Backend fails { InvalidValue } {
+    let id = folded(text)
+    for b in BACKENDS {
+        if b.id() == id { return b }
+    }
+    fail InvalidValue { what: "backend", value: text.clone() }
+}
+
+/// `text` without surrounding whitespace and in lower case, as ids and switches are compared.
+priv fn folded(text: str) -> str { std.text.ascii_lower_str(text.trim()) }
+
+/// `$XDG_STATE_HOME/local-ai-dictation/backend.json`, else the same under `$HOME/.local/state`,
+/// else a file in `/tmp`. An empty variable counts as unset, and so does one that isn't UTF-8.
+pub fn state_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(state) {
+        return std.path.join(state, "local-ai-dictation/backend.json")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.join(home, ".local/state/local-ai-dictation/backend.json")
+    }
+    "/tmp/local-ai-dictation-backend.json"
+}
+
+/// The saved backend. A missing, unreadable or malformed state file means the default; a readable
+/// one that names an unknown backend fails.
+pub fn get_backend() -> Backend needs { std.sys.Env, std.sys.Fs } fails { InvalidValue } {
+    let text = std.sys.Fs.read_text(state_path()) ?? ""
+    let saved = std.json.decode<std.json.Value>(text) ?? std.json.Value.Null
+    let .Object { keys, values } = saved else { return DEFAULT_BACKEND }
+    let found: Option<u64> = .None
+    for i in 0..keys.len() {
+        if keys[i] == "backend" { found = .Some(i) }
+    }
+    let .Some(at) = found else { return DEFAULT_BACKEND }
+    match values[at] {
+        .Null => DEFAULT_BACKEND
+        .Str(id) => if id.is_empty() { DEFAULT_BACKEND } else { Backend.from_id(id)? }
+        _ => fail InvalidValue { what: "backend", value: "${values[at]}" }
+    }
+}
+
+/// Saves `b` as the selected backend, in place, so a symlinked state file stays a symlink.
+pub fn set_backend(b: Backend) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path = state_path()
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "{\"backend\": \"${b.id()}\"}\n")?
+}
+
+/// Selects and saves the backend after the saved one, and starts over after the last.
+pub fn toggle_backend() -> Backend needs { std.sys.Env, std.sys.Fs } fails { InvalidValue, std.sys.IoError } {
+    let current = get_backend()?
+    let next = DEFAULT_BACKEND
+    for i in 0..BACKENDS.len() - 1 {
+        if BACKENDS[i] == current { next = BACKENDS[i + 1] }
+    }
+    set_backend(next)?
+    next
+}
+
+/// What `backend get|set|toggle --json` prints.
+@derive(std.Json)
+pub struct BackendPayload {
+    pub backend: str
+    pub state_path: str
+}
+
+pub fn backend_payload(b: Backend) -> BackendPayload needs { std.sys.Env } {
+    BackendPayload { backend: b.id(), state_path: state_path() }
+}

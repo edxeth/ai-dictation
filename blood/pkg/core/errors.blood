@@ -1,0 +1,86 @@
+// Issue codes, exit statuses and the errors the app reports.
+namespace lad.core
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_ERROR: u8 = 1
+pub const EXIT_RECORDING_BLOCKED: u8 = 2
+pub const EXIT_DEGRADED: u8 = 3
+
+@derive(Copy, Eq)
+pub enum IssueCode {
+    AudioBackendUnreachable
+    AudioNoInputDevice
+    ClipboardUnavailable
+    CudaUnavailable
+    ModelCacheMissing
+    ModelImportFailed
+    ModelTranscribeFailed
+    WillowAuthRequired
+}
+
+/// The code as users and the bridge's clients see it.
+pub fn IssueCode.id(c: IssueCode) -> str {
+    match c {
+        .AudioBackendUnreachable => "AUDIO_BACKEND_UNREACHABLE"
+        .AudioNoInputDevice => "AUDIO_NO_INPUT_DEVICE"
+        .ClipboardUnavailable => "CLIPBOARD_UNAVAILABLE"
+        .CudaUnavailable => "CUDA_UNAVAILABLE"
+        .ModelCacheMissing => "MODEL_CACHE_MISSING"
+        .ModelImportFailed => "MODEL_IMPORT_FAILED"
+        .ModelTranscribeFailed => "MODEL_TRANSCRIBE_FAILED"
+        .WillowAuthRequired => "WILLOW_AUTH_REQUIRED"
+    }
+}
+
+/// Why a backend gave no text for audio that passed the speech check.
+@derive(Copy, Eq)
+pub enum NoText {
+    /// It answered with an empty text.
+    EmptyResult
+    /// It closed the session normally without sending a result.
+    ClosedWithoutResult
+}
+
+/// The outcome a kept recording is filed under.
+pub fn NoText.outcome(n: NoText) -> str {
+    match n {
+        .EmptyResult => "empty_result"
+        .ClosedWithoutResult => "closed_without_result"
+    }
+}
+
+/// A failure the app reports with a stable code. Python's `AudioError` is an `Audio*` code and its
+/// `ModelError` any other; its `NoTextError` classes are `no_text`.
+pub struct AppError {
+    pub code: IssueCode
+    pub message: str
+    pub no_text: Option<NoText> = .None
+}
+
+impl std.Show for AppError {
+    fn show(e: AppError, mut s: str) { s.push("${e.code.id()}: ${e.message}") }
+}
+
+/// A setting whose value isn't allowed.
+pub struct InvalidValue {
+    pub what: str
+    pub value: str
+}
+
+impl std.Show for InvalidValue {
+    fn show(e: InvalidValue, mut s: str) { s.push("Invalid ${e.what}: '${e.value}'") }
+}
+
+/// A config file that isn't valid TOML.
+pub struct BadConfigFile {
+    pub path: str
+    pub line: u64
+    pub col: u64
+    pub reason: str
+}
+
+impl std.Show for BadConfigFile {
+    fn show(e: BadConfigFile, mut s: str) {
+        s.push("Invalid config file ${e.path}: ${e.reason} (at line ${e.line}, column ${e.col})")
+    }
+}

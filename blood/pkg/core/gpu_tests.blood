@@ -1,0 +1,26 @@
+namespace lad.core
+
+priv fn loaded_with(modules: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc")?
+    std.sys.write_text("/proc/modules", modules)?
+    nvidia_driver_loaded()
+}
+
+test "the NVIDIA core module and its companions count as a loaded driver" {
+    provide { std.sys.MemFs } {
+        assert loaded_with("nvidia 123 0 - Live 0x0\n")?
+        assert loaded_with("nvidia_drm 123 0 - Live 0x0\n")?
+        assert loaded_with("snd_hda_intel 123 0 - Live 0x0\nnvidia_uvm 456 0 - Live 0x0\n")?
+    }
+}
+
+test "modules that only mention nvidia don't count as a loaded driver" {
+    provide { std.sys.MemFs } {
+        assert !loaded_with("nvidiafb 123 0 - Live 0x0\n")?
+        assert !loaded_with("drm 123 1 nvidia_drm, Live 0x0\n")?
+    }
+}
+
+test "a missing module list counts as no driver" {
+    provide { std.sys.MemFs } { assert !nvidia_driver_loaded() }
+}

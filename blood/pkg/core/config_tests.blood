@@ -1,0 +1,220 @@
+namespace lad.core
+
+const CONFIG_DIR: str = "/home/u/.config/local-ai-dictation"
+
+/// Every setting, each different from what the environment and command line cases set.
+const FULL_FILE: str = """
+    backend = "bark"
+    cpu = false
+    input_device = "USB Mic"
+    vad = false
+    max_silence_ms = 1800
+    min_speech_ms = 450
+    vad_mode = 1
+    format = "text"
+    output_file = "from-config.txt"
+    clipboard = true
+    debug = false
+    """
+
+priv fn write_config(text: str) needs { std.sys.Env.TestControl, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("HOME", "/home/u")
+    std.sys.Fs.make_dir_all(CONFIG_DIR)?
+    std.sys.write_text("$CONFIG_DIR/config.toml", text)?
+}
+
+priv fn set_env(field: str, value: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("LOCAL_AI_DICTATION_$field", value)
+}
+
+test "without any source the defaults apply" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let c = resolve_config(Overrides {})?
+        assert c.backend == Backend.Whisper
+        assert !c.cpu
+        assert c.input_device.is_none()
+        assert !c.vad
+        assert c.max_silence_ms == 1200
+        assert c.min_speech_ms == 300
+        assert c.vad_mode == 2
+        assert c.format == TranscriptFormat.Text
+        assert c.output_file.is_none()
+        assert c.clipboard
+        assert !c.debug
+        assert c.log_file == "transcriber.debug.log"
+        assert !c.list_devices
+    }
+}
+
+test "every backend is accepted from the config file, the environment and the command line" {
+    for b in BACKENDS {
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            assert resolve_config(Overrides { backend: .Some(b) })?.backend == b
+            write_config("backend = \"${b.id()}\"\n")?
+            assert resolve_config(Overrides {})?.backend == b
+        }
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            set_env("BACKEND", b.id())
+            assert resolve_config(Overrides {})?.backend == b
+        }
+    }
+}
+
+test "the saved backend applies until a source names another" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        set_backend(.Cohere)?
+        assert resolve_config(Overrides {})?.backend == Backend.Cohere
+        write_config("backend = \"tstt\"\n")?
+        assert resolve_config(Overrides {})?.backend == Backend.Tstt
+    }
+}
+
+test "an unknown backend in the config file is refused by name, also when it's overridden" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        write_config("backend = \"bark-ultra\"\n")?
+        let refused = try { let _ = resolve_config(Overrides { backend: .Some(.Whisper) })?; "" } catch {
+            InvalidValue { value, .. } => value
+            _ => ?
+        }
+        assert refused == "bark-ultra"
+    }
+}
+
+test "a config file that isn't TOML is refused with its path" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        write_config("cpu = \n")?
+        let refused = try { let _ = resolve_config(Overrides {})?; "" } catch {
+            BadConfigFile { path, .. } => path
+            _ => ?
+        }
+        assert refused == "/home/u/.config/local-ai-dictation/config.toml"
+    }
+}
+
+test "the config file overrides the defaults" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        write_config("""
+            backend = "bark"
+            cpu = true
+            input_device = "USB Mic"
+            vad = true
+            max_silence_ms = 1800
+            min_speech_ms = 450
+            vad_mode = 1
+            format = "json"
+            output_file = "transcript.json"
+            clipboard = false
+            debug = true
+            """)?
+        let c = resolve_config(Overrides {})?
+        assert c.backend == Backend.Bark
+        assert c.cpu
+        assert c.input_device == .Some(.Name("USB Mic"))
+        assert c.vad
+        assert c.max_silence_ms == 1800
+        assert c.min_speech_ms == 450
+        assert c.vad_mode == 1
+        assert c.format == TranscriptFormat.Json
+        assert c.output_file == .Some("transcript.json")
+        assert !c.clipboard
+        assert c.debug
+    }
+}
+
+test "the environment overrides the config file" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        write_config(FULL_FILE)?
+        set_env("BACKEND", "whisper")
+        set_env("CPU", "1")
+        set_env("INPUT_DEVICE", "9")
+        set_env("VAD", "true")
+        set_env("MAX_SILENCE_MS", "900")
+        set_env("MIN_SPEECH_MS", "700")
+        set_env("VAD_MODE", "3")
+        set_env("FORMAT", "json")
+        set_env("OUTPUT_FILE", "from-env.json")
+        set_env("CLIPBOARD", "0")
+        set_env("DEBUG", "yes")
+        let c = resolve_config(Overrides {})?
+        assert c.backend == Backend.Whisper
+        assert c.cpu
+        assert c.input_device == .Some(.Index(9))
+        assert c.vad
+        assert c.max_silence_ms == 900
+        assert c.min_speech_ms == 700
+        assert c.vad_mode == 3
+        assert c.format == TranscriptFormat.Json
+        assert c.output_file == .Some("from-env.json")
+        assert !c.clipboard
+        assert c.debug
+    }
+}
+
+test "the command line overrides the environment" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        write_config(FULL_FILE)?
+        set_env("BACKEND", "whisper")
+        set_env("CPU", "0")
+        set_env("INPUT_DEVICE", "9")
+        set_env("VAD", "false")
+        set_env("MAX_SILENCE_MS", "900")
+        set_env("MIN_SPEECH_MS", "700")
+        set_env("VAD_MODE", "3")
+        set_env("FORMAT", "text")
+        set_env("OUTPUT_FILE", "from-env.json")
+        set_env("CLIPBOARD", "1")
+        set_env("DEBUG", "false")
+        let c = resolve_config(Overrides {
+            backend: .Some(.Willow),
+            cpu: .Some(true),
+            input_device: .Some("Studio Mic"),
+            vad: .Some(true),
+            max_silence_ms: .Some(1500),
+            min_speech_ms: .Some(350),
+            vad_mode: .Some(2),
+            format: .Some(.Json),
+            output_file: .Some("from-cli.json"),
+            clipboard: .Some(false),
+            debug: .Some(true),
+            log_file: .Some("d.log"),
+            list_devices: true,
+        })?
+        assert c.backend == Backend.Willow
+        assert c.cpu
+        assert c.input_device == .Some(.Name("Studio Mic"))
+        assert c.vad
+        assert c.max_silence_ms == 1500
+        assert c.min_speech_ms == 350
+        assert c.vad_mode == 2
+        assert c.format == TranscriptFormat.Json
+        assert c.output_file == .Some("from-cli.json")
+        assert !c.clipboard
+        assert c.debug
+        assert c.log_file == "d.log"
+        assert c.list_devices
+    }
+}
+
+test "a blank device or output file clears what an earlier source set" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        write_config(FULL_FILE)?
+        set_env("INPUT_DEVICE", "")
+        let c = resolve_config(Overrides { output_file: .Some(" ") })?
+        assert c.input_device.is_none()
+        assert c.output_file.is_none()
+    }
+}
+
+test "a switch that is neither on nor off and a number with letters are refused" {
+    for pair in [("CPU", "maybe"), ("VAD_MODE", "2x")] {
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            set_env(pair.0, pair.1)
+            let refused = try { let _ = resolve_config(Overrides {})?; "" } catch {
+                InvalidValue { value, .. } => value
+                _ => ?
+            }
+            assert refused == pair.1
+        }
+    }
+}

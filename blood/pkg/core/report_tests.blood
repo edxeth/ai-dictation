@@ -1,0 +1,11 @@
+namespace lad.core
+
+test "an app error reads as its code and message" {
+    let e = AppError { code: .ModelCacheMissing, message: "Run setup first" }
+    assert "$e" == "MODEL_CACHE_MISSING: Run setup first"
+}
+
+test "a doctor issue's JSON has a lower-case severity and a null for no remediation" {
+    let issue = DoctorIssue { code: "CUDA_UNAVAILABLE", severity: .Warn, message: "m" }
+    assert std.json.encode(issue) == "{\"code\":\"CUDA_UNAVAILABLE\",\"severity\":\"warn\",\"message\":\"m\",\"remediation\":null}"
+}

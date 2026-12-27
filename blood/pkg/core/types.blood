@@ -1,0 +1,68 @@
+// Plain data shared by the app: reports, devices and transcription results.
+namespace lad.core
+
+@derive(std.Json)
+pub struct AudioDevice {
+    pub id: i64
+    pub name: str
+    pub default_sample_rate: u32
+    pub max_input_channels: u32
+    pub host_api: str = "unknown"
+    pub is_default_candidate: bool = false
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum IssueSeverity {
+    Warn
+    Fail
+}
+
+@derive(std.Json)
+pub struct DoctorIssue {
+    pub code: str
+    pub severity: IssueSeverity
+    pub message: str
+    pub remediation: Option<str> = .None
+}
+
+/// What `doctor --json` prints. Each section holds the keys its check found.
+@derive(std.Json)
+pub struct DoctorReport {
+    pub schema_version: u32 = 1
+    pub platform: Map<str, std.json.Value> = Map.new()
+    pub wsl: Map<str, std.json.Value> = Map.new()
+    pub env: Map<str, std.json.Value> = Map.new()
+    pub pulse: Map<str, std.json.Value> = Map.new()
+    pub audio_devices: Vec<AudioDevice> = []
+    pub clipboard: Map<str, std.json.Value> = Map.new()
+    pub cuda: Map<str, std.json.Value> = Map.new()
+    pub model: Map<str, std.json.Value> = Map.new()
+    pub status: Map<str, std.json.Value> = Map.new()
+}
+
+/// What `benchmark --json` prints.
+@derive(std.Json)
+pub struct BenchmarkReport {
+    pub schema_version: u32 = 1
+    pub fixture: str = ""
+    pub runs: u64 = 0
+    pub device: str = "cpu"
+    pub load_ms: f64 = 0.0
+    pub run_ms: Vec<f64> = []
+    pub mean_transcribe_ms: f64 = 0.0
+    pub median_transcribe_ms: f64 = 0.0
+    pub p95_transcribe_ms: f64 = 0.0
+    pub total_ms: f64 = 0.0
+    pub transcript: str = ""
+    pub normalized_transcript: Option<str> = .None
+    pub expected_text: Option<str> = .None
+    pub normalized_match: Option<bool> = .None
+}
+
+pub struct TranscriptionResult {
+    pub text: str
+    pub normalized_text: Option<str> = .None
+    pub device: Option<str> = .None
+    pub metadata: Map<str, std.json.Value> = Map.new()
+}

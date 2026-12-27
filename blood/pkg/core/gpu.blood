@@ -1,0 +1,22 @@
+// Tells whether the NVIDIA driver is loaded without loading or waking it.
+namespace lad.core
+
+/// Whether a proprietary NVIDIA kernel module is loaded. Reads only the kernel's module list, which
+/// opens no device. A list that can't be read counts as not loaded.
+pub fn nvidia_driver_loaded() -> bool needs { std.sys.Fs } {
+    let modules = std.sys.Fs.read("/proc/modules") ?? []
+    names_nvidia_module(modules)
+}
+
+/// Whether a line starts with `nvidia` or `nvidia_<part>` as the whole module name, so `nvidiafb`
+/// doesn't count.
+priv fn names_nvidia_module(modules: [u8]) -> bool {
+    let at: u64 = 0
+    while at < modules.len() {
+        let start = at
+        let end = std.bytes.next_line(modules, mut at)
+        let name = modules[start..std.bytes.find_byte(modules, start, end, ' ')]
+        if name.eq("nvidia") || (name.starts_with("nvidia_") && name.len() > 7) { return true }
+    }
+    false
+}

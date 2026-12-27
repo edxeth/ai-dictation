@@ -1,0 +1,191 @@
+// Settings from the saved backend, the config file, the environment and the command line.
+namespace lad.core
+
+@derive(Copy, Eq)
+pub enum TranscriptFormat {
+    Text
+    Json
+}
+
+/// An input device, by its index in the device list or by name.
+@derive(Eq)
+pub enum InputDevice {
+    Index { index: i64 }
+    Name { name: str }
+}
+
+pub struct DictationConfig {
+    pub backend: Backend = DEFAULT_BACKEND
+    pub cpu: bool = false
+    pub input_device: Option<InputDevice> = .None
+    pub vad: bool = false
+    pub max_silence_ms: i64 = 1200
+    pub min_speech_ms: i64 = 300
+    pub vad_mode: i64 = 2
+    pub format: TranscriptFormat = TranscriptFormat.Text
+    pub output_file: Option<str> = .None
+    pub clipboard: bool = true
+    pub debug: bool = false
+    pub log_file: str = "transcriber.debug.log"
+    pub list_devices: bool = false
+}
+
+/// What the command line sets. `.None` is an option that wasn't given. `input_device` and
+/// `output_file` are the text as typed: a blank one clears the setting.
+pub struct Overrides {
+    pub backend: Option<Backend> = .None
+    pub cpu: Option<bool> = .None
+    pub input_device: Option<str> = .None
+    pub vad: Option<bool> = .None
+    pub max_silence_ms: Option<i64> = .None
+    pub min_speech_ms: Option<i64> = .None
+    pub vad_mode: Option<i64> = .None
+    pub format: Option<TranscriptFormat> = .None
+    pub output_file: Option<str> = .None
+    pub clipboard: Option<bool> = .None
+    pub debug: Option<bool> = .None
+    pub log_file: Option<str> = .None
+    pub list_devices: bool = false
+}
+
+/// Each environment variable and the config file key it sets.
+const ENV_FIELDS: [(str, str); 11] = [
+    ("LOCAL_AI_DICTATION_BACKEND", "backend"),
+    ("LOCAL_AI_DICTATION_CPU", "cpu"),
+    ("LOCAL_AI_DICTATION_INPUT_DEVICE", "input_device"),
+    ("LOCAL_AI_DICTATION_VAD", "vad"),
+    ("LOCAL_AI_DICTATION_MAX_SILENCE_MS", "max_silence_ms"),
+    ("LOCAL_AI_DICTATION_MIN_SPEECH_MS", "min_speech_ms"),
+    ("LOCAL_AI_DICTATION_VAD_MODE", "vad_mode"),
+    ("LOCAL_AI_DICTATION_FORMAT", "format"),
+    ("LOCAL_AI_DICTATION_OUTPUT_FILE", "output_file"),
+    ("LOCAL_AI_DICTATION_CLIPBOARD", "clipboard"),
+    ("LOCAL_AI_DICTATION_DEBUG", "debug"),
+]
+
+/// `$HOME/.config/local-ai-dictation/config.toml`, or `.None` without a `HOME`.
+pub fn config_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.home_dir() else { return .None }
+    .Some(std.path.join(home, ".config/local-ai-dictation/config.toml"))
+}
+
+/// The settings to run with. Later sources win: the defaults, the saved backend, the config file,
+/// the environment, then `cli`. Every source is checked, also where a later one overrides it.
+pub fn resolve_config(cli: Overrides) -> DictationConfig needs { std.sys.Env, std.sys.Fs } fails { InvalidValue, BadConfigFile, std.sys.IoError } {
+    let config = DictationConfig { backend: get_backend()? }
+    apply_file(mut config)?
+    for field in ENV_FIELDS {
+        if std.sys.Env.var(field.0) is .Some(text) { set_field(mut config, field.1, .Str(text))? }
+    }
+    apply_cli(mut config, cli)
+    config
+}
+
+priv fn apply_file(mut config: DictationConfig) needs { std.sys.Env, std.sys.Fs } fails { InvalidValue, BadConfigFile, std.sys.IoError } {
+    let .Some(path) = config_path() else { return }
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound | .NotDir => return
+        _ => ?
+    }
+    let table = try { toml.parse_bytes_with(bytes, .V1_0)? } catch {
+        toml.Error { line, col, msg, .. } => fail BadConfigFile { path, line, col, reason: msg }
+    }
+    let .Table(entries) = table else { return }
+    for entry in entries { set_field(mut config, entry.key, entry.value)? }
+}
+
+/// Sets the field that config file key `key` names. Unknown keys are ignored.
+priv fn set_field(mut config: DictationConfig, key: str, value: toml.Value) fails { InvalidValue } {
+    match key {
+        "backend" => config.backend = Backend.from_id(text_of(key, value)?)?
+        "cpu" => config.cpu = bool_of(key, value)?
+        "input_device" => config.input_device = device_of(text_of(key, value)?)
+        "vad" => config.vad = bool_of(key, value)?
+        "max_silence_ms" => config.max_silence_ms = int_of(key, value)?
+        "min_speech_ms" => config.min_speech_ms = int_of(key, value)?
+        "vad_mode" => config.vad_mode = int_of(key, value)?
+        "format" => config.format = format_of(text_of(key, value)?)?
+        "output_file" => config.output_file = non_blank(text_of(key, value)?)
+        "clipboard" => config.clipboard = bool_of(key, value)?
+        "debug" => config.debug = bool_of(key, value)?
+        _ => {}
+    }
+}
+
+priv fn apply_cli(mut config: DictationConfig, cli: Overrides) {
+    config.backend = cli.backend ?? config.backend
+    config.cpu = cli.cpu ?? config.cpu
+    if cli.input_device is .Some(text) { config.input_device = device_of(text) }
+    config.vad = cli.vad ?? config.vad
+    config.max_silence_ms = cli.max_silence_ms ?? config.max_silence_ms
+    config.min_speech_ms = cli.min_speech_ms ?? config.min_speech_ms
+    config.vad_mode = cli.vad_mode ?? config.vad_mode
+    config.format = cli.format ?? config.format
+    if cli.output_file is .Some(text) { config.output_file = non_blank(text) }
+    config.clipboard = cli.clipboard ?? config.clipboard
+    config.debug = cli.debug ?? config.debug
+    if cli.log_file is .Some(path) { config.log_file = path.clone() }
+    config.list_devices = cli.list_devices
+}
+
+/// `value` as the text Python's `str` gives a scalar.
+priv fn text_of(key: str, value: toml.Value) -> str fails { InvalidValue } {
+    match value {
+        .Str(text) => text.clone()
+        .Int(n) => "$n"
+        .Float(x) => "$x"
+        .Bool(on) => if on { "True" } else { "False" }
+        .DateTime { raw, .. } => raw.clone()
+        .Array(_) | .Table(_) => fail InvalidValue { what: key.clone(), value: toml.encode_json(value, false) }
+    }
+}
+
+priv fn bool_of(key: str, value: toml.Value) -> bool fails { InvalidValue } {
+    let text = text_of(key, value)?
+    match folded(text) {
+        "1" | "true" | "yes" | "on" => true
+        "0" | "false" | "no" | "off" => false
+        _ => fail InvalidValue { what: "boolean value", value: text }
+    }
+}
+
+priv fn format_of(text: str) -> TranscriptFormat fails { InvalidValue } {
+    match folded(text) {
+        "text" => .Text
+        "json" => .Json
+        _ => fail InvalidValue { what: "transcript format", value: text.clone() }
+    }
+}
+
+/// `value` as Python's `int` reads it: a float loses its fraction and a bool is 0 or 1.
+priv fn int_of(key: str, value: toml.Value) -> i64 fails { InvalidValue } {
+    match value {
+        .Int(n) => n
+        .Bool(on) => if on { 1 } else { 0 }
+        .Float(x) if x.is_finite() => x.to_i64()
+        _ => {
+            let text = text_of(key, value)?
+            let .Some(n) = parse_int(text) else { fail InvalidValue { what: key.clone(), value: text } }
+            n
+        }
+    }
+}
+
+/// A decimal integer with optional sign, surrounding whitespace and single `_` between digits.
+priv fn parse_int(text: str) -> Option<i64> {
+    let trimmed = text.trim()
+    if trimmed.starts_with("_") || trimmed.starts_with("+_") || trimmed.starts_with("-_") || trimmed.ends_with("_") || trimmed.contains("__") {
+        return .None
+    }
+    (try std.num.parse_i64(trimmed.replace("_", ""))).ok()
+}
+
+priv fn device_of(text: str) -> Option<InputDevice> {
+    let .Some(name) = non_blank(text) else { return .None }
+    if parse_int(name) is .Some(index) { .Some(.Index(index)) } else { .Some(.Name(name)) }
+}
+
+priv fn non_blank(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
