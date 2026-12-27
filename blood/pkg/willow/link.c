@@ -80,9 +80,20 @@ static void load_first_libcurl(void) {
     }
 }
 
+static size_t copy_message(const char *message, uint8_t *into, size_t cap) {
+    size_t len = strnlen(message, cap);
+    memcpy(into, message, len);
+    return len;
+}
+
 static bool load_libcurl(void) {
     pthread_once(&lib_once, load_first_libcurl);
     return lib_loaded;
+}
+
+// Why no session can use libcurl; returns the length, 0 when one can. Loads it.
+uint64_t lad_willow_libcurl_problem(uint8_t *into, size_t cap) {
+    return load_libcurl() ? 0 : copy_message(lib_error, into, cap);
 }
 
 // Keep in step with the constants in link.blood.
@@ -290,12 +301,6 @@ int32_t lad_willow_link_http_status(const struct link *l) { return (int32_t)l->h
 
 int32_t lad_willow_link_close_code(const struct link *l) { return l->close_code; }
 
-static size_t copy_message(const char *message, uint8_t *into, size_t cap) {
-    size_t len = strnlen(message, cap);
-    memcpy(into, message, len);
-    return len;
-}
-
 // The last failure or close reason; returns its length.
 uint64_t lad_willow_link_message(const struct link *l, uint8_t *into, size_t cap) {
     return copy_message(l->message, into, cap);
@@ -316,13 +321,22 @@ static size_t collect(char *data, size_t size, size_t count, void *user) {
     return len;
 }
 
+// Adds "`name``value`" to `headers`. False when the line would be cut off or there is no memory.
+static bool add_header(struct curl_slist **headers, const char *name, const char *value) {
+    char line[512];
+    int len = snprintf(line, sizeof line, "%s%s", name, value);
+    if (len < 0 || (size_t)len >= sizeof line) return false;
+    struct curl_slist *longer = lib.curl_slist_append(*headers, line);
+    if (longer != NULL) *headers = longer;
+    return longer != NULL;
+}
+
 // POSTs JSON to the sign-in service. Returns the HTTP status with the answer in `into`, or 0 with
 // an error message there. A cancel does not end it: an interrupted refresh would lose the login.
 int32_t lad_willow_post_json(const char *url, const char *api_key, const char *ca_file,
                              const uint8_t *body, size_t body_len, int64_t timeout_ms, uint8_t *into,
                              size_t cap, uint64_t *len) {
     char error[CURL_ERROR_SIZE] = "";
-    char line[512];
     long status = 0;
     struct sink sink = {.into = into, .cap = cap};
     if (!load_libcurl()) {
@@ -330,13 +344,13 @@ int32_t lad_willow_post_json(const char *url, const char *api_key, const char *c
         return 0;
     }
     CURL *easy = lib.curl_easy_init();
-    struct curl_slist *headers = lib.curl_slist_append(NULL, "Content-Type: application/json");
-    snprintf(line, sizeof line, "apikey: %s", api_key);
-    headers = lib.curl_slist_append(headers, line);
-    snprintf(line, sizeof line, "Authorization: Bearer %s", api_key);
-    headers = lib.curl_slist_append(headers, line);
+    struct curl_slist *headers = NULL;
+    bool complete = add_header(&headers, "Content-Type: application/json", "") &&
+                    add_header(&headers, "apikey: ", api_key) &&
+                    add_header(&headers, "Authorization: Bearer ", api_key);
+    if (!complete) snprintf(error, sizeof error, "the API key is too long for a header line, or memory ran out");
     CURLcode code = CURLE_OUT_OF_MEMORY;
-    if (easy != NULL && headers != NULL) {
+    if (easy != NULL && complete) {
         lib.curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, error);
         lib.curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
         lib.curl_easy_setopt(easy, CURLOPT_QUICK_EXIT, 1L);  // As in lad_willow_link_connect.

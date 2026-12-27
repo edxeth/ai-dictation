@@ -4,8 +4,8 @@ Package {
     entry: "lad.gui.main"
     deps: [
         Dep { name: "lad.core" }
-        Dep { name: "lad.output" }
-        Dep { name: "lad.tray", allow_ffi: true }
+        Dep { name: "lad.output", caps: [.Process] }
+        Dep { name: "lad.tray", caps: [.Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]
@@ -19,4 +19,6 @@ Package {
         }
         macos: Link { c_sources: ["native/cue_macos.c", "native/text_macos.c"], frameworks: ["AudioToolbox"] }
     }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    test_caps: [.Random, .Tty]
 }

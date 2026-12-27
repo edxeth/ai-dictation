@@ -344,6 +344,34 @@ test "a rejected refresh asks to sign in, and a failing service does not" {
     }
 }
 
+// A cut-off key would go out as a wrong one.
+test "a key that does not fit in its header line is refused and nothing is sent" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let service = listen_locally()?
+        defer std.sys.Net.close_quiet(move service)
+        // The longest that fits after "Authorization: Bearer ", and one more.
+        for fits in [true, false] {
+            let length: u64 = if fits { 489 } else { 490 }
+            let auth = service_at(service)?
+            let whole = service_at(service)?
+            auth.api_key = std.text.from_utf8(Vec.filled<u8>(length, 107))?
+            scope {
+                let tokens = fork { serve_http(service, [token_answer(1)]) }
+                let refreshed = try refresh(login_of("old", "first", 1.0), auth)
+                // The service ends after one request, so this one has to come when the first did not.
+                if !fits { let _ = try refresh(login_of("old", "second", 1.0), whole) }
+                let requests = std.tasks.Task.join_ok(move tokens)
+                assert requests.len() == 1 && requests[0].1.contains(if fits { "first" } else { "second" })
+                if fits {
+                    assert refreshed.is_ok() && header(requests[0].0, "authorization") == "Bearer ${auth.api_key}"
+                } else {
+                    assert refreshed is .Err(.LoginFailed(text)) && text.contains("API key is too long")
+                }
+            }
+        }
+    }
+}
+
 test "a login without an end time ends expires_in seconds from now" {
     provide { std.sys.Clock.Fixed } {
         // This clock stands at 0.

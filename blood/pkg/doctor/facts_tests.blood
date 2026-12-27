@@ -73,7 +73,7 @@ test "a computer without PulseAudio and clipboard programs still gets a whole re
 
 // Requirement: a backend without PyTorch starts no Python, so it cannot wake the NVIDIA card.
 test "only a PyTorch backend starts the helper, and a helper that cannot start is an import error" {
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.SystemProcess, std.sys.Env.Empty } {
         for backend in lad.core.BACKENDS {
             let found = ask_python(backend, ["/nonexistent/python"])
             assert !found.cuda.available
@@ -133,5 +133,37 @@ test "Willow without a login asks for one" {
         let found = model(.Willow, true, .None)?
         assert text(found, "import_error").starts_with("WILLOW_AUTH_REQUIRED: ")
         assert text(found, "detail") == "Willow cloud login is required"
+    }
+}
+
+/// Lowers the limit of open files of process $1 to the three that are open, so that it can open no
+/// library, and raises it again after a line on standard input.
+const KEEP_FILES_SHUT: str = """
+    prlimit --pid "$$1" --nofile=3: && echo shut
+    read -r _
+    prlimit --pid "$$1" --nofile=1024: && echo open
+    """
+
+// A login alone does not make Willow ready: without libcurl every session fails.
+@target(os: "linux")
+test "Willow with a login but without libcurl is not ready, and the advice is not to log in" {
+    provide { std.sys.Host, std.os.Libc, lad.willow.Native } {
+        let command = std.sys.command("sh")
+        command.args = ["-c", KEEP_FILES_SHUT, "sh", "${std.sys.Process.pid()}"]
+        let limiter = std.sys.spawn_io(command, std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() })?
+        defer limiter.abort()
+        let said = std.bytes.Bytes.new()
+        let _ = limiter.read_stdout_some(mut said)?
+        let environment = std.sys.EnvMap.from([("HOME", "/home/u"), ("WILLOW_ACCESS_TOKEN", "t")])?
+        let found = provide { std.sys.Env.Fixed(move environment) } { try model(.Willow, true, .None) }
+        limiter.write_all("\n")?
+        let _ = limiter.read_stdout_some(mut said)?
+        assert said.to_str()? == "shut\nopen\n"
+        let willow = found?
+        assert is_false(willow.get_view_str("import_ready"))
+        assert text(willow, "import_error").contains("libcurl")
+        let issues: Vec<lad.core.DoctorIssue> = []
+        model_issues(mut issues, willow, .Willow, false)
+        assert issues.len() == 1 && (issues[0].remediation ?? "").contains("libcurl")
     }
 }

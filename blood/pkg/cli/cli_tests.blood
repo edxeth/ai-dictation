@@ -312,8 +312,8 @@ layer Engine.Plain(broken: bool): lad.core.Engine {
     fn transcribe(samples: [i16], sample_rate: u32) -> lad.core.TranscriptionResult { lad.core.TranscriptionResult { text: "" } }
 }
 
-priv fn load_error(backend: lad.core.Backend, broken: bool) -> str needs { std.sys.Env, std.sys.Fs } {
-    let missing = missing_python(backend, python_path())
+priv fn load_error(backend: lad.core.Backend, broken: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { lad.core.InvalidValue } {
+    let missing = missing_python(backend, python_path(backend)?)
     provide { Engine.Plain(broken), Engine.WithPython(backend, move missing) } {
         if (try lad.core.Engine.load()) is .Err(e) { e.message.clone() } else { "" }
     }
@@ -323,15 +323,29 @@ test "a PyTorch backend without its Python fails to load and names the variable 
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("HOME", "/home/me")
         for b in [lad.core.Backend.Whisper, lad.core.Backend.BarkPro] {
-            assert load_error(b, false).contains("/home/me/.local/share/local-ai-dictation/venv/bin/python does not exist. Set LOCAL_AI_DICTATION_PYTHON")
+            assert load_error(b, false)?.contains("/home/me/.local/share/local-ai-dictation/venv/bin/python does not exist. Set LOCAL_AI_DICTATION_PYTHON")
         }
         // It runs without Python where CUDA is not usable.
-        assert load_error(.Parakeet, false) == ""
-        assert load_error(.Parakeet, true).contains("LOCAL_AI_DICTATION_PYTHON")
-        assert load_error(.Cohere, false) == ""
+        assert load_error(.Parakeet, false)? == ""
+        assert load_error(.Parakeet, true)?.contains("LOCAL_AI_DICTATION_PYTHON")
+        assert load_error(.Cohere, false)? == ""
         std.sys.Env.Test.set("LOCAL_AI_DICTATION_PYTHON", "/venv/python")
         std.sys.Fs.make_dir_all("/venv")?
         std.sys.write_text("/venv/python", "")?
-        assert load_error(.Whisper, false) == ""
+        assert load_error(.Whisper, false)? == ""
+    }
+}
+
+// A name would run whatever the `PATH` of the desktop finds first, with the app's audio.
+test "only a path names the Python of the helper, and backends without Python do not look at it" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_PYTHON", "python3")
+        for b in lad.core.BACKENDS {
+            let refused = (try python_path(b)).err()
+            assert refused.is_some() == (b == .Whisper || b.is_kestrel())
+            if refused is .Some(e) { assert e.what.contains("LOCAL_AI_DICTATION_PYTHON") && e.what.contains("path") && e.value == "python3" }
+        }
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_PYTHON", ".venv/bin/python")
+        assert python_path(.Whisper)? == ".venv/bin/python"
     }
 }

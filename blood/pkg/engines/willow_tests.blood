@@ -223,7 +223,15 @@ test "a login refresh holds up the end of a cancelled stream for a short time on
                 lad.core.Engine.end_stream()
                 // The refresh itself gives up after 8 s.
                 assert std.sys.Clock.now() - stopped_at < 5_000_000_000
+                // Two more sessions start before the refresh is done.
+                let second = try lad.core.Engine.start_stream()
+                lad.core.Engine.cancel_stream()
+                lad.core.Engine.end_stream()
+                let third = try lad.core.Engine.start_stream()
+                lad.core.Engine.cancel_stream()
                 open_gate("$home/answer") ?? ()
+                lad.core.Engine.end_stream()
+                assert second.is_ok() && third.is_ok()
                 assert ending(recording) == "heard 1000"
                 assert ending(recording) == "heard 1000"
             }

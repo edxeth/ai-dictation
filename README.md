@@ -746,7 +746,7 @@ The port builds two programs: `local-ai-dictation`, with the commands of the Pyt
 - **For the speech library** (transcribe.cpp): bash, curl, CMake, Ninja, a C++ compiler, and the shader compiler `glslc`. The build downloads 58 MB of pinned sources.
 - **For the main program:** Clang, and the headers of PipeWire (with SPA), PortAudio and libcurl
 - **For the window also:** the headers of D-Bus, FriBidi, Fontconfig, FreeType, HarfBuzz, Wayland, XCB and xkbcommon, and `wgpu-native` 29. Blood UI treats Wayland, XCB, xkbcommon and `wgpu-native` as optional: without them the window builds but cannot open.
-- **For the tests also:** WirePlumber, `pw-play`, `pw-dump`, `pw-cli`, `setpriv`, `dbus-daemon`, `dbus-monitor`, `dbus-test-tool`, `busctl`, `openssl` and `python3`
+- **For the tests also:** WirePlumber, `pw-play`, `pw-dump`, `pw-cli`, `setpriv`, `prlimit`, `dbus-daemon`, `dbus-monitor`, `dbus-test-tool`, `busctl`, `openssl` and `python3`
 
 The Arch packages on the machine that builds it: `clang cmake ninja shaderc libpipewire portaudio curl dbus fribidi fontconfig freetype2 harfbuzz wayland libxcb libxkbcommon`, and for the tests `pipewire pipewire-audio wireplumber`. `wgpu-native` is not in Arch's own repositories. The PipeWire, FreeType, HarfBuzz and D-Bus headers must be under `/usr/include`, because the manifests name those folders.
 
@@ -778,7 +778,7 @@ blood/build/local-ai-dictation bridge-toggle --port 8766
 
 ### Python for the PyTorch backends
 
-Whisper, Parakeet Redux, Bark 3.0 and Bark 3.0 Pro still run in Python, and so does Parakeet Ultra on CUDA. For them the program starts `local_ai_dictation.helper` with the Python at `$LOCAL_AI_DICTATION_PYTHON`, else at `~/.local/share/local-ai-dictation/venv/bin/python` (or under `$XDG_DATA_HOME`). This Python needs the package from [Install](#install). For a checkout, one link is enough:
+Whisper, Parakeet Redux, Bark 3.0 and Bark 3.0 Pro still run in Python, and so does Parakeet Ultra on CUDA. For them the program starts `local_ai_dictation.helper` with the Python at `$LOCAL_AI_DICTATION_PYTHON` (a path, not a bare name), else at `~/.local/share/local-ai-dictation/venv/bin/python` (or under `$XDG_DATA_HOME`). This Python needs the package from [Install](#install). For a checkout, one link is enough:
 
 ```bash
 mkdir -p ~/.local/share/local-ai-dictation
@@ -795,7 +795,7 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 | --- | --- | --- | --- |
 | `--help` | 4.3 ms | 154 ms | 30 runs. Another series of 40, at a higher load: 10.1 and 282 ms |
 | `backend get` | 4.4 ms | 155 ms | 30 runs. The other series: 11.7 and 173 ms |
-| `bridge-toggle`, whole command | 14.2 ms | 300 ms | median of 40, same running bridge |
+| `bridge-toggle`, whole command | 5.3 ms | 192 ms | median of 50 in the least loaded of an independent check's batches. Busier batches gave 5 to 23 ms and 192 to 634 ms; the port's author measured 14.2 and 300 ms |
 | Bridge answers a toggle that starts | 0.2 to 0.3 ms | 0.7 to 0.9 ms | medians of 100 HTTP requests, two rounds, test mode without microphone and model |
 | `toggle` against the hotkey script | 6.5 to 7.9 ms | 38 to 41 ms | median of 30, two rounds |
 | `status` against the Waybar script | 6.9 to 7.2 ms | 65 to 78 ms | median of 30, two rounds |
@@ -812,7 +812,7 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 
 ### What was tested
 
-- The 394 tests of the port run without a real microphone, model, clipboard or Willow account. The microphone and tray tests use a private PipeWire and a private D-Bus.
+- The 412 tests of the port run without a real microphone, model, clipboard or Willow account. The microphone and tray tests use a private PipeWire and a private D-Bus.
 - Python and Blood were compared on the same input: 115 command lines, 22 bridge requests, 21 scripted `dictation` runs, 60 recordings, 471,564 voice decisions, and 1,000 bar and 27 hotkey cases. What differed on purpose is listed below.
 - With real models, Whisper, Parakeet Ultra, Bark 3.0 Pro, Cohere 2, Cohere 2 Nano and tstt gave Python's text for the same audio, on the devices of the test machine.
 - Whole dictations through the bridge ran with tstt, Cohere 2 Nano and Whisper, with a private microphone and a fake clipboard. For tstt and Whisper one comma differed from Python's text. For tstt the reason is that each run records the clip at a slightly different moment.
@@ -826,7 +826,7 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 - **A real keyboard and mouse in the window.** Keys and clicks were simulated. Nobody has clicked the real tray icon or tried a screen reader.
 - The real clipboard and a real paste through Hyprland; recording without PipeWire; desktops other than Hyprland.
 - GPU memory running out during a real Cohere load.
-- One test failed once in an early run of the whole suite. Its name was not recorded, and later runs passed.
+- One test failed once in an early run of the whole suite, and its name was not recorded. An independent check then ran the suite 40 times with every test executed again, and all runs passed, so the cause is still unknown.
 
 ### Known differences from the Python app
 
@@ -844,6 +844,7 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 - If Whisper's live stream breaks, recording goes on, and the whole recording is transcribed at the stop.
 - When `/devices` or `/doctor` fails, the bridge answers with status 500 instead of closing the connection. JSON answers are compact and keep non-ASCII letters.
 - Model downloads always show their progress and send no Hugging Face token.
+- With a Cohere backend or Parakeet Ultra, the programs that the app starts inherit `TRANSCRIBE_BACKENDS` and `VK_DRIVER_FILES`, which choose the GPUs of transcribe.cpp. Python hides them. The Python helper does not get them.
 - PulseAudio's `parec` is not used. Without PipeWire, the app records through PortAudio.
 
 **Willow**

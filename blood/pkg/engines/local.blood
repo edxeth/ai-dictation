@@ -47,6 +47,7 @@ priv fn load_local(options: Options, models: Result<lad.models.Cache, lad.models
     let helper = lad.pyhelper.Helper.new(lad.pyhelper.Options {
         command: options.helper.clone()
         backend: options.backend.id()
+        environment: options.environment.clone()
         cpu: options.cpu
         timeout_ns: RUN_LIMIT_NS
     })

@@ -31,7 +31,7 @@ No test runs the whole command: it ends windows that it finds in the process lis
 
 Whisper, Parakeet Redux, Bark 3.0 and Bark 3.0 Pro run in PyTorch, and Parakeet Ultra does so on CUDA. For them the program starts `PYTHON -m local_ai_dictation.helper`, where `PYTHON` is
 
-1. `$LOCAL_AI_DICTATION_PYTHON`, when it is set, else
+1. `$LOCAL_AI_DICTATION_PYTHON`, when it is set. It has to be a path with a `/`, such as `.venv/bin/python`. Else
 2. `$XDG_DATA_HOME/local-ai-dictation/venv/bin/python`, by default `~/.local/share/local-ai-dictation/venv/bin/python`.
 
 It has to be a Python in which this repository's package is installed. For a checkout, one link is enough, also for a bridge that the desktop starts without a shell's variables:
@@ -42,6 +42,8 @@ ln -s "$PWD/.venv" ~/.local/share/local-ai-dictation/venv
 ```
 
 - The other backends never look for it.
+- For a backend that may need Python, a bare name such as `python3` in the variable ends `dictation`, `doctor`, `benchmark` and `bridge` at once with status 1 and a message. The program does not look for it on `PATH`, where another program could take its place.
+- The helper gets the program's environment without the variables of the Willow account. `pkg/pyhelper/README.md` lists what is left out.
 - When it does not exist, the model fails to load with a message that names the path and the variable. `dictation` ends with status 1. The bridge keeps running and gives the message to its clients.
 - When it exists and the helper ends at once, Python's reason is on standard error.
 

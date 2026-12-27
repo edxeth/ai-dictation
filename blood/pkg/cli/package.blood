@@ -4,18 +4,19 @@ Package {
     version: "0.1.0"
     entry: "lad.cli.main"
     deps: [
-        Dep { name: "lad.bench", allow_ffi: true }
-        Dep { name: "lad.bridge", caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "lad.bench", caps: [.Stdio], allow_ffi: true }
+        Dep { name: "lad.bridge", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
         Dep { name: "lad.core" }
-        Dep { name: "lad.dictation", allow_ffi: true }
-        Dep { name: "lad.doctor", caps: [.Env, .Fs, .Process], allow_ffi: true }
-        Dep { name: "lad.engines", caps: [.Env, .Fs, .Process], allow_ffi: true }
-        Dep { name: "lad.mic", allow_ffi: true }
-        Dep { name: "lad.output" }
+        Dep { name: "lad.dictation", caps: [.Clock, .Net, .Process, .Stdio] }
+        Dep { name: "lad.doctor", caps: [.Process, .Stdio], allow_ffi: true }
+        Dep { name: "lad.engines", caps: [.Fs], allow_ffi: true }
+        Dep { name: "lad.mic", caps: [.Stdio] }
+        Dep { name: "lad.output", caps: [.Process] }
         Dep { name: "lad.recordings" }
-        Dep { name: "lad.session", allow_ffi: true }
-        Dep { name: "lad.tcpp", caps: [.Fs], allow_ffi: true }
-        Dep { name: "lad.willow", allow_ffi: true }
+        Dep { name: "lad.session", caps: [.Process, .Stdio] }
+        Dep { name: "lad.tcpp" }
+        Dep { name: "lad.willow" }
     ]
     ffi: Ffi {}
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
 }

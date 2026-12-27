@@ -101,14 +101,15 @@ priv fn clipboard() -> Map<str, std.json.Value> needs { std.sys.Env, std.sys.Fs 
 priv fn runs_on_pytorch(backend: lad.core.Backend) -> bool { backend == .Whisper || backend.is_kestrel() }
 
 /// What the Python helper says about `backend`. No helper starts for a backend that does without.
-priv fn ask_python(backend: lad.core.Backend, helper: Vec<str>) -> lad.pyhelper.Check needs { std.sys.Process } {
+priv fn ask_python(backend: lad.core.Backend, helper: Vec<str>) -> lad.pyhelper.Check needs { std.sys.Env, std.sys.Process } {
     if !runs_on_pytorch(backend) {
         return lad.pyhelper.Check {
             import_error: .None
             cuda: lad.pyhelper.Cuda { detail: .Some("Not checked: ${backend.label()} does not use CUDA") }
         }
     }
-    lad.pyhelper.check(lad.pyhelper.Options { command: helper.clone(), backend: backend.id() }) catch {
+    let options = lad.pyhelper.Options { command: helper.clone(), backend: backend.id(), environment: std.sys.Env.snapshot() }
+    lad.pyhelper.check(move options) catch {
         lad.pyhelper.Error { code, message, .. } => lad.pyhelper.Check {
             import_error: .Some("$code: $message")
             cuda: lad.pyhelper.Cuda { detail: .Some(message.clone()) }
@@ -206,14 +207,15 @@ priv fn whisper_model(import_error: Option<str>) -> Vec<(str, std.json.Value)> {
 priv fn willow_model() -> Vec<(str, std.json.Value)>
     needs { lad.willow.Native, std.sys.Clock, std.sys.Env, std.sys.Fs }
 {
+    let detail = "Willow cloud session is ready"
     let error: Option<str> = match try lad.willow.check_login() {
         .Ok(_) => .None
         .Err(e) => {
+            detail = if e is .Failed(_) { WILLOW_NO_LIBCURL } else { "Willow cloud login is required" }
             let code: lad.core.IssueCode = if e is .SignInNeeded(_) { .WillowAuthRequired } else { .ModelImportFailed }
             .Some("${code.id()}: ${e.message()}")
         }
     }
-    let detail = if error.is_none() { "Willow cloud session is ready" } else { "Willow cloud login is required" }
     readiness(WILLOW_MODEL_ID, error, detail)
 }
 

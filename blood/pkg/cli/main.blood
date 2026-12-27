@@ -65,7 +65,7 @@ priv fn dictation(args: DictationArgs, signals: std.sys.SignalWatcher) -> u8 nee
     let config = lad.core.resolve_config(overrides(args))?
     if config.list_devices { return lad.dictation.list_devices(config) }
     lad.engines.choose_devices(config.backend, config.cpu)?
-    let python = python_path()
+    let python = python_path(config.backend)?
     let missing = missing_python(config.backend, python)
     let ended = provide {
         lad.session.Microphone.Live
@@ -126,7 +126,8 @@ priv fn doctor(args: DoctorArgs) -> u8 needs {
     lad.mic.Native, lad.willow.Native, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
 } fails { Problem, std.sys.IoError, lad.core.InvalidValue } {
     let backend = selected(args.backend)?
-    let report = lad.doctor.collect(backend, args.check_model_cache, helper_command(python_path())) catch {
+    let helper = helper_command(python_path(backend)?)
+    let report = lad.doctor.collect(backend, args.check_model_cache, helper) catch {
         lad.doctor.Error { message } => fail Problem { message: message.clone() }
     }
     if args.json { print_json(report)? } else { std.sys.Stdio.write_out("${lad.doctor.render_text(report)}\n")? }
@@ -141,10 +142,10 @@ priv fn selected(option: Option<BackendId>) -> lad.core.Backend needs { std.sys.
 /// Python's `benchmark` reads neither the settings of `dictation` nor the saved backend.
 priv fn benchmark(args: BenchmarkArgs) -> u8 needs {
     std.sys.Host, std.tasks.Tasks, std.os.Libc, lad.bench.Native, lad.tcpp.Native, lad.willow.Native
-} fails { std.sys.IoError } {
+} fails { std.sys.IoError, lad.core.InvalidValue } {
     let backend = if args.backend is .Some(id) { id.backend } else { lad.core.Backend.Parakeet }
     lad.engines.choose_devices(backend, args.cpu)?
-    let python = python_path()
+    let python = python_path(backend)?
     let missing = missing_python(backend, python)
     let options = lad.bench.Options {
         fixture: args.fixture.clone()
@@ -180,7 +181,7 @@ priv fn bridge(args: BridgeArgs, signals: std.sys.SignalWatcher) -> u8 needs {
         std.Malformed { .. } => fail Problem { message: "A folder in the environment is not UTF-8" }
     }
     let paster = lad.output.Paster.from_env() catch { e => fail Problem { message: "$e" } }
-    let python = python_path()
+    let python = python_path(config.backend)?
     let missing = missing_python(config.backend, python)
     let ended = provide {
         std.sys.Threads.Live

@@ -1,15 +1,17 @@
 /// `lad.engines`: the speech engines behind `lad.core.Engine`. A package that depends on this one
-/// needs `Dep { name: "lad.engines", allow_ffi: true, caps: [.Env, .Fs, .Process] }`.
+/// needs `Dep { name: "lad.engines", caps: [.Fs], allow_ffi: true }`.
 Package {
     name: "lad.engines"
     version: "0.1.0"
     deps: [
-        Dep { name: "lad.core", caps: [] }
-        Dep { name: "lad.models", caps: [.Env, .Fs, .Process] }
-        Dep { name: "lad.pyhelper", caps: [.Process] }
-        Dep { name: "lad.tcpp", allow_ffi: true, caps: [.Fs] }
-        Dep { name: "lad.tstt", allow_ffi: true, caps: [.Env, .Fs, .Process] }
+        Dep { name: "lad.core" }
+        Dep { name: "lad.models" }
+        Dep { name: "lad.pyhelper" }
+        Dep { name: "lad.tcpp", allow_ffi: true }
+        Dep { name: "lad.tstt" }
         Dep { name: "lad.willow", allow_ffi: true }
     ]
     ffi: Ffi {}
+    caps: [.Fs]
+    test_caps: [.Clock, .Env, .Process, .Random, .Scheduler, .Stdio]
 }

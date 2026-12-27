@@ -1,6 +1,6 @@
 Package {
     name: "lad.pyhelper"
     version: "0.1.0"
-    caps: [.Process]
-    test_caps: [.Scheduler]
+    caps: []
+    test_caps: [.Process, .Scheduler]
 }

@@ -6,6 +6,7 @@ Runs the backends that need PyTorch in a small Python process and talks to it ov
 let h = lad.pyhelper.Helper.new(lad.pyhelper.Options {
     command: ["/path/to/.venv/bin/python", "-m", "local_ai_dictation.helper"]
     backend: "whisper"
+    environment: std.sys.Env.snapshot()
 })
 defer lad.pyhelper.Helper.close(move h)
 let device = h.load()?            // starts Python and loads the model
@@ -14,6 +15,7 @@ let t = h.transcribe(samples, 16000)?
 ```
 
 - Nothing runs before the first `load`, `warmup` or `transcribe`. One helper serves one backend: to switch, `close` it and make another.
+- The helper gets `environment` without `WILLOW_*` (the access token), `LOCAL_AI_DICTATION_*`, `TRANSCRIBE_BACKENDS` and `VK_DRIVER_FILES`. Nothing in it reads them. It keeps the rest, such as `CUDA_*`, `LD_LIBRARY_PATH`, `HF_*` and the proxy and certificate variables, which its libraries read. If the helper is to read a new `LOCAL_AI_DICTATION_*` variable, change `is_withheld` in `lib.blood`.
 - To transcribe while recording, use `send_audio` (16000 Hz) and then `finish` or `cancel`. Only Whisper on CUDA gets faster by this. Keep the whole recording: if `send_audio` or `finish` fails, pass it to `transcribe`, which starts a new helper when needed.
 - `check(options)` is for the doctor: it starts a helper of its own, tells whether the backend's libraries import and what CUDA offers, and ends it. It loads no model.
 - Every call blocks its caller, so call from a task. Cancelling that task ends the call with `.Cancelled`.

@@ -66,7 +66,7 @@ priv fn model_issues(mut issues: Vec<lad.core.DoctorIssue>, model: Map<str, std.
     if is_false(model.get_view_str("import_ready")) {
         issues.push(issue(.ModelImportFailed, .Fail,
             "Model imports are not ready: ${first_text(model, ["import_error", "detail"], "Model imports failed")}",
-            import_remediation(backend)))
+            import_remediation(backend, text(model, "detail"))))
     }
     // Without CUDA, Ultra loads only the transcribe.cpp file; Kestrel's weights go unused.
     if !has_cuda && model.get_view_str("cpu_fallback") is .Some(fallback) {
@@ -82,8 +82,9 @@ priv fn model_issues(mut issues: Vec<lad.core.DoctorIssue>, model: Map<str, std.
     }
 }
 
-priv fn import_remediation(backend: lad.core.Backend) -> str {
+priv fn import_remediation(backend: lad.core.Backend, detail: str) -> str {
     match backend {
+        .Willow if detail == WILLOW_NO_LIBCURL => "Install libcurl 4 with WebSocket support."
         .Willow => "Run `local-ai-dictation willow-session login`, import a fresh session, or provide WILLOW_ACCESS_TOKEN."
         .Tstt => "The tstt ${lad.tstt.RELEASE_TAG} release ships a Linux x86_64 binary only; choose another backend on this machine."
         _ => "Install the required runtime dependencies for the selected local model."

@@ -17,4 +17,6 @@ Package {
             frameworks: ["AppKit"]
         }
     }
+    caps: [.Scheduler, .Stdio]
+    test_caps: [.Env, .Fs, .Process]
 }

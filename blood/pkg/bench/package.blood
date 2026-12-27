@@ -1,15 +1,17 @@
 /// `lad.bench`: the fixture benchmark, the microphone start benchmark and transcript normalization. A
-/// package that depends on this one needs `Dep { name: "lad.bench", allow_ffi: true }`.
+/// package that depends on this one needs `Dep { name: "lad.bench", caps: [.Stdio], allow_ffi: true }`.
 Package {
     name: "lad.bench"
     version: "0.1.0"
     deps: [
-        Dep { name: "lad.core", caps: [] }
-        Dep { name: "lad.mic", allow_ffi: true }
+        Dep { name: "lad.core" }
+        Dep { name: "lad.mic", caps: [.Stdio] }
         Dep { name: "lad.recordings" }
     ]
     ffi: Ffi {
         symbols: ["lad_bench_*"]
         common: Link { c_sources: ["native/process.c"] }
     }
+    caps: [.Stdio]
+    test_caps: [.Clock, .Env, .Fs]
 }

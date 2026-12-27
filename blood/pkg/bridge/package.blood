@@ -6,9 +6,10 @@ Package {
     entry: "lad.bridge.check.main"
     deps: [
         Dep { name: "lad.core" }
-        Dep { name: "lad.doctor", caps: [.Env, .Fs, .Process], allow_ffi: true }
-        Dep { name: "lad.mic", allow_ffi: true }
-        Dep { name: "lad.session", allow_ffi: true }
-        Dep { name: "lad.willow", allow_ffi: true }
+        Dep { name: "lad.doctor", caps: [.Process, .Stdio] }
+        Dep { name: "lad.mic", caps: [.Stdio] }
+        Dep { name: "lad.session", caps: [.Process, .Stdio] }
+        Dep { name: "lad.willow" }
     ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
 }

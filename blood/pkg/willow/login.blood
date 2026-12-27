@@ -72,8 +72,13 @@ priv fn copy_login(login: Login, path: str) needs { std.sys.Fs, Native } fails {
     if !is_plain_file(path) { write_login(path, login)? }
 }
 
-/// Fails unless a session could start: no login, or one that ended and cannot be refreshed.
+/// Fails unless a session could start: with `.Failed` when there is no usable libcurl, else when there
+/// is no login, or one that ended and cannot be refreshed. Loads libcurl.
 pub fn check_login() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Native } fails { Error } {
+    let problem: Vec<u8> = Vec.filled(256, 0)
+    let len = Native.libcurl_problem(mut problem)
+    // First, because a sign-in needs it too. The only `.Failed` here.
+    if len > 0 { fail .Failed(std.text.from_utf8_lossy(problem.view_of()[0..len])) }
     if token_from_env() is .Some(_) { return }
     let login = read_login(find_login()?)?
     if needs_refresh(login) && login.refresh_token.is_none() { fail expired() }

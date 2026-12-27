@@ -108,7 +108,7 @@ const TEST_TIMEOUT_NS: u64 = 300_000_000
 priv fn python(script: str) -> Vec<str> { ["python3", "-c", script.clone()] }
 
 priv fn fake(backend: str) -> Helper {
-    Helper.new(Options { command: python(FAKE_HELPER), backend: backend.clone() })
+    Helper.new(Options { command: python(FAKE_HELPER), backend: backend.clone(), environment: std.sys.EnvMap.empty() })
 }
 
 priv fn load_error(backend: str) -> Error needs { std.sys.Process } {
@@ -129,7 +129,7 @@ priv fn transcribe_error(mut h: Helper, samples: [i16]) -> Error needs { std.sys
 
 test "load names the backend and the cpu setting, and returns the device" {
     provide { std.sys.SystemProcess } {
-        let h = Helper.new(Options { command: python(FAKE_HELPER), backend: "bark-pro", cpu: true })
+        let h = Helper.new(Options { command: python(FAKE_HELPER), backend: "bark-pro", environment: std.sys.EnvMap.empty(), cpu: true })
         defer Helper.close(move h)
         assert h.load()? == "bark-pro True"
     }
@@ -232,7 +232,7 @@ test "a helper that exited between two transcriptions is started again without a
 
 test "a helper that hangs is killed at the timeout and started again" {
     provide { std.sys.SystemProcess } {
-        let h = Helper.new(Options { command: python(FAKE_HELPER), backend: "bark", timeout_ns: TEST_TIMEOUT_NS })
+        let h = Helper.new(Options { command: python(FAKE_HELPER), backend: "bark", environment: std.sys.EnvMap.empty(), timeout_ns: TEST_TIMEOUT_NS })
         defer Helper.close(move h)
         assert transcribe_error(mut h, [HANGS]).kind == .TimedOut
         assert h.transcribe([5], 16000)?.text == "[[1, 4], 16000, 1, 5]"
@@ -241,7 +241,7 @@ test "a helper that hangs is killed at the timeout and started again" {
 
 test "a helper that stops reading cannot block a long recording past the timeout" {
     provide { std.sys.SystemProcess } {
-        let h = Helper.new(Options { command: python(STOPS_READING), backend: "bark", timeout_ns: TEST_TIMEOUT_NS })
+        let h = Helper.new(Options { command: python(STOPS_READING), backend: "bark", environment: std.sys.EnvMap.empty(), timeout_ns: TEST_TIMEOUT_NS })
         defer Helper.close(move h)
         // Twice what the pipe holds, but less than a second of audio, which would add time.
         let samples: Vec<i16> = Vec.filled(64000, 1)
@@ -254,7 +254,7 @@ test "a helper that stops reading cannot block a long recording past the timeout
 // the audio goes into a buffer, which never blocks.
 test "a helper that stops reading holds up the capture for a second at most" {
     provide { std.sys.SystemProcess } {
-        let h = Helper.new(Options { command: python(STOPS_READING), backend: "whisper", timeout_ns: 5 * NS_PER_SECOND })
+        let h = Helper.new(Options { command: python(STOPS_READING), backend: "whisper", environment: std.sys.EnvMap.empty(), timeout_ns: 5 * NS_PER_SECOND })
         defer Helper.close(move h)
         let _ = h.load()?
         let began = std.perf.now_ns()
@@ -280,7 +280,7 @@ test "output that is not the protocol is reported at once" {
 
 test "the real helper loads, warms up and transcribes a 10 second clip with a fake engine" {
     provide { std.sys.SystemProcess } {
-        let h = Helper.new(Options { command: python(REAL_HELPER), backend: "bark-pro", cpu: true })
+        let h = Helper.new(Options { command: python(REAL_HELPER), backend: "bark-pro", environment: std.sys.EnvMap.empty(), cpu: true })
         defer Helper.close(move h)
         h.warmup()?
         let samples: Vec<i16> = Vec.filled(160000, 7)
@@ -291,10 +291,10 @@ test "the real helper loads, warms up and transcribes a 10 second clip with a fa
 
 test "check reports the libraries and the CUDA device of the real helper without a load" {
     provide { std.sys.SystemProcess } {
-        let ready = check(Options { command: python(REAL_HELPER), backend: "bark" })?
+        let ready = check(Options { command: python(REAL_HELPER), backend: "bark", environment: std.sys.EnvMap.empty() })?
         assert ready == Check { import_error: .None, cuda: Cuda { available: true, device_name: .Some("GPU") } }
 
-        let broken = check(Options { command: python(REAL_HELPER), backend: "whisper" })?
+        let broken = check(Options { command: python(REAL_HELPER), backend: "whisper", environment: std.sys.EnvMap.empty() })?
         let .Some(error) = broken.import_error else { fail Error { kind: .Failed, code: "none", message: "imported" } }
         assert error.starts_with("MODEL_IMPORT_FAILED: ") && error.contains("faster_whisper")
     }
@@ -302,7 +302,7 @@ test "check reports the libraries and the CUDA device of the real helper without
 
 test "a Python that is not installed is reported as not started" {
     provide { std.sys.SystemProcess } {
-        let h = Helper.new(Options { command: ["/nonexistent/python"], backend: "bark" })
+        let h = Helper.new(Options { command: ["/nonexistent/python"], backend: "bark", environment: std.sys.EnvMap.empty() })
         defer Helper.close(move h)
         let failed = try h.load()
         assert failed is .Err(e) && e.kind == .NotStarted && e.code == "MODEL_IMPORT_FAILED"
@@ -327,5 +327,28 @@ test "cancelling the calling task ends a transcription" {
             std.tasks.Task.join_ok(move task)
         }
         assert kind == .Cancelled
+    }
+}
+
+/// Answers a load with the names of its variables.
+const TELLS_VARIABLES: str = """
+    import json, os, struct, sys
+    sys.stdin.buffer.raw.read(4096)
+    body = json.dumps({"ok": True, "device": " ".join(sorted(name for name in os.environ if name != "LC_CTYPE"))}).encode()
+    sys.stdout.buffer.write(struct.pack("<I", len(body)) + body)
+    """
+
+// The Python helper loads many libraries, and none of them needs the Willow account.
+test "the helper gets the variables of PyTorch, CUDA and Hugging Face, and not the Willow account" {
+    provide { std.sys.SystemProcess } {
+        let environment = std.sys.EnvMap.from([
+            ("HOME", "/home/u"), ("PATH", "/usr/bin"), ("LD_LIBRARY_PATH", "/opt/cuda/lib"), ("CUDA_VISIBLE_DEVICES", "0")
+            ("PYTORCH_CUDA_ALLOC_CONF", "x"), ("HF_HOME", "/hf"), ("HF_TOKEN", "t"), ("HTTPS_PROXY", "http://p"), ("SSL_CERT_FILE", "/ca")
+            ("WILLOW_ACCESS_TOKEN", "secret"), ("WILLOW_USER_ID", "u"), ("WILLOW_TRANSCRIBE_URL", "ws://h"), ("LOCAL_AI_DICTATION_PYTHON", "/p")
+            ("TRANSCRIBE_BACKENDS", "vulkan"), ("VK_DRIVER_FILES", "/icd.json")
+        ])?
+        let h = Helper.new(Options { command: python(TELLS_VARIABLES), backend: "bark", environment })
+        defer Helper.close(move h)
+        assert h.load()? == "CUDA_VISIBLE_DEVICES HF_HOME HF_TOKEN HOME HTTPS_PROXY LD_LIBRARY_PATH PATH PYTORCH_CUDA_ALLOC_CONF SSL_CERT_FILE"
     }
 }

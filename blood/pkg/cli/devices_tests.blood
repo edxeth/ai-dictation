@@ -14,6 +14,15 @@ layer TwoCards: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+/// The choice, as a program that this process starts sees it.
+priv fn inherited_devices() -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let printenv = std.sys.command("printenv")
+    printenv.args = ["TRANSCRIBE_BACKENDS", "VK_DRIVER_FILES"]
+    std.sys.Process.run(printenv)?.stdout
+}
+
+const BOTH_CARDS: str = "vulkan\n/usr/share/vulkan/icd.d/radeon_icd.json:/usr/share/vulkan/icd.d/nvidia_icd.json\n"
+
 // C allows no change of the environment while other threads run: one that reads it or starts a program
 // at that moment can crash.
 @target(os: "linux")
@@ -35,8 +44,41 @@ test "the bridge chooses the devices of transcribe.cpp before the first thread s
         }
         // It did start threads after the choice.
         assert std.sys.Fs.list("/proc/self/task")?.len() > 1
-        let printenv = std.sys.command("printenv")
-        printenv.args = ["TRANSCRIBE_BACKENDS", "VK_DRIVER_FILES"]
-        assert std.sys.Process.run(printenv)?.stdout == "vulkan\n/usr/share/vulkan/icd.d/radeon_icd.json:/usr/share/vulkan/icd.d/nvidia_icd.json\n"
+        assert inherited_devices()? == BOTH_CARDS
+    }
+}
+
+@target(os: "linux")
+test "the benchmark chooses the devices of transcribe.cpp before the first thread starts" {
+    provide { std.sys.Host, std.os.Libc, lad.bench.Native, lad.tcpp.Live, lad.willow.Native, std.tasks.PoolTasks, TwoCards } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", "/nonexistent")
+            // It gives up before it loads a model, because there is no fixture.
+            let .Benchmark(args) = parse(["benchmark", "--backend", "cohere", "--fixture", "/nonexistent/speech.wav"])? else { fail std.NotFound {} }
+            assert benchmark(args)? == lad.core.EXIT_ERROR
+        }
+        // It did start threads after the choice.
+        assert std.sys.Fs.list("/proc/self/task")?.len() > 1
+        assert inherited_devices()? == BOTH_CARDS
+    }
+}
+
+@target(os: "linux")
+test "dictation chooses the devices of transcribe.cpp before it opens the microphone and the engine" {
+    provide { std.sys.Host, std.os.Libc, lad.mic.Native, lad.tcpp.Live, lad.willow.Native, std.tasks.PoolTasks, TwoCards } {
+        let signals = watch_signals()?
+        defer std.sys.Signals.close(move signals) ?? ()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", "/nonexistent")
+            // This is refused after the choice and before the microphone, which starts the first thread.
+            // So the test never opens the user's microphone.
+            std.sys.Env.Test.set("LOCAL_AI_DICTATION_PYTHON", "python3")
+            assert (try python_path(.Parakeet)).is_err()
+            let .Dictation(args) = parse(["dictation", "--backend", "parakeet"])? else { fail std.NotFound {} }
+            let ended: Option<u8> = try dictation(args, signals)
+            assert ended.is_none()
+        }
+        // Parakeet Ultra never runs on the NVIDIA card there.
+        assert inherited_devices()? == "vulkan\n/usr/share/vulkan/icd.d/radeon_icd.json\n"
     }
 }

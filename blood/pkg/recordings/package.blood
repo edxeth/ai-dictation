@@ -1,4 +1,6 @@
 Package {
     name: "lad.recordings"
     version: "0.1.0"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Scheduler]
 }

@@ -7,6 +7,8 @@ namespace lad.doctor
 
 const WHISPER_MODEL_ID: str = "deepdml/faster-distil-whisper-large-v3.5"
 const WILLOW_MODEL_ID: str = "willow/frontier-auto"
+/// The `detail` of Willow's model where a login would not help.
+const WILLOW_NO_LIBCURL: str = "Willow cloud needs libcurl"
 const PACTL_TIMEOUT_NS: u64 = 1_500_000_000
 
 /// The report could not be made at all, for example because `HOME` is not set. What is wrong with

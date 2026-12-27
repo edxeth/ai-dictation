@@ -14,4 +14,6 @@ Package {
             c_flags: ["-std=c23", "-Wall", "-Wextra"]
         }
     }
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
 }

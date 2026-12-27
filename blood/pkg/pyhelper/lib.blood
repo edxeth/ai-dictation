@@ -64,6 +64,8 @@ pub struct Options {
     /// `[python, "-m", "local_ai_dictation.helper"]`.
     pub command: Vec<str>
     pub backend: str
+    /// `std.sys.Env.snapshot()`. The helper starts with it, without the variables that `is_withheld` names.
+    pub environment: std.sys.EnvMap
     pub cpu: bool = false
     /// Where library messages and Python tracebacks go. Not `MergeStdout`: stdout
     /// carries the replies.
@@ -229,10 +231,28 @@ priv fn Helper.is_running(mut h: Helper) -> bool needs { std.sys.Process } {
     false
 }
 
+/// Variables of the app that the helper has no use for: the Willow account, whose token must not reach
+/// the libraries that Python loads, the settings of the app, which come in the requests, and the
+/// devices of transcribe.cpp, which the helper never loads. Everything else stays, because PyTorch, CUDA,
+/// the Hugging Face cache and its downloads (proxy, certificates, `HF_TOKEN`) read variables of their own.
+priv fn is_withheld(name: str) -> bool {
+    name.starts_with("WILLOW_") || name.starts_with("LOCAL_AI_DICTATION_") || name == "TRANSCRIBE_BACKENDS" || name == "VK_DRIVER_FILES"
+}
+
+priv fn helper_environment(app: std.sys.EnvMap) -> Vec<str> {
+    let kept: Vec<str> = []
+    for entry in app.entries_bytes() {
+        let name = std.text.from_utf8_lossy(entry.key)
+        if !is_withheld(name) { kept.push("$name=${std.text.from_utf8_lossy(entry.value)}") }
+    }
+    kept
+}
+
 /// Starts the process alone; the backend is not loaded yet.
 priv fn Helper.spawn(mut h: Helper) needs { std.sys.Process } fails { Error } {
     let command = std.sys.command(h.options.command[0])
     command.args = h.options.command.slice(1, h.options.command.len())
+    command.env = .Some(helper_environment(h.options.environment))
     let streams = std.sys.SpawnOptions { stderr: h.options.stderr.clone(), ..std.sys.SpawnOptions.piped() }
     let child = try { std.sys.spawn_io(command, streams)? } catch {
         std.sys.IoError { path, kind } => fail Error {

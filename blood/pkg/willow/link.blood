@@ -16,6 +16,7 @@ pub shareable extern service Native {
     fn link_close_code(l: Link) -> i32 = "lad_willow_link_close_code";
     fn link_message(l: Link, mut into: [u8]) -> u64 = "lad_willow_link_message";
     fn post_json(url: std.ffi.CStr, api_key: std.ffi.CStr, ca_file: std.ffi.CStr, body: [u8], timeout_ms: i64, mut into: [u8], mut len: u64) -> i32 = "lad_willow_post_json";
+    fn libcurl_problem(mut into: [u8]) -> u64 = "lad_willow_libcurl_problem";
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
 }
 

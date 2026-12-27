@@ -3,9 +3,11 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "lad.core" }
-        Dep { name: "lad.mic", allow_ffi: true }
-        Dep { name: "lad.output" }
-        Dep { name: "lad.session", allow_ffi: true }
+        Dep { name: "lad.mic", caps: [.Stdio] }
+        Dep { name: "lad.output", caps: [.Process] }
+        Dep { name: "lad.session", caps: [.Process, .Stdio] }
         Dep { name: "lad.vad" }
     ]
+    caps: [.Clock, .Net, .Process, .Stdio]
+    test_caps: [.Scheduler]
 }
