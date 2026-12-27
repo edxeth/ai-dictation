@@ -1,0 +1,113 @@
+// The part of HTTP that the bridge speaks: one request for each connection, answered as HTTP/1.0.
+namespace lad.bridge
+
+priv const MAX_HEAD: u64 = 65536
+priv const READ_BYTES: u64 = 65536
+
+priv struct Request {
+    method: str
+    path: str
+    query: str
+    /// Bytes of the body that have not arrived yet.
+    missing: u64
+}
+
+/// The answer to a request that is not one.
+@derive(Copy)
+priv struct Refusal { status: u64 }
+
+/// Reads one request. `.None` when the client closed the connection before its end.
+priv fn read_request(fd: std.os.Fd) -> Option<Request> needs { std.sys.Net } fails { Refusal, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(4096)
+    let searched: u64 = 0
+    while true {
+        if end_of_head(bytes, searched) is .Some(end) { return .Some(parse_request(bytes, end)?) }
+        searched = bytes.len()
+        if searched > MAX_HEAD { fail Refusal { status: 431 } }
+        if std.sys.Net.recv_upto(fd, mut bytes, READ_BYTES)? == 0 { return .None }
+    }
+    .None
+}
+
+/// Where the body starts: after the first empty line. The bytes before `searched` have none.
+priv fn end_of_head(bytes: [u8], searched: u64) -> Option<u64> {
+    for i in searched..bytes.len() {
+        if bytes[i] == '\n' {
+            if i >= 1 && bytes[i - 1] == '\n' { return .Some(i + 1) }
+            if i >= 2 && bytes[i - 1] == '\r' && bytes[i - 2] == '\n' { return .Some(i + 1) }
+        }
+    }
+    .None
+}
+
+priv fn parse_request(bytes: [u8], end: u64) -> Request fails { Refusal } {
+    let lines = std.text.from_utf8_lossy(bytes[0..end]).lines()
+    let words = lines[0].split(" ")
+    if words.len() != 3 || !words[2].starts_with("HTTP/") { fail Refusal { status: 400 } }
+    let target = words[1].clone()
+    target = target[0..target.find("#") ?? target.len()].clone()
+    let question = target.find("?") ?? target.len()
+    // A base URL that ends in a slash gives two of them.
+    let from: u64 = 0
+    while from + 1 < question && target.byte(from + 1) == '/' { from += 1 }
+    let body: u64 = 0
+    for line in lines[1..] {
+        let colon = line.find(":") ?? continue
+        if std.text.lower(line[0..colon]) == "content-length" {
+            body = std.num.parse_u64(line[colon + 1..].trim()) catch { _ => fail Refusal { status: 400 } }
+        }
+    }
+    Request {
+        method: words[0].clone()
+        path: target[from..question].clone()
+        query: target[std.num.min(question + 1, target.len())..].clone()
+        missing: body.saturating_sub(bytes.len() - end)
+    }
+}
+
+/// Whether the query switches `name` on. As in Python, only its first value that is not empty counts.
+priv fn is_on(query: str, name: str) -> bool {
+    for pair in query.split("&") {
+        let equals = pair.find("=") ?? continue
+        if pair[0..equals] != name || equals + 1 == pair.len() { continue }
+        return std.text.lower(pair[equals + 1..].trim()) is "1" | "true" | "yes" | "on"
+    }
+    false
+}
+
+priv fn reason(status: u64) -> str {
+    match status {
+        200 => "OK"
+        400 => "Bad Request"
+        404 => "Not Found"
+        409 => "Conflict"
+        431 => "Request Header Fields Too Large"
+        501 => "Not Implemented"
+        504 => "Gateway Timeout"
+        _ => "Internal Server Error"
+    }
+}
+
+/// Sends a whole answer in one write.
+priv fn send_json(fd: std.os.Fd, status: u64, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = "HTTP/1.0 $status ${reason(status)}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n"
+    let answer = std.bytes.Bytes.with_capacity(head.len() + body.len())
+    answer.push_str(head)
+    answer.push_str(body)
+    std.sys.Net.send(fd, answer)?
+}
+
+/// Reads what is left of the body. Closing a socket with unread bytes resets the connection, and the
+/// client could lose the answer.
+priv fn discard_body(fd: std.os.Fd, missing: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    if missing == 0 { return }
+    std.sys.Net.shutdown_write(fd)?
+    let rest = std.bytes.Bytes.new()
+    let left = missing
+    while left > 0 {
+        rest.clear()
+        let count = std.sys.Net.recv_upto(fd, mut rest, std.num.min(left, READ_BYTES))?
+        if count == 0 { return }
+        left -= count
+    }
+}

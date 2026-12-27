@@ -1,0 +1,51 @@
+// What the bridge tells about the computer: its microphones and the doctor's report.
+namespace lad.bridge
+
+/// The report or the list could not be made.
+pub struct ComputerError { pub message: str }
+
+/// Answers `GET /devices` and `GET /doctor`. Both can take a second.
+pub shareable service Computer {
+    fn devices() -> Vec<lad.mic.Device> fails { ComputerError };
+    /// `check_model` also tells whether the model is cached and can run.
+    fn doctor(check_model: bool) -> lad.core.DoctorReport fails { ComputerError };
+}
+
+/// This computer. `helper` is the command of `lad.pyhelper.Options`, and `environment` is
+/// `std.sys.Env.snapshot()`, because tasks cannot share `std.sys.Env`.
+pub layer Computer.Live(
+    backend: lad.core.Backend,
+    move helper: Vec<str>,
+    move environment: std.sys.EnvMap,
+): Computer needs {
+    lad.mic.Native, lad.willow.Native, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process
+} {
+    fn devices() -> Vec<lad.mic.Device> fails { ComputerError } {
+        lad.mic.list_devices() catch { e => fail ComputerError { message: "$e" } }
+    }
+    fn doctor(check_model: bool) -> lad.core.DoctorReport fails { ComputerError } {
+        provide { std.sys.Env.Fixed(environment.clone()) } {
+            lad.doctor.collect(backend, check_model, helper) catch { e => fail ComputerError { message: "$e" } }
+        }
+    }
+}
+
+/// The JSON of `GET /devices` and of the `devices --json` command.
+@derive(std.Json)
+pub struct DeviceList {
+    pub schema_version: u32 = 1
+    pub devices: Vec<lad.core.AudioDevice>
+}
+
+pub fn DeviceList.of(devices: Vec<lad.mic.Device>) -> DeviceList {
+    DeviceList {
+        devices: [lad.core.AudioDevice {
+            id: d.id.to_i64()
+            name: d.name.clone()
+            default_sample_rate: d.default_sample_rate
+            max_input_channels: d.max_input_channels
+            host_api: d.host_api.clone()
+            is_default_candidate: d.is_default_candidate
+        } for d in devices]
+    }
+}

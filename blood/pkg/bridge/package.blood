@@ -1,0 +1,14 @@
+/// `lad.bridge`: the HTTP server on localhost through which the desktop window, the hotkey script and
+/// Waybar control dictation, and the client that presses its button.
+Package {
+    name: "lad.bridge"
+    version: "0.1.0"
+    entry: "lad.bridge.check.main"
+    deps: [
+        Dep { name: "lad.core" }
+        Dep { name: "lad.doctor", caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "lad.mic", allow_ffi: true }
+        Dep { name: "lad.session", allow_ffi: true }
+        Dep { name: "lad.willow", allow_ffi: true }
+    ]
+}

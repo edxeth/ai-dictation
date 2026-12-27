@@ -1,0 +1,177 @@
+// The two clients that press the button: `toggle` and the hotkey script of the Hyprland integration.
+namespace lad.bridge
+
+const SCRIPT: str = "../integrations/hyprland/local-ai-dictation-toggle.sh"
+
+test "toggle starts a session, then stops it and gives the text" {
+    provide { Machine } {
+        with_bridge(.{}) { port =>
+            assert is_ready(port)
+            assert (try toggle("127.0.0.1", port)).ok().map({ move t => t.state }) == .Some("starting")
+            assert eventually() { member(get(port, "/session"), "state") == "recording" }
+            let .Ok(stopped) = try toggle("localhost", port) else {
+                assert false
+                return
+            }
+            assert stopped.state == "idle"
+            assert stopped.json.contains("fake transcript")
+        }?
+    }
+}
+
+test "toggle fails with the bridge's answer, and without a bridge" {
+    provide { Machine } {
+        Stage.setup { mut s => s.load_held = true }
+        with_bridge(.{}) { port =>
+            assert (try toggle("127.0.0.1", port)).err() == .Some(ClientError {
+                message: r#"{"error":"invalid_state","detail":"Model is still loading or warming"}"#
+            })
+            Stage.release()
+        }?
+        let unused = listen("127.0.0.1", 0)?
+        let port = std.sys.Net.local_port(unused.listener) ?? 0
+        close(move unused)
+        let .Err(e) = try toggle("127.0.0.1", port) else { fail std.sys.io(.Invalid, "a bridge at $port") }
+        assert e.message.starts_with("Bridge toggle request failed: ")
+    }
+}
+
+/// Records with a bridge that transcribes for longer than its client waits for one answer, runs
+/// `press`, and gives what it returned.
+@inline
+priv fn press_during_long_transcription(press: u16 -> str) -> str needs {
+    Stage, lad.core.Engine, lad.session.Microphone, lad.session.Desktop, Computer, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
+    std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Threads, std.tasks.Tasks
+} {
+    Stage.setup { mut s => s.transcribe_held = true }
+    let result: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    scope {
+        let releasing = fork {
+            let _ = eventually() { Stage.look().holding == 1 }
+            std.sys.Clock.sleep(std.time.millis(1500))
+            Stage.release()
+        }
+        let served = try with_bridge(.{}) { port =>
+            assert record(port)
+            let answer = press(port)
+            result.with { mut r => r = answer.clone() }
+        }
+        std.tasks.Task.join_ok(move releasing)
+        assert served.is_ok()
+    }
+    std.sync.Mutex.into_inner(move result)
+}
+
+test "toggle waits while the bridge transcribes, and reports how it ended" {
+    provide { Machine } {
+        let text = press_during_long_transcription() { port =>
+            match try toggle("127.0.0.1", port, SECOND) {
+                .Ok(t) => "${t.state} ${t.json}"
+                .Err(e) => e.message.clone()
+            }
+        }
+        assert text.starts_with("idle {")
+        assert text.contains("fake transcript")
+    }
+    provide { Machine } {
+        Stage.setup { mut s => s.plan = .Fails(lad.core.AppError { code: .ModelTranscribeFailed, message: "out of memory" }) }
+        let failure = press_during_long_transcription() { port =>
+            match try toggle("127.0.0.1", port, SECOND) {
+                .Ok(t) => t.state.clone()
+                .Err(e) => e.message.clone()
+            }
+        }
+        assert failure.starts_with("MODEL_TRANSCRIBE_FAILED: out of memory. Recording kept: ")
+    }
+}
+
+/// Runs the hotkey script against the bridge at `port`: its exit status and what it notified. A
+/// request may take `limit_s` seconds. The programs it finds first are in `folder`: fakes, and a `curl`
+/// that notes its requests.
+priv fn press_hotkey(folder: str, port: u16, limit_s: u64) -> str needs { std.sys.Fs, std.sys.Process } {
+    try {
+        for program in ["notify-send", "wl-copy", "xclip", "xsel"] {
+            std.sys.write_text("$folder/$program", "#!/bin/sh\necho \"$$*\" >> $folder/notified\n")?
+        }
+        std.sys.write_text("$folder/curl", "#!/bin/sh\necho \"$*\" >> $folder/requests\nPATH=/usr/bin:/bin exec curl \"$@\"\n")?
+        let command = std.sys.command("/bin/bash")
+        std.sys.arg(mut command, "-c")
+        std.sys.arg(mut command, "chmod +x $folder/*; bash $SCRIPT >/dev/null 2>&1; echo $$?; cat $folder/notified 2>/dev/null; true")
+        command.env = .Some([
+            "PATH=$folder:/usr/bin:/bin"
+            "HOME=$folder"
+            "XDG_STATE_HOME=$folder"
+            "LOCAL_AI_DICTATION_BRIDGE_URL=http://127.0.0.1:$port"
+            "LOCAL_AI_DICTATION_BRIDGE_LAUNCHER=$folder/missing"
+            "LOCAL_AI_DICTATION_TOGGLE_CURL_MAX_TIME=$limit_s"
+        ])
+        command.timeout_ns = 30 * SECOND
+        std.sys.Process.run_status(command)?.stdout
+    } catch { std.sys.IoError { path, kind } => "$path: $kind" }
+}
+
+test "the hotkey script starts and stops a session" {
+    provide { Machine } {
+        let temp = std.r#test.TempDir.with_prefix("lad-hotkey")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = temp.path()
+        with_bridge(.{}) { port =>
+            assert press_hotkey(folder, port, 20) == "0\n"
+            assert eventually() { member(get(port, "/session"), "state") == "recording" }
+            assert press_hotkey(folder, port, 20) == "0\n"
+            assert member(get(port, "/session"), "last_transcript").contains("fake transcript")
+        }?
+    }
+}
+
+test "the hotkey script waits for the model and then starts" {
+    provide { Machine } {
+        let temp = std.r#test.TempDir.with_prefix("lad-hotkey")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = temp.path()
+        Stage.setup { mut s => s.load_held = true }
+        scope {
+            let releasing = fork {
+                // The script asks for the health only after the bridge refused its toggle.
+                let refused = eventually() { (std.sys.Fs.read_text("$folder/requests") ?? "").contains("/health") }
+                Stage.release()
+                refused
+            }
+            let served = try with_bridge(.{}) { port =>
+                assert press_hotkey(folder, port, 20) == "0\n"
+                assert eventually() { member(get(port, "/session"), "state") == "recording" }
+            }
+            assert std.tasks.Task.join_ok(move releasing)
+            assert served.is_ok()
+        }
+    }
+}
+
+test "the hotkey script tells the user why a session failed, also after a long wait" {
+    provide { Machine } {
+        let temp = std.r#test.TempDir.with_prefix("lad-hotkey")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = temp.path()
+        Stage.setup { mut s => s.plan = .Fails(lad.core.AppError { code: .ModelTranscribeFailed, message: "out of memory" }) }
+        let result = press_during_long_transcription() { port => press_hotkey(folder, port, 1) }
+        assert result.starts_with("1\nAI Dictation The text was not pasted. out of memory. Recording kept: ")
+    }
+}
+
+test "the hotkey script asks for a new sign-in when Willow refuses the session" {
+    provide { Machine } {
+        let temp = std.r#test.TempDir.with_prefix("lad-hotkey")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = temp.path()
+        Stage.setup { mut s => s.plan = .Fails(lad.core.AppError { code: .WillowAuthRequired, message: "Willow session expired." }) }
+        with_bridge(.{}) { port =>
+            assert record(port)
+            assert press_hotkey(folder, port, 20).starts_with("1\n")
+            // The script does not wait for this notification, which has a button.
+            assert eventually() {
+                let notified = std.sys.Fs.read_text("$folder/notified") ?? ""
+                notified.contains("--action copy=Copy sign-in command Willow session expired")
+            }
+        }?
+    }
+}

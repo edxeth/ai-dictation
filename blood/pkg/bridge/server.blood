@@ -1,0 +1,132 @@
+/// The bridge: an HTTP server on localhost in front of a `lad.session` controller. [[run]] serves
+/// until a signal, and [[toggle]] is the client that presses the button of a running bridge.
+namespace lad.bridge
+
+/// Connections served at once; more wait. Each needs a task that can block, and the pool has about
+/// 250 of them for the whole app.
+priv const MAX_WORKERS: u64 = 128
+priv const BACKLOG: i32 = 128
+priv const LISTENER: u64 = 0
+priv const STOP: u64 = 1
+
+/// A socket that listens, and what ends the serving.
+priv linear struct Server {
+    priv listener: std.os.Fd
+    priv poller: std.sys.Poller
+}
+
+/// Runs a bridge with these options on `host` and `port` until one of `signals` arrives, then shuts
+/// the session down and ends the process with status 0. It fails only when it cannot listen.
+///
+/// `signals` is `std.sys.Signals.open([.Int, .Term])`. Open it before you provide any layer: a layer
+/// can start threads, and a thread that is older than `signals` lets them end the process at once.
+pub fn run(signals: std.sys.SignalWatcher, host: str, port: u16, move options: lad.session.Options) needs {
+    lad.core.Engine, lad.session.Microphone, lad.session.Desktop, Computer, std.sys.Clock, std.sys.Dns, std.sys.Fs,
+    std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let backend = options.backend
+    let server = listen(host, port)?
+    defer close(move server)
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut server.poller, fd, std.sys.Token { raw: STOP }, std.sys.Interest.of(.Readable))?
+    }
+    let c = lad.session.Controller.new(move options)
+    defer lad.session.Controller.release(move c)
+    // A closed standard output does not stop the dictation.
+    std.sys.Stdio.write_out("AI Dictation bridge listening on http://$host:$port (${backend.id()})\n") ?? ()
+    serve(mut server, c)
+}
+
+priv fn listen(host: str, port: u16) -> Server needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(address_of(host, port)?, std.sys.ListenOptions { reuse_addr: true, backlog: BACKLOG })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let poller = std.sys.Poll.open()?
+    errdefer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    Server { listener, poller }
+}
+
+priv fn close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let Server { listener, poller } = move s
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// The first address of `host`, and an IPv4 one when it has any, as in Python.
+priv fn address_of(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { std.sys.IoError } {
+    let addresses = try { std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host)?, port)? } catch {
+        _ => fail std.sys.io(.NotFound, host)
+    }
+    for a in addresses {
+        if a.is_v4() { return a }
+    }
+    addresses.get(0) ?? fail std.sys.io(.NotFound, host)
+}
+
+/// Runs the controller and answers requests until the poller reports `STOP`, then ends the process.
+/// Only a test's `Process` layer lets it return.
+priv fn serve(mut s: Server, c: lad.session.Controller) needs {
+    lad.core.Engine, lad.session.Microphone, lad.session.Desktop, Computer, std.sys.Clock, std.sys.Fs, std.sys.Net,
+    std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks
+} {
+    // A task cannot take a socket along, so it takes the next one from here.
+    let accepted = std.sync.Channel.unbounded<std.os.Fd>()
+    // Workers that no connection has been counted for.
+    let free = std.sync.Atomic.new(0u64)
+    scope {
+        let session = fork { c.run() }
+        c.start_model_warmup()
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let ready: Vec<std.sys.PollEvent> = []
+        while wait_for_client(mut s, mut ready) {
+            let .Ok(fd) = move (try std.sys.Net.accept(s.listener)) else { continue }
+            hand_over(accepted, move fd)
+            if free.load(.Acquire) > 0 {
+                let _ = free.fetch_sub(1, .AcqRel)
+            } else if workers.len() < MAX_WORKERS {
+                workers.push_linear(fork { work(accepted, free, c) })
+            }
+        }
+        c.shutdown()
+        // Without waiting for the tasks: an inference or a disk that hangs would hold them up.
+        std.sys.Process.exit(0)
+        accepted.close()
+        workers.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
+        std.tasks.Task.join_ok(move session)
+    }
+    std.sync.Channel.close_drain(move accepted) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// Blocks until a client connects; false when the bridge has to stop.
+priv fn wait_for_client(mut s: Server, mut ready: Vec<std.sys.PollEvent>) -> bool needs { std.sys.Poll } {
+    while true {
+        let _ = std.sys.Poll.wait(mut s.poller, mut ready, .None) ?? 0
+        for event in ready {
+            if event.token.raw == STOP { return false }
+        }
+        if !ready.is_empty() { return true }
+    }
+    false
+}
+
+priv fn hand_over(accepted: std.sync.Channel<std.os.Fd>, move fd: std.os.Fd) needs { std.sys.Net } {
+    match move accepted.try_send(move fd) {
+        .Ok(_) => {}
+        .Err(refused) => match move refused {
+            .Full(back) | .Closed(back) => std.sys.Net.close_quiet(move back)
+        }
+    }
+}
+
+/// Answers one connection after another.
+priv fn work(accepted: std.sync.Channel<std.os.Fd>, free: std.sync.Atomic<u64>, c: lad.session.Controller) needs {
+    lad.core.Engine, lad.session.Microphone, Computer, std.sys.Clock, std.sys.Net, std.sys.Stdio
+} {
+    while true {
+        let .Ok(fd) = move (try accepted.recv()) else { return }
+        // The client is gone: nobody is left to tell.
+        answer(fd, c) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        let _ = free.fetch_add(1, .AcqRel)
+    }
+}

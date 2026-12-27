@@ -1,0 +1,68 @@
+// A bridge without microphone, model and desktop, to try the clients of the bridge.
+namespace lad.bridge.check
+
+const TRANSCRIPT: str = "text of the check program"
+
+/// Hears nothing and always gives the same text.
+layer Engine.Scripted: lad.core.Engine {
+    fn load() {}
+    fn transcribe(samples: [i16], sample_rate: u32) -> lad.core.TranscriptionResult {
+        lad.core.TranscriptionResult { text: TRANSCRIPT, device: .Some("cpu") }
+    }
+}
+
+/// A computer with one microphone.
+layer Computer.Scripted: lad.bridge.Computer {
+    fn devices() -> Vec<lad.mic.Device> {
+        [lad.mic.Device { id: 3, name: "Desk mic", default_sample_rate: 48000, max_input_channels: 2, host_api: "ALSA", is_default_candidate: true }]
+    }
+    fn doctor(check_model: bool) -> lad.core.DoctorReport {
+        let report = lad.core.DoctorReport {}
+        report.model.insert("checked", .Bool(check_model))
+        report
+    }
+}
+
+/// `PORT` serves a bridge there until SIGINT or SIGTERM. `LOCAL_AI_DICTATION_E2E_MODE=1` gives it
+/// sessions; without it a recording fails, because there is no microphone. `toggle PORT` presses the
+/// button of the bridge at that port and prints the state.
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let arguments = std.os.args()
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        if arguments.len() == 2 && arguments[0] == "toggle" {
+            let toggled = lad.bridge.toggle("127.0.0.1", port_of(arguments[1])?)?
+            std.sys.Stdio.write_out("${toggled.state}\n")?
+            return 0
+        }
+        if arguments.len() != 1 {
+            std.sys.Stdio.eprintln("usage: PORT | toggle PORT")
+            return 2
+        }
+        let options = lad.session.Options.from_env(lad.core.DictationConfig {})?
+        provide {
+            std.tasks.PoolTasks, std.sys.Threads.Live, Engine.Scripted, Computer.Scripted, lad.session.Microphone.Absent
+            lad.session.Desktop.Live(std.sys.Env.snapshot(), .None, lad.session.StatusBar.from_env())
+        } {
+            lad.bridge.run(signals, "127.0.0.1", port_of(arguments[0])?, move options)?
+        }
+        0
+    } catch {
+        lad.bridge.ClientError { message } => report(message)
+        lad.core.InvalidValue { what, value } => report("$what: '$value' is not a number")
+        std.sys.IoError { path, kind } => report("$path: $kind")
+        std.Malformed { .. } => report("a value in the environment cannot be read")
+    }
+}
+
+priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    1
+}
+
+priv fn port_of(text: str) -> u16 fails { lad.core.InvalidValue } {
+    let port = std.num.parse_u64(text) ?? 0
+    if port == 0 || port > 65535 { fail lad.core.InvalidValue { what: "port", value: text.clone() } }
+    port.to_u16()
+}

@@ -1,0 +1,210 @@
+// What clients of the bridge see over HTTP. The expected answers come from bridge.py and its tests.
+namespace lad.bridge
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+test "health, start and stop answer with the session" {
+    provide { Machine } {
+        with_bridge(.{}) { port =>
+            let health = get(port, "/health")
+            assert health.status == 200
+            assert member(health, "ok") == "true"
+            assert json(health.body).get_view("session").is_some()
+            assert is_ready(port)
+            let started = post(port, "/session/start")
+            assert started.status == 200
+            assert member(started, "state") == "starting"
+            assert eventually() { member(get(port, "/session"), "state") == "recording" }
+            let stopped = post(port, "/session/stop")
+            assert stopped.status == 200
+            assert member(stopped, "state") == "idle"
+            assert member(stopped, "last_transcript").contains("fake transcript")
+            let cleared = post(port, "/session/clear-history")
+            assert cleared.status == 200
+            assert member(cleared, "history") == "[]"
+        }?
+    }
+}
+
+test "a session that failed answers 500 with its payload" {
+    provide { Machine } {
+        Stage.setup { mut s =>
+            s.plan = .Fails(lad.core.AppError { code: .WillowAuthRequired, message: "Willow session expired." })
+        }
+        with_bridge(.{}) { port =>
+            assert record(port)
+            let failed = post(port, "/session/toggle")
+            assert failed.status == 500
+            assert member(failed, "state") == "error"
+            assert member(failed, "last_error").starts_with("WILLOW_AUTH_REQUIRED: Willow session expired. Recording kept: ")
+            assert member(failed, "auth_required") == "true"
+            assert member(failed, "history") == "[]"
+        }?
+    }
+}
+
+test "a start while the model loads is refused with 409" {
+    provide { Machine } {
+        Stage.setup { mut s => s.load_held = true }
+        with_bridge(.{}) { port =>
+            let refused = post(port, "/session/start")
+            assert refused.status == 409
+            assert refused.body == r#"{"error":"invalid_state","detail":"Model is still loading or warming"}"#
+            Stage.release()
+        }?
+    }
+}
+
+test "other requests are answered while a stop waits for the text" {
+    provide { Machine } {
+        Stage.setup { mut s => s.transcribe_held = true }
+        let port_of_bridge = std.sync.Channel.unbounded<u16>()
+        // The state in the answer to the stop.
+        let state: std.sync.Mutex<str> = std.sync.Mutex.new("")
+        scope {
+            let stopping = fork {
+                let stopped = post((try port_of_bridge.recv()).ok() ?? 0, "/session/stop")
+                state.with { mut s => s = member(stopped, "state") }
+            }
+            let served = try with_bridge(.{}) { port =>
+                assert record(port)
+                let _ = port_of_bridge.try_send(port)
+                assert eventually() { Stage.look().holding == 1 }
+                assert member(get(port, "/session"), "state") == "transcribing"
+                let refused = post(port, "/session/toggle")
+                assert refused.status == 409
+                assert member(refused, "detail") == "Session is still transcribing"
+                Stage.release()
+                assert eventually() { state.with({ mut s => s == "idle" }) }
+            }
+            std.tasks.Task.join_ok(move stopping)
+            assert served.is_ok()
+        }
+        std.sync.Channel.release(move port_of_bridge)
+        let _ = std.sync.Mutex.into_inner(move state)
+    }
+}
+
+test "a stop that takes too long answers 504" {
+    provide { Machine } {
+        Stage.setup { mut s => s.transcribe_held = true }
+        with_bridge(.{ stop_wait_ns: 50 * MS, local_wait_per_audio_second_ns: 0 }) { port =>
+            assert record(port)
+            let late = post(port, "/session/stop")
+            assert late.status == 504
+            assert member(late, "error") == "timeout"
+            assert member(late, "detail").starts_with("Timed out waiting for session to stop")
+            Stage.release()
+        }?
+    }
+}
+
+test "an unknown path answers 404 and an unknown method 501" {
+    provide { Machine } {
+        with_bridge(.{}) { port =>
+            for (method, path) in [("GET", "/"), ("GET", "/session/start"), ("POST", "/health")] {
+                let answer = ask(port, method, path)
+                assert answer.status == 404
+                assert answer.body == r#"{"error":"not_found"}"#
+            }
+            assert ask(port, "PUT", "/health").status == 501
+        }?
+    }
+}
+
+test "devices and doctor answer as JSON, and 500 when they fail" {
+    provide { Machine } {
+        with_bridge(.{}) { port =>
+            let devices = get(port, "/devices")
+            assert devices.status == 200
+            // json.dumps of the Python handler's answer for the same device.
+            assert json(devices.body) == json(r#"{"schema_version": 1, "devices": [{"id": 7, "name": "Desk mic", "default_sample_rate": 48000, "max_input_channels": 2, "host_api": "ALSA", "is_default_candidate": true}]}"#)
+            let report = get(port, "/doctor?check_model_cache=1")
+            assert report.status == 200
+            assert member(report, "schema_version") == "1"
+            let failed = get(port, "/doctor")
+            assert failed.status == 500
+            assert member(failed, "detail") == "HOME is not set"
+        }?
+    }
+}
+
+test "the event stream sends the state now and after each change, and ends with the bridge" {
+    provide { Machine } {
+        let stream: std.sync.Mutex<str> = std.sync.Mutex.new("")
+        let port_of_bridge = std.sync.Channel.unbounded<u16>()
+        scope {
+            // It outlives the bridge, so nothing but the shutdown can end it.
+            let watching = fork {
+                let port = (try port_of_bridge.recv()).ok() ?? 0
+                try {
+                    let line = Line.open("127.0.0.1", port, "GET", "/events", PATIENCE_NS)?
+                    defer Line.close(move line)
+                    while line.read_more(PATIENCE_NS)? {
+                        stream.with { mut s => s = std.text.from_utf8_lossy(line.bytes) }
+                    }
+                } catch { TimedOut { .. } | std.sys.IoError { .. } => stream.with { mut s => s = "cut off" } }
+            }
+            let served = try with_bridge(.{}) { port =>
+                let _ = port_of_bridge.try_send(port)
+                assert eventually() { stream.with({ mut s => s.contains("\n\n") }) }
+                assert record(port)
+                assert eventually() { stream.with({ mut s => s.contains("\"state\":\"recording\"") }) }
+                assert post(port, "/session/toggle").status == 200
+                assert eventually() { stream.with({ mut s => s.contains("fake transcript") }) }
+            }
+            std.tasks.Task.join_ok(move watching)
+            assert served.is_ok()
+        }
+        std.sync.Channel.release(move port_of_bridge)
+        let text = std.sync.Mutex.into_inner(move stream)
+        assert text.starts_with("HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n")
+        assert text.contains("\r\n\r\nevent: session\ndata: {\"schema_version\":1,\"ok\":true,")
+        assert text.ends_with("}\n\n")
+    }
+}
+
+test "the process ends although an inference hangs and a client waits for it" {
+    provide { Machine } {
+        Stage.setup { mut s => s.transcribe_held = true }
+        let port_of_bridge = std.sync.Channel.unbounded<u16>()
+        scope {
+            let stopping = fork { post((try port_of_bridge.recv()).ok() ?? 0, "/session/stop") }
+            let releasing = fork {
+                let exited = eventually() { Stage.look().exited }
+                let holding = Stage.look().holding
+                Stage.release()
+                exited && holding == 1
+            }
+            let served = try with_bridge(.{ shutdown_wait_ns: 10 * MS }) { port =>
+                assert record(port)
+                let _ = port_of_bridge.try_send(port)
+                assert eventually() { Stage.look().holding == 1 }
+            }
+            let ended = std.tasks.Task.join_ok(move releasing)
+            let _ = std.tasks.Task.join_ok(move stopping)
+            assert served.is_ok() && ended
+        }
+        std.sync.Channel.release(move port_of_bridge)
+    }
+}
+
+test "a body that arrives after the answer does not cost the answer" {
+    provide { Machine } {
+        with_bridge(.{}) { port =>
+            assert is_ready(port)
+            let answer = try {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.send(fd, "POST /session/start HTTP/1.1\r\ncontent-LENGTH: 2\r")?
+                std.sys.Net.send(fd, "\n\r\n")?
+                let bytes = std.bytes.Bytes.new()
+                while std.sys.Net.recv_upto(fd, mut bytes, READ_BYTES)? > 0 {}
+                std.sys.Net.send(fd, "{}")?
+                std.text.from_utf8_lossy(bytes)
+            } catch { std.sys.IoError { path, kind } => "$path: $kind" }
+            assert answer.starts_with("HTTP/1.0 200 OK\r\n")
+            assert answer.ends_with("}")
+        }?
+    }
+}

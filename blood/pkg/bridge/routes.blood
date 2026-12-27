@@ -1,0 +1,102 @@
+// What the bridge answers to each request.
+namespace lad.bridge
+
+/// A stream without news says this often that it is alive, which also finds clients that are gone.
+priv const KEEPALIVE_NS: u64 = 15_000_000_000
+
+@derive(std.Json)
+priv struct Failure {
+    error: str
+    @std.Json(omit_empty)
+    detail: Option<str> = .None
+}
+
+priv struct Answer {
+    status: u64
+    body: str
+}
+
+priv fn failure(status: u64, error: str, detail: Option<str> = .None) -> Answer {
+    Answer { status, body: std.json.encode(Failure { error: error.clone(), detail: detail.clone() }) }
+}
+
+/// Reads one request and answers it. An event stream lasts until the client or the bridge ends it.
+priv fn answer(fd: std.os.Fd, c: lad.session.Controller) needs {
+    lad.core.Engine, lad.session.Microphone, Computer, std.sys.Net, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let received = try { read_request(fd)? } catch {
+        Refusal { status } => {
+            send_json(fd, status, failure(status, "bad_request").body)?
+            return
+        }
+        _ => ?
+    }
+    let .Some(request) = received else { return }
+    if request.method == "GET" && request.path == "/events" { return stream_events(fd, c)? }
+    let answer = route(request, c)
+    send_json(fd, answer.status, answer.body)?
+    discard_body(fd, request.missing)?
+}
+
+priv fn route(r: Request, c: lad.session.Controller) -> Answer needs {
+    lad.core.Engine, lad.session.Microphone, Computer, std.sys.Clock, std.sys.Stdio
+} {
+    match r.method {
+        "GET" => match r.path {
+            "/health" => Answer { status: 200, body: std.json.encode(c.health_payload()) }
+            "/session" => Answer { status: 200, body: std.json.encode(c.session_payload()) }
+            "/devices" => match try Computer.devices() {
+                .Ok(devices) => Answer { status: 200, body: std.json.encode(DeviceList.of(devices)) }
+                .Err(e) => failure(500, "internal_error", .Some(e.message.clone()))
+            }
+            "/doctor" => match try Computer.doctor(is_on(r.query, "check_model_cache")) {
+                .Ok(report) => Answer { status: 200, body: std.json.encode(report) }
+                .Err(e) => failure(500, "internal_error", .Some(e.message.clone()))
+            }
+            _ => failure(404, "not_found")
+        }
+        "POST" => match r.path {
+            "/session/start" => session_answer(try c.start())
+            "/session/stop" => session_answer(try c.stop())
+            "/session/toggle" => session_answer(try c.toggle())
+            "/session/clear-history" => Answer { status: 200, body: std.json.encode(c.clear_history()) }
+            _ => failure(404, "not_found")
+        }
+        _ => failure(501, "unsupported_method")
+    }
+}
+
+/// A session that failed is not a success for the client, although the payload has the usual shape.
+priv fn session_answer(result: Result<lad.session.Payload, lad.session.Error>) -> Answer {
+    match result {
+        .Ok(payload) => Answer {
+            status: if payload.state == lad.session.Phase.Error { 500 } else { 200 }
+            body: std.json.encode(payload)
+        }
+        .Err(.InvalidState(text)) => failure(409, "invalid_state", .Some(text.clone()))
+        .Err(.TimedOut(text)) => failure(504, "timeout", .Some(text.clone()))
+    }
+}
+
+/// Sends the state now and after each change, as server-sent events, until the bridge shuts down.
+priv fn stream_events(fd: std.os.Fd, c: lad.session.Controller) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n")
+    let seen: Option<u64> = .None
+    while true {
+        let asked = std.sys.Clock.now()
+        let (version, news) = c.wait_for_update(seen, KEEPALIVE_NS)
+        seen = .Some(version)
+        if news is .Some(payload) {
+            out.push_str("event: session\ndata: ")
+            out.push_str(std.json.encode(payload))
+            out.push_str("\n\n")
+        } else {
+            // Without news long before the time is up: the bridge shuts down.
+            if std.sys.Clock.now() - asked < KEEPALIVE_NS / 2 { return }
+            out.push_str(": keepalive\n\n")
+        }
+        std.sys.Net.send(fd, out)?
+        out.clear()
+    }
+}

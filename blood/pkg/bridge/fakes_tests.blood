@@ -1,0 +1,157 @@
+// A bridge on a free port whose microphone, engine and desktop are fakes that tests steer.
+namespace lad.bridge
+
+const MS: u64 = 1_000_000
+const SECOND: u64 = 1000 * MS
+const PATIENCE_NS: u64 = 10 * SECOND
+
+/// What the engine does with a recording.
+enum Plan {
+    Text(str)
+    Fails(lad.core.AppError)
+}
+
+struct Script {
+    priv plan: Plan
+    /// `load` and `transcribe` wait for `release`.
+    priv load_held: bool
+    priv transcribe_held: bool
+    /// Calls that wait now.
+    priv holding: u64
+    priv stopped: bool
+    /// The bridge asked the process to end.
+    priv exited: bool
+}
+
+shareable service Stage {
+    fn setup(f: fn(mut Script));
+    fn look() -> Script;
+    /// Lets one held call go on.
+    fn release();
+}
+
+layer Fakes: Stage, lad.core.Engine, lad.session.Microphone, lad.session.Desktop, Computer needs { std.sys.Clock } {
+    let script: std.sync.Mutex<Script> = new_script()
+    let gate: std.sync.Semaphore = std.sync.Semaphore.new(0)
+
+    fn setup(f: fn(mut Script)) { script.with { mut s => f(mut s) } }
+    fn look() -> Script { script.with { mut s => s.clone() } }
+    fn release() { gate.release(1) }
+
+    fn load() { if script.with({ mut s => s.load_held }) { hold(script, gate) } }
+    fn transcribe(samples: [i16], sample_rate: u32) -> lad.core.TranscriptionResult fails { lad.core.AppError } {
+        if script.with({ mut s => s.transcribe_held }) { hold(script, gate) }
+        match script.with({ mut s => s.plan.clone() }) {
+            .Text(text) => lad.core.TranscriptionResult { text, device: .Some("cpu") }
+            .Fails(e) => fail e
+        }
+    }
+
+    fn start(device: Option<lad.core.InputDevice>, sample_rate: u32) { script.with { mut s => s.stopped = false } }
+    /// A loud 200 Hz square wave, which the voice detection takes for speech.
+    fn read(mut frame: [i16]) -> u64 {
+        if script.with({ mut s => s.stopped }) { return 0 }
+        std.sys.Clock.sleep(std.time.millis(1))
+        for i in 0..frame.len() { frame[i] = if (i / 40) % 2 == 0 { 0x4000 } else { -0x4000 } }
+        frame.len()
+    }
+    fn stop() { script.with { mut s => s.stopped = true } }
+    fn close() {}
+
+    fn copy(text: str) {}
+    fn paste() -> bool { true }
+    fn status_changed() {}
+
+    fn devices() -> Vec<lad.mic.Device> {
+        [lad.mic.Device { id: 7, name: "Desk mic", default_sample_rate: 48000, max_input_channels: 2, host_api: "ALSA", is_default_candidate: true }]
+    }
+    fn doctor(check_model: bool) -> lad.core.DoctorReport fails { ComputerError } {
+        if !check_model { fail ComputerError { message: "HOME is not set" } }
+        lad.core.DoctorReport {}
+    }
+}
+
+priv fn new_script() -> std.sync.Mutex<Script> {
+    std.sync.Mutex.new(Script {
+        plan: .Text("fake transcript"), load_held: false, transcribe_held: false, holding: 0, stopped: false, exited: false,
+    })
+}
+
+priv fn hold(script: std.sync.Mutex<Script>, gate: std.sync.Semaphore) {
+    script.with { mut s => s.holding += 1 }
+    gate.acquire(1)
+    script.with { mut s => s.holding -= 1 }
+}
+
+/// Notes that the bridge wants to end the process, and lets the test go on.
+layer StaysAlive: std.sys.Process needs { std.sys.Process, Stage } {
+    fn exit(code: u8) { Stage.setup { mut s => s.exited = true } }
+    ..
+}
+
+bundle Machine = { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, Fakes, StaysAlive }
+
+/// Runs `body` with the port of a bridge, then stops the bridge as a signal does.
+@inline
+priv fn with_bridge(limits: lad.session.Limits, body: u16 -> ()) needs {
+    lad.core.Engine, lad.session.Microphone, lad.session.Desktop, Computer, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
+    std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Threads, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("lad-bridge")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let options = lad.session.Options {
+        backend: .Tstt, recordings_dir: temp.join("recordings")?, diagnostics_dir: temp.join("diagnostics")?, limits
+    }
+    provide { std.sys.Stdio.Null } {
+        let server = listen("127.0.0.1", 0)?
+        defer close(move server)
+        let port = std.sys.Net.local_port(server.listener)?
+        let stop = server.poller.waker(std.sys.Token { raw: STOP })?
+        defer stop.release()
+        let c = lad.session.Controller.new(move options)
+        defer lad.session.Controller.release(move c)
+        scope {
+            let testing = fork {
+                body(port)
+                stop.wake()
+            }
+            serve(mut server, c)
+            std.tasks.Task.join_ok(move testing)
+        }
+    }
+}
+
+/// Waits until `ready` holds.
+priv fn eventually(ready: () -> bool) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + PATIENCE_NS
+    while !ready() {
+        if std.sys.Clock.now() > deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}
+
+priv fn get(port: u16, path: str) -> Reply needs { std.sys.Dns, std.sys.Net, std.sys.Poll } { ask(port, "GET", path) }
+
+priv fn post(port: u16, path: str) -> Reply needs { std.sys.Dns, std.sys.Net, std.sys.Poll } { ask(port, "POST", path) }
+
+/// Status 0 when no answer came.
+priv fn ask(port: u16, method: str, path: str) -> Reply needs { std.sys.Dns, std.sys.Net, std.sys.Poll } {
+    request("127.0.0.1", port, method, path, PATIENCE_NS) ?? Reply { status: 0, body: "" }
+}
+
+/// A member of the answer's JSON, such as "last_error"; text without its quotes.
+priv fn member(reply: Reply, key: str) -> str {
+    let value = (std.json.Value.parse(reply.body) ?? .Null).get(key) ?? .Null
+    value.as_str() ?? "$value"
+}
+
+/// Waits until the model is loaded. Until then a start is refused.
+priv fn is_ready(port: u16) -> bool needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll } {
+    eventually() { member(get(port, "/session"), "model_loading") == "false" }
+}
+
+/// Starts a session and waits until it records.
+priv fn record(port: u16) -> bool needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll } {
+    is_ready(port) && post(port, "/session/toggle").status == 200 && eventually() { member(get(port, "/session"), "state") == "recording" }
+}

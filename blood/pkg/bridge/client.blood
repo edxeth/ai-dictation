@@ -1,0 +1,154 @@
+// The client of a running bridge: what the `bridge-toggle` command sends.
+namespace lad.bridge
+
+/// Longer than `stop` takes, but for a long recording: see `toggle`.
+priv const TOGGLE_TIMEOUT_NS: u64 = 70_000_000_000
+/// A bridge that says nothing for this long on its event stream is not alive.
+priv const SILENCE_NS: u64 = KEEPALIVE_NS + 5_000_000_000
+
+/// The bridge did not do what was asked. `message` is for the user; after a refusal it is the JSON of
+/// the answer.
+@derive(Eq, Show)
+pub struct ClientError { pub message: str }
+
+/// The session after a toggle.
+pub struct Toggled {
+    /// Such as "starting" or "idle".
+    pub state: str
+    /// The payload of `GET /session`.
+    pub json: str
+}
+
+pub struct Reply {
+    pub status: u64
+    pub body: str
+}
+
+/// No answer in time.
+@derive(Copy, Show)
+pub struct TimedOut {}
+
+/// Presses the button of the bridge at `host` and `port`: starts a recording, or stops it and waits
+/// for the text. The text of a long recording can take longer than `timeout_ns`; then this waits
+/// for as long as the bridge says that it transcribes.
+pub fn toggle(host: str, port: u16, timeout_ns: u64 = TOGGLE_TIMEOUT_NS) -> Toggled needs {
+    std.sys.Dns, std.sys.Net, std.sys.Poll
+} fails { ClientError } {
+    try {
+        let reply = request(host, port, "POST", "/session/toggle", timeout_ns)?
+        if reply.status >= 400 {
+            let detail = reply.body.trim()
+            fail ClientError {
+                message: if detail.is_empty() { "Bridge toggle request failed: ${reply.status}" } else { detail }
+            }
+        }
+        let session = std.json.Value.parse(reply.body) ?? .Null
+        if !session.is_object() { fail ClientError { message: "Bridge toggle response was not a JSON object." } }
+        Toggled { state: text_in(session, "state") ?? "ok", json: reply.body.trim() }
+    } catch {
+        ClientError { message } => fail ClientError { message: message.clone() }
+        TimedOut { .. } => {
+            let session = wait_for_transcription(host, port) catch {
+                ClientError { message } => fail ClientError { message: message.clone() }
+                TimedOut { .. } => fail ClientError { message: "Bridge toggle request failed: timed out" }
+                std.sys.IoError { path, kind } => fail ClientError { message: "Bridge toggle request failed: $path: $kind" }
+            }
+            let state = text_in(session, "state") ?? "ok"
+            if state == "error" { fail ClientError { message: text_in(session, "last_error") ?? "unknown error" } }
+            Toggled { state, json: session.encode() }
+        }
+        std.sys.IoError { path, kind } => fail ClientError { message: "Bridge toggle request failed: $path: $kind" }
+    }
+}
+
+/// Sends one request to a running bridge, such as `GET /health`, and returns the answer. The time
+/// limit is for the connection and for each wait.
+pub fn request(host: str, port: u16, method: str, path: str, timeout_ns: u64) -> Reply needs {
+    std.sys.Dns, std.sys.Net, std.sys.Poll
+} fails { TimedOut, std.sys.IoError } {
+    let line = Line.open(host, port, method, path, timeout_ns)?
+    defer Line.close(move line)
+    while line.read_more(timeout_ns)? {}
+    parse_reply(std.text.from_utf8_lossy(line.bytes)) ?? fail std.sys.io(.Invalid, "the answer of $host:$port")
+}
+
+priv fn parse_reply(text: str) -> Option<Reply> {
+    let end = text.find("\r\n\r\n") ?? text.len()
+    let words = text.split(" ")
+    if words.len() < 2 { return .None }
+    let status = std.num.parse_u64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(Reply { status, body: text[std.num.min(end + 4, text.len())..].clone() })
+}
+
+/// Follows the event stream until the session no longer transcribes, and returns that session.
+priv fn wait_for_transcription(host: str, port: u16) -> std.json.Value needs {
+    std.sys.Dns, std.sys.Net, std.sys.Poll
+} fails { ClientError, TimedOut, std.sys.IoError } {
+    let line = Line.open(host, port, "GET", "/events", SILENCE_NS)?
+    defer Line.close(move line)
+    while line.read_more(SILENCE_NS)? {
+        while line.take_line() is .Some(text) {
+            if !text.starts_with("data: ") { continue }
+            let event = std.json.Value.parse(text[6..]) ?? .Null
+            let .Some(session) = event.get_view("session") else { continue }
+            if text_in(session, "state") != .Some("transcribing") { return session.to_owned() }
+        }
+    }
+    fail ClientError { message: "The bridge ended while it transcribed." }
+}
+
+priv fn text_in(object: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = object.get_view(key) else { return .None }
+    value.as_str()
+}
+
+/// A connection that has sent its request.
+linear struct Line {
+    priv fd: std.os.Fd
+    priv poller: std.sys.Poller
+    /// What arrived and was not taken.
+    priv bytes: std.bytes.Bytes
+}
+
+/// HTTP/1.0 keeps the answer plain: no chunks, and its end is the end of the connection.
+fn Line.open(host: str, port: u16, method: str, path: str, timeout_ns: u64) -> Line needs {
+    std.sys.Dns, std.sys.Net, std.sys.Poll
+} fails { std.sys.IoError } {
+    let limit = std.os.Timespec { sec: (timeout_ns / 1_000_000_000).to_i64(), nsec: (timeout_ns % 1_000_000_000).to_i64() }
+    let fd = std.sys.Net.connect(address_of(host, port)?, .Some(limit))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open()?
+    errdefer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let body = if method == "POST" { "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}" } else { "\r\n" }
+    std.sys.Net.send(fd, "$method $path HTTP/1.0\r\nHost: $host:$port\r\n$body")?
+    Line { fd, poller, bytes: std.bytes.Bytes.new() }
+}
+
+fn Line.close(move l: Line) needs { std.sys.Net, std.sys.Poll } {
+    let Line { fd, poller, .. } = move l
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Waits for more bytes; false at the end of the answer.
+fn Line.read_more(mut l: Line, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll } fails { TimedOut, std.sys.IoError } {
+    let ready: Vec<std.sys.PollEvent> = []
+    while ready.is_empty() {
+        let _ = std.sys.Poll.wait(mut l.poller, mut ready, .Some(timeout_ns))?
+        if ready.is_empty() && !l.poller.was_interrupted() { fail TimedOut {} }
+    }
+    std.sys.Net.recv_upto(l.fd, mut l.bytes, READ_BYTES)? > 0
+}
+
+/// Takes the next complete line, without its end.
+fn Line.take_line(mut l: Line) -> Option<str> {
+    for i in 0..l.bytes.len() {
+        if l.bytes.byte(i) == '\n' {
+            let text = std.text.from_utf8_lossy(l.bytes.view_range(0, i)).trim()
+            l.bytes.consume(i + 1)
+            return .Some(text)
+        }
+    }
+    .None
+}

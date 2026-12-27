@@ -1,0 +1,32 @@
+namespace lad.bridge
+
+priv fn parsed(head: str) -> Request fails { Refusal } {
+    parse_request(head, end_of_head(head, 0) ?? fail Refusal { status: 0 })?
+}
+
+test "a request gives its path, query and the body that is missing" {
+    let r = parsed("POST /doctor?check_model_cache=1#top HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nab")?
+    assert r.method == "POST" && r.path == "/doctor" && r.query == "check_model_cache=1" && r.missing == 3
+    // A base URL with a slash at its end, as Python accepts it.
+    assert parsed("GET //health HTTP/1.0\n\n")?.path == "/health"
+}
+
+test "a line that is no request is refused" {
+    for head in ["hello\r\n\r\n", "\r\n\r\n\r\n", "GET /health FTP/1\r\n\r\n", "GET / HTTP/1.0\r\nContent-Length: x\r\n\r\n"] {
+        assert (try parsed(head)) is .Err(Refusal { status: 400 })
+    }
+}
+
+test "the end of the head is found wherever a read splits it" {
+    let head = "GET / HTTP/1.0\r\nHost: x\r\n\r\n"
+    for cut in 0..head.len() {
+        assert end_of_head(head[0..cut], 0).is_none()
+        assert end_of_head(head, cut) == .Some(head.len())
+    }
+}
+
+// Python: _truthy_query(parse_qs(query).get(name)).
+test "a query switch takes the first value that is not empty" {
+    for query in ["a=1", "a=TRUE", "b=0&a=on", "a=&a=yes"] { assert is_on(query, "a") }
+    for query in ["", "a", "a=", "a=0", "a=0&a=1", "aa=1"] { assert !is_on(query, "a") }
+}
