@@ -1,0 +1,326 @@
+namespace lad.mic
+
+// A private PipeWire with one synthetic microphone. It runs at 16 kHz mono, so recordings are not
+// resampled and hold exactly the played samples. Its long period (64 ms) keeps a busy machine
+// without real-time priority from making PipeWire itself skip. No test opens a real device.
+const PIPEWIRE_CONF: str = """
+    context.properties = {
+        core.daemon = true
+        core.name = pipewire-0
+        support.dbus = false
+        default.clock.rate = 16000
+        default.clock.allowed-rates = [ 16000 ]
+        default.clock.quantum = 1024
+        default.clock.min-quantum = 1024
+    }
+    context.spa-libs = {
+        audio.convert.* = audioconvert/libspa-audioconvert
+        support.* = support/libspa-support
+    }
+    context.modules = [
+        { name = libpipewire-module-protocol-native }
+        { name = libpipewire-module-metadata }
+        { name = libpipewire-module-spa-node-factory }
+        { name = libpipewire-module-client-node }
+        { name = libpipewire-module-adapter }
+        { name = libpipewire-module-link-factory }
+        { name = libpipewire-module-access }
+        { name = libpipewire-module-session-manager }
+    ]
+    context.objects = [
+        { factory = spa-node-factory
+          args = { factory.name = support.node.driver node.name = Dummy-Driver priority.driver = 20000 } }
+        { factory = adapter
+          args = { factory.name = support.null-audio-sink node.name = test-mic
+                   media.class = Audio/Duplex audio.position = [ MONO ] audio.rate = 16000 } }
+    ]
+    """
+
+const SAWTOOTH: u64 = 30000
+
+priv bundle Machine = { std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
+
+priv fn pause(ms: i64) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    std.tasks.sleep(std.time.millis(ms))?
+}
+
+priv fn in_private_session(dir: str, argv: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.env = .Some([
+        "PATH=/usr/bin:/bin"
+        "HOME=$dir"
+        "XDG_RUNTIME_DIR=$dir"
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=$dir/none"
+        "DBUS_SYSTEM_BUS_ADDRESS=unix:path=$dir/none"
+    ])
+    cmd
+}
+
+priv fn spawn(dir: str, argv: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    // The kernel stops the program when the test ends early, for example on a timeout.
+    let guarded: Vec<str> = ["setpriv", "--pdeathsig", "KILL", "--"]
+    guarded.append_cloned(argv)
+    std.sys.spawn_io(in_private_session(dir, guarded), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped()
+    })?
+}
+
+priv fn start_pipewire(dir: str) -> std.sys.IoChild needs { Machine } fails { std.sys.IoError, std.tasks.Cancelled } {
+    std.sys.write_text("$dir/pipewire.conf", PIPEWIRE_CONF)?
+    let daemon = spawn(dir, ["pipewire", "-c", "$dir/pipewire.conf"])?
+    errdefer std.sys.IoChild.abort(move daemon)
+    for _ in 0..500 {
+        if std.sys.Fs.exists("$dir/pipewire-0")? { break }
+        pause(10)?
+    }
+    daemon
+}
+
+priv fn stop_pipewire(dir: str, daemon: std.sys.IoChild) needs { Machine } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.Process.kill(std.sys.IoChild.pid(daemon).to_u64(), 9)?
+    std.sys.Fs.remove("$dir/pipewire-0")?
+}
+
+const FAST_START: str = "\"session.fast-capture-start\": true"
+
+/// Whether PipeWire's state holds `text`, waiting up to `tries` * 50 ms.
+priv fn pipewire_shows(dir: str, text: str, tries: u64) -> bool needs { Machine } fails { std.sys.IoError, std.tasks.Cancelled } {
+    for _ in 0..tries {
+        let dump = std.sys.Process.run_status(in_private_session(dir, ["pw-dump"]))?
+        if dump.stdout.contains(text) { return true }
+        pause(50)?
+    }
+    false
+}
+
+test "an open Mic asks for a fast capture start until it closes, also after PipeWire restarts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, std.mem.Arena } {
+        let tmp = std.r#test.TempDir.with_prefix("mic")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let daemon = start_pipewire(dir)?
+        defer std.sys.IoChild.abort(move daemon)
+        let socket = std.ffi.CStr.from_str("$dir/pipewire-0")?
+        {
+            let mic = open_remote(socket)
+            defer Mic.close(move mic)
+            assert pipewire_shows(dir, FAST_START, 20)?
+        }
+        assert !pipewire_shows(dir, FAST_START, 1)?
+
+        let mic = open_remote(socket)
+        defer Mic.close(move mic)
+        assert pipewire_shows(dir, FAST_START, 20)?
+        stop_pipewire(dir, daemon)?
+        let restarted = start_pipewire(dir)?
+        defer std.sys.IoChild.abort(move restarted)
+        assert pipewire_shows(dir, FAST_START, 100)?
+    }
+}
+
+/// A private PipeWire whose microphone plays a sawtooth: 1, 2, .. `SAWTOOTH`, 1, 2, ..
+priv linear struct Session { daemon: std.sys.IoChild, manager: std.sys.IoChild, player: std.sys.IoChild }
+
+priv fn start_session(dir: str) -> Session needs { Machine } fails { std.sys.IoError, std.tasks.Cancelled } {
+    let played = std.bytes.Bytes.with_capacity(320000)
+    for i in 0..160000u64 { played.push_u16_le((i % SAWTOOTH + 1).to_u16()) }
+    std.sys.Fs.write("$dir/played.raw", std.bytes.Bytes.into_vec(move played))?
+    let daemon = start_pipewire(dir)?
+    errdefer std.sys.IoChild.abort(move daemon)
+    let manager = spawn(dir, ["wireplumber", "-p", "policy"])?
+    errdefer std.sys.IoChild.abort(move manager)
+    assert pipewire_shows(dir, "\"key\": \"default.audio.source\"", 100)?
+    let player = spawn(dir, [
+        "pw-play", "--raw", "--format", "s16", "--rate", "16000", "--channels", "1"
+        "--target", "test-mic", "$dir/played.raw"
+    ])?
+    Session { daemon, manager, player }
+}
+
+priv fn Session.close(move s: Session) needs { std.sys.Process } {
+    let Session { daemon, manager, player } = s
+    std.sys.IoChild.abort(move player)
+    std.sys.IoChild.abort(move manager)
+    std.sys.IoChild.abort(move daemon)
+}
+
+/// Reads until the sawtooth is heard, for at most 5 s of audio, and returns the last sample.
+priv fn wait_for_sound(capture: Capture) -> i64 needs { Native } fails { Error } {
+    let frame: [i16; 160] = [0; 160]
+    for _ in 0..500 {
+        let n = capture.read(mut frame)?
+        if n < 160 || frame[159] != 0 { break }
+    }
+    frame[159].to_i64()
+}
+
+test "a recording has no gaps, and samples captured before the stop can be read after it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, std.mem.Arena } {
+        let tmp = std.r#test.TempDir.with_prefix("mic")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let session = start_session(dir)?
+        defer Session.close(move session)
+        let mic = open_remote(std.ffi.CStr.from_str("$dir/pipewire-0")?)
+        defer Mic.close(move mic)
+        let capture = mic.record(.Default, 16000)?
+        defer Capture.close(move capture)
+
+        let last = wait_for_sound(capture)?
+        assert last > 0
+        pause(1000)?
+        capture.stop()
+        let rest: Vec<i16> = Vec.filled(32000, 0)
+        let after_stop = capture.read(mut rest)?
+        // 1 s is 16000 samples; the last two periods may still be inside PipeWire.
+        assert after_stop > 13000
+        let gaps: u64 = 0
+        for i in 0..after_stop {
+            if rest[i].to_i64() != last % SAWTOOTH.to_i64() + 1 { gaps += 1 }
+            last = rest[i].to_i64()
+        }
+        assert gaps == 0
+        assert capture.read(mut rest)? == 0
+        assert capture.dropped() == 0
+    }
+}
+
+test "another task can stop a recording while its owner waits for audio, or after it closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, std.mem.Arena } {
+        let tmp = std.r#test.TempDir.with_prefix("mic")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let session = start_session(dir)?
+        defer Session.close(move session)
+        let mic = open_remote(std.ffi.CStr.from_str("$dir/pipewire-0")?)
+        defer Mic.close(move mic)
+        let ten_seconds: Vec<i16> = Vec.filled(160000, 0)
+        let count: Result<u64, Error> = .Ok(0)
+        let stopper = {
+            let capture = mic.record(.Default, 16000)?
+            defer Capture.close(move capture)
+            assert wait_for_sound(capture)? > 0
+            let handle = capture.stopper()
+            scope {
+                let other = fork {
+                    pause(300)?
+                    handle.stop()
+                }
+                count = try capture.read(mut ten_seconds)
+                std.tasks.Task.join(move other)?
+            }
+            handle
+        }
+        assert count is .Ok(n) && n > 0 && n < 32000
+        stopper.stop()
+    }
+}
+
+// The microphone runs at 16 kHz, so at half that rate the sawtooth rises by 2 per sample.
+test "a recording has the requested sample rate when the microphone has another one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, std.mem.Arena } {
+        let tmp = std.r#test.TempDir.with_prefix("mic")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let session = start_session(dir)?
+        defer Session.close(move session)
+        let mic = open_remote(std.ffi.CStr.from_str("$dir/pipewire-0")?)
+        defer Mic.close(move mic)
+        let capture = mic.record(.Default, 8000)?
+        defer Capture.close(move capture)
+
+        assert wait_for_sound(capture)? > 0
+        let heard: Vec<i16> = Vec.filled(8000, 0)
+        // Skip the start, where the resampler still settles.
+        assert capture.read(mut heard)? == 8000
+        assert capture.read(mut heard)? == 8000
+        let steps_of_two: u64 = 0
+        for i in 1..8000u64 {
+            let step = heard[i].to_i64() - heard[i - 1].to_i64()
+            if step >= 1 && step <= 3 { steps_of_two += 1 }
+        }
+        // The jump from `SAWTOOTH` to 1 rings for a few dozen samples.
+        assert steps_of_two > 7500
+    }
+}
+
+test "a recording that PipeWire ends reports an interruption after its last sample" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, std.mem.Arena } {
+        let tmp = std.r#test.TempDir.with_prefix("mic")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let session = start_session(dir)?
+        defer Session.close(move session)
+        let mic = open_remote(std.ffi.CStr.from_str("$dir/pipewire-0")?)
+        defer Mic.close(move mic)
+        let capture = mic.record(.Default, 16000)?
+        defer Capture.close(move capture)
+
+        assert wait_for_sound(capture)? > 0
+        stop_pipewire(dir, session.daemon)?
+        let frame: [i16; 160] = [0; 160]
+        let ending: Result<u64, Error> = .Ok(160)
+        while ending is .Ok(n) && n > 0 { ending = try capture.read(mut frame) }
+        assert ending is .Err(.Interrupted(_))
+    }
+}
+
+test "without any microphone a recording fails instead of waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, std.mem.Arena } {
+        let tmp = std.r#test.TempDir.with_prefix("mic")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let session = start_session(dir)?
+        defer Session.close(move session)
+        std.sys.Process.run(in_private_session(dir, ["pw-cli", "destroy", "test-mic"]))?
+        let mic = open_remote(std.ffi.CStr.from_str("$dir/pipewire-0")?)
+        defer Mic.close(move mic)
+        let capture = mic.record(.Default, 16000)?
+        defer Capture.close(move capture)
+        let frame: [i16; 160] = [0; 160]
+        let ending = try capture.read(mut frame)
+        assert ending is .Err(.Unavailable(_))
+    }
+}
+
+test "a missing PipeWire does not stop the app, it only leaves the default source to PortAudio" {
+    provide { Native } {
+        let mic = open_remote(c"/nonexistent/pipewire-0")
+        let capture = Native.start_default(mic.raw, 16000)
+        Mic.close(move mic)
+        assert capture == 0
+    }
+}
+
+test "reconnect delays grow to a minute and start over after 30 healthy seconds" {
+    provide { Native } {
+        let failures: u32 = 0
+        let delays = [Native.retry_delay_s(s, mut failures) for s in [0.0f64, 29.9, 1.0, 0.0, 0.0, 30.0, 0.0]]
+        assert delays == [2, 5, 15, 60, 60, 1, 2]
+    }
+}
+
+// Expected values: Python 3.12 `audioop.ratecv(samples, 2, 1, in_rate, out_rate, None)`.
+test "sample rates are converted as audioop does, also when the audio arrives in pieces" {
+    let input: Vec<i16> = [0, 1000, -2000, 32767, -32768, 5, -7, 12345, -12345, 300, -300, 8000]
+    provide { Native } {
+        for block in [1u64, 5, 12] {
+            assert resampled(48000, 16000, block, input) == [0, 32767, -7, 300]
+            assert resampled(44100, 16000, block, input) == [0, 24292, -2, -8947]
+            assert resampled(8000, 16000, block, input) == [
+                0, 500, 1000, -500, -2000, 15383, 32767, -1, -32768, -16382, 5, -1
+                -7, 6169, 12345, 0, -12345, -6023, 300, 0, -300, 3850, 8000
+            ]
+        }
+        let second: Vec<i16> = Vec.filled(44100, 0)
+        assert resampled(44100, 16000, 441, second).len() == 16000
+    }
+}
+
+priv fn resampled(in_rate: u32, out_rate: u32, block: u64, input: Vec<i16>) -> Vec<i16> needs { Native } {
+    let out: Vec<i16> = Vec.filled(input.len() * 2, 0)
+    let n = Native.resample(in_rate, out_rate, block, input, mut out)
+    out.truncate(n)
+    out
+}

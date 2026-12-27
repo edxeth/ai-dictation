@@ -1,0 +1,127 @@
+namespace lad.mic
+
+/// The C half of this package (`native/mic.c`). Its functions are thread-safe.
+pub shareable extern service Native {
+    priv fn open(remote: std.ffi.CStr) -> u64 = "lad_mic_open";
+    priv fn close(mic: u64) = "lad_mic_close";
+    priv fn start_default(mic: u64, sample_rate: u32) -> u64 = "lad_mic_start_default";
+    priv fn start_device(device: i32, sample_rate: u32, mut reason: [u8]) -> u64 = "lad_mic_start_device";
+    priv fn read(capture: u64, mut samples: [i16]) -> u64 = "lad_mic_read";
+    priv fn failed(capture: u64, mut reason: [u8]) -> bool = "lad_mic_failed";
+    priv fn heard(capture: u64) -> bool = "lad_mic_heard";
+    priv fn dropped(capture: u64) -> u64 = "lad_mic_dropped";
+    priv fn stop(capture: u64) = "lad_mic_stop";
+    priv fn id(capture: u64) -> u64 = "lad_mic_id";
+    priv fn stop_id(id: u64) = "lad_mic_stop_id";
+    priv fn capture_close(capture: u64) = "lad_mic_capture_close";
+    priv fn devices_begin(mut default_input: i32, mut reason: [u8]) -> i32 = "lad_mic_devices_begin";
+    priv fn device(index: i32, mut info: DeviceInfo, mut name: [u8], mut host_api: [u8]) = "lad_mic_device";
+    priv fn devices_end() = "lad_mic_devices_end";
+    priv fn retry_delay_s(connected_s: f64, mut failures: u32) -> u32 = "lad_mic_retry_delay_s";
+    priv fn resample(in_rate: u32, out_rate: u32, block: u64, samples: [i16], mut out: [i16]) -> u64 = "lad_mic_resample";
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// No input device has this name.
+    NoSuchDevice { name: str }
+    /// The device list or the device could not be opened, or it ended before the first sample.
+    Unavailable { reason: str }
+    /// The device or PipeWire ended the capture; every sample before that was read.
+    Interrupted { reason: str }
+}
+
+@derive(Eq, Show)
+pub enum Source {
+    /// The system's default microphone.
+    Default
+    /// A `Device.id`.
+    Id(i32)
+    /// An exact `Device.name`.
+    Name(str)
+}
+
+/// A connection to PipeWire. While it is open, recordings start sooner and WirePlumber keeps
+/// microphones marked `node.slow-resume` ready. It reconnects by itself after a PipeWire restart.
+pub linear struct Mic { priv raw: u64 }
+
+/// Never fails: without PipeWire, `record` uses PortAudio instead.
+pub fn Mic.open() -> Mic needs { Native } {
+    open_remote(c"")
+}
+
+/// Opens the PipeWire whose socket is at `remote`; an empty `remote` is the user's.
+priv fn open_remote(remote: std.ffi.CStr) -> Mic needs { Native } {
+    Mic { raw: Native.open(remote) }
+}
+
+pub fn Mic.close(move m: Mic) needs { Native } {
+    let Mic { raw } = m
+    Native.close(raw)
+}
+
+/// Starts recording mono PCM16 at `sample_rate`.
+pub fn Mic.record(m: Mic, source: Source, sample_rate: u32) -> Capture needs { Native } fails { Error } {
+    let device = match source {
+        .Default => {
+            let raw = Native.start_default(m.raw, sample_rate)
+            if raw != 0 { return Capture { raw } }
+            fallback_device(list_devices()?)?
+        }
+        .Id(id) => id
+        .Name(name) => find_device(list_devices()?, name)?
+    }
+    let reason: [u8; 256] = [0; 256]
+    let raw = Native.start_device(device, sample_rate, mut reason)
+    if raw == 0 { fail .Unavailable(text_of(reason)) }
+    Capture { raw }
+}
+
+/// A running recording. The task that owns it reads; `stopper` lets another task stop it.
+pub linear struct Capture { priv raw: u64 }
+
+/// Blocks until `frame` is full and returns its length. A smaller number, or 0, means the
+/// recording has ended and these are its last samples.
+pub fn Capture.read(c: Capture, mut frame: [i16]) -> u64 needs { Native } fails { Error } {
+    let n = Native.read(c.raw, mut frame)
+    if n > 0 || frame.len() == 0 { return n }
+    let reason: [u8; 128] = [0; 128]
+    if !Native.failed(c.raw, mut reason) { return 0 }
+    if Native.heard(c.raw) { fail .Interrupted(text_of(reason)) }
+    fail .Unavailable(text_of(reason))
+}
+
+/// Closes the microphone. Samples captured before the stop stay readable, then `read` returns 0.
+pub fn Capture.stop(c: Capture) needs { Native } {
+    Native.stop(c.raw)
+}
+
+/// Stops one recording from any task, also while its owner waits in `read`. Does nothing once the
+/// recording is closed.
+@derive(Copy)
+pub struct Stopper { priv id: u64 }
+
+pub fn Capture.stopper(c: Capture) -> Stopper needs { Native } {
+    Stopper { id: Native.id(c.raw) }
+}
+
+/// Like `Capture.stop`.
+pub fn Stopper.stop(s: Stopper) needs { Native } {
+    Native.stop_id(s.id)
+}
+
+/// Samples lost because the reader was more than 32 s (at 16 kHz) behind.
+pub fn Capture.dropped(c: Capture) -> u64 needs { Native } {
+    Native.dropped(c.raw)
+}
+
+/// Stops the recording if it still runs and discards unread samples.
+pub fn Capture.close(move c: Capture) needs { Native } {
+    let Capture { raw } = c
+    Native.capture_close(raw)
+}
+
+priv fn text_of(c_text: [u8]) -> str {
+    let end = std.bytes.find_byte_opt(c_text, 0) ?? c_text.len()
+    std.text.from_utf8_lossy(c_text[0..end])
+}

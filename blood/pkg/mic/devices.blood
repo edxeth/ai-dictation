@@ -1,0 +1,68 @@
+namespace lad.mic
+
+@derive(Eq, Show)
+pub struct Device {
+    /// The PortAudio device index.
+    pub id: i32
+    pub name: str
+    pub default_sample_rate: u32
+    pub max_input_channels: u32
+    pub host_api: str = "unknown"
+    pub is_default_candidate: bool = false
+}
+
+@repr(C) @derive(Copy)
+priv struct DeviceInfo {
+    input_channels: u32
+    sample_rate: u32
+}
+
+/// Every device that can record, sorted by id. Slow (about 0.2 s): it probes the audio hardware.
+pub fn list_devices() -> Vec<Device> needs { Native } fails { Error } {
+    let default_input: i32 = -1
+    let name: [u8; 256] = [0; 256]
+    let host_api: [u8; 256] = [0; 256]
+    let count = Native.devices_begin(mut default_input, mut name)
+    if count < 0 { fail .Unavailable(text_of(name)) }
+    let devices: Vec<Device> = []
+    for id in 0..count {
+        let info = DeviceInfo { input_channels: 0, sample_rate: 0 }
+        Native.device(id, mut info, mut name, mut host_api)
+        devices.push(Device {
+            id
+            name: text_of(name)
+            default_sample_rate: info.sample_rate
+            max_input_channels: info.input_channels
+            host_api: text_of(host_api)
+        })
+    }
+    Native.devices_end()
+    input_devices(move devices, default_input)
+}
+
+priv fn input_devices(move all: Vec<Device>, default_input: i32) -> Vec<Device> {
+    all.retain { d => d.max_input_channels > 0 }
+    for d in mut all { d.is_default_candidate = d.id == default_input }
+    all.sort_by { a, b => a.id.cmp(b.id) }
+    all
+}
+
+priv fn find_device(devices: Vec<Device>, name: str) -> i32 fails { Error } {
+    for d in devices {
+        if d.name == name { return d.id }
+    }
+    fail .NoSuchDevice(name.clone())
+}
+
+/// The device for the default source when PipeWire is not available.
+priv fn fallback_device(devices: Vec<Device>) -> i32 fails { Error } {
+    for d in devices {
+        if d.is_default_candidate { return d.id }
+    }
+    for d in devices {
+        let name = std.text.lower(d.name.trim())
+        if name != "default" && name != "sysdefault" { return d.id }
+    }
+    if devices.is_empty() { fail .Unavailable("no input device") }
+    devices[0].id
+}

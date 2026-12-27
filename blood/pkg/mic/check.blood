@@ -1,0 +1,42 @@
+namespace lad.mic.check
+
+/// Records 1 second from the default microphone and prints the sample count, the peak level and
+/// the time to the first sample. The audio stays in memory and is never printed or stored.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        provide { lad.mic.Native } { report()? }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+        e => {
+            std.sys.Stdio.eprintln("microphone check failed: $e")
+            1
+        }
+    }
+}
+
+priv fn report() needs { std.sys.Stdio, lad.mic.Native } fails { lad.mic.Error, std.sys.IoError } {
+    let mic = lad.mic.Mic.open()
+    defer lad.mic.Mic.close(move mic)
+    let start = std.perf.now_ns()
+    let capture = mic.record(.Default, 16000)?
+    defer lad.mic.Capture.close(move capture)
+    let samples: Vec<i16> = Vec.filled(16000, 0)
+    let count = capture.read(mut samples.items.slice_mut(0, 1))?
+    let first = std.perf.now_ns()
+    count += capture.read(mut samples.items.slice_mut(1, 16000))?
+    let full = std.perf.now_ns()
+    capture.stop()
+    let stopped = std.perf.now_ns()
+    let peak: i32 = 0
+    for s in samples { peak = std.num.max(peak, s.to_i32().abs()) }
+    std.sys.Stdio.write_out("""
+        samples: $count
+        peak level: $peak of 32768
+        time to first sample: ${(first - start) / 1000000} ms
+        time for 16000 samples after that: ${(full - first) / 1000000} ms
+        time to stop: ${(stopped - full) / 1000} us
+        dropped: ${capture.dropped()}
+
+        """)?
+}
