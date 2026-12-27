@@ -1,0 +1,221 @@
+// The models that run on this computer and serve one call at a time: PyTorch models in the Python
+// helper, and transcribe.cpp models in this process.
+namespace lad.engines
+
+/// An utterance fails before the bridge gives up on it after 30 s.
+const RUN_LIMIT_NS: u64 = 20_000_000_000
+
+/// 11 s of silence. After an installation or a driver update the NVIDIA driver compiles the shaders,
+/// some of them only for longer input or while words are decoded. Without this the first dictation
+/// took 15 s then. Once the shaders are compiled this takes about 0.1 s.
+const SHADER_SAMPLES: u64 = 11 * 16000
+
+priv linear enum Local {
+    Unloaded
+    Helper(lad.pyhelper.Helper)
+    Cpp(lad.tcpp.Engine)
+}
+
+/// The Hugging Face cache for `environment`, or why there is none.
+priv fn model_cache(options: Options) -> Result<lad.models.Cache, lad.models.Error> {
+    provide { std.sys.Env.Fixed(options.environment.clone()) } { try lad.models.Cache.from_env() }
+}
+
+/// Chooses as `load_engine` in model.py does. PyTorch, and with it the NVIDIA card, is asked only
+/// when the driver is loaded already and the user did not choose the CPU.
+priv fn load_local(options: Options, models: Result<lad.models.Cache, lad.models.Error>) -> Local
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, lad.tcpp.Native }
+    fails { lad.core.AppError }
+{
+    let cache = match models {
+        .Ok(found) => found.clone()
+        .Err(e) => fail import_failed(e.message())
+    }
+    let allow_nvidia = !options.cpu && lad.core.nvidia_driver_loaded()
+    match options.backend {
+        .Cohere => return load_cpp(lad.tcpp.cohere_2b(), allow_nvidia, options.debug, cache)?
+        .CohereNano => return load_cpp(lad.tcpp.cohere_nano(), allow_nvidia, options.debug, cache)?
+        // Ultra never runs on the NVIDIA card there, and a process that lists the card's driver
+        // holds the card open until it ends.
+        .Parakeet => if !allow_nvidia { return load_cpp(lad.tcpp.parakeet_ultra(), false, options.debug, cache)? }
+        _ => {}
+    }
+    if helper_files(options.backend, cache) is .Some(files) {
+        let _ = resolve(cache, files) catch { e => fail import_failed(e.message()) }
+    }
+    let helper = lad.pyhelper.Helper.new(lad.pyhelper.Options {
+        command: options.helper.clone()
+        backend: options.backend.id()
+        cpu: options.cpu
+        timeout_ns: RUN_LIMIT_NS
+    })
+    if (try helper.load()) is .Err(e) {
+        helper.close()
+        if options.backend == .Parakeet && e.kind == .CudaUnavailable {
+            return load_cpp(lad.tcpp.parakeet_ultra(), false, options.debug, cache)?
+        }
+        fail helper_error(e)
+    }
+    .Helper(move helper)
+}
+
+/// What the helper would have to download, so that it is downloaded with visible progress. Only the
+/// helper knows whether Parakeet Ultra can use CUDA, so it downloads that model itself if so.
+priv fn helper_files(backend: lad.core.Backend, cache: lad.models.Cache) -> Option<lad.models.Files> needs { std.sys.Fs } {
+    if backend == .Whisper {
+        return .Some(lad.models.Files {
+            repo: "deepdml/faster-distil-whisper-large-v3.5"
+            names: ["config.json", "preprocessor_config.json", "model.bin", "tokenizer.json", "vocabulary.json"]
+        })
+    }
+    if backend == .Parakeet { return .None }
+    let .Some(checkpoint) = lad.models.checkpoint(backend.id()) else { return .None }
+    // The helper decodes a packed download once, and then needs only the decoded files.
+    if checkpoint.packed && cache.status(checkpoint).present { return .None }
+    .Some(checkpoint.files.clone())
+}
+
+priv fn load_cpp(model: lad.tcpp.Model, allow_nvidia: bool, debug: bool, cache: lad.models.Cache) -> Local
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, lad.tcpp.Native }
+    fails { lad.core.AppError }
+{
+    if !debug { lad.tcpp.silence_log() }
+    let engine = try {
+        lad.tcpp.load<lad.models.Error>(model, allow_nvidia) { file =>
+            let files = lad.models.Files { repo: model.repo_id.clone(), revision: model.revision.clone(), names: [file.clone()] }
+            std.path.join(resolve(cache, files)?, file)
+        }?
+    } catch {
+        lad.tcpp.Error { message, .. } => fail import_failed(message)
+        e => fail import_failed("Could not load ${model.name} on transcribe.cpp: ${e.message()}")
+    }
+    .Cpp(move engine)
+}
+
+/// Runs `call` with the helper. The engine leaves `local` for that time, because a `match` cannot
+/// lend it for changes.
+priv fn with_helper<R>(mut local: Local, call: (mut lad.pyhelper.Helper) -> Result<R, lad.pyhelper.Error>) -> R fails { lad.core.AppError } {
+    match move local {
+        .Helper(helper) => {
+            let answer = call(mut helper)
+            local = .Helper(move helper)
+            match move answer {
+                .Ok(value) => value
+                .Err(e) => fail helper_error(e)
+            }
+        }
+        .Cpp(engine) => {
+            local = .Cpp(move engine)
+            fail not_loaded()
+        }
+        .Unloaded => {
+            local = .Unloaded
+            fail not_loaded()
+        }
+    }
+}
+
+/// Where the loaded model runs.
+priv fn device_of(mut local: Local) -> str needs { std.sys.Process } fails { lad.core.AppError } {
+    if local is .Cpp(engine) { return placement_name(engine.placement()) }
+    with_helper(mut local) { mut helper => try helper.load() }?
+}
+
+priv fn warm_up_local(mut local: Local) needs { std.sys.Process, lad.tcpp.Native } fails { lad.core.AppError } {
+    if local is .Helper(_) {
+        with_helper(mut local) { mut helper => try helper.warmup() }?
+        return
+    }
+    let _ = transcribe_local(mut local, Vec.filled<i16>(WARM_UP_SAMPLES, 0), MODEL_RATE)?
+    if local is .Cpp(engine) && engine.placement() == .Dgpu {
+        let _ = transcribe_local(mut local, Vec.filled<i16>(SHADER_SAMPLES, 0), MODEL_RATE)?
+    }
+}
+
+priv fn transcribe_local(mut local: Local, samples: [i16], sample_rate: u32) -> lad.core.TranscriptionResult
+    needs { std.sys.Process, lad.tcpp.Native }
+    fails { lad.core.AppError }
+{
+    if !(local is .Cpp(_)) {
+        return helper_result(with_helper(mut local) { mut helper => try helper.transcribe(samples, sample_rate) }?)
+    }
+    match move local {
+        .Cpp(engine) => {
+            let answer = try engine.transcribe(samples, sample_rate)
+            local = .Cpp(move engine)
+            match answer {
+                .Ok(transcript) => cpp_result(transcript)
+                .Err(e) => fail lad.core.AppError { code: .ModelTranscribeFailed, message: e.message.clone() }
+            }
+        }
+        other => {
+            local = move other
+            fail not_loaded()
+        }
+    }
+}
+
+priv fn send_local(mut local: Local, samples: [i16]) needs { std.sys.Process } fails { lad.core.StreamError } {
+    with_helper(mut local) { mut helper => try helper.send_audio(samples) } catch { e => fail lad.core.StreamError { error: e } }
+}
+
+priv fn finish_local(mut local: Local) -> lad.core.TranscriptionResult needs { std.sys.Process } fails { lad.core.StreamError } {
+    let transcript = with_helper(mut local) { mut helper => try helper.finish() } catch { e => fail lad.core.StreamError { error: e } }
+    helper_result(transcript)
+}
+
+/// Drops what `send_local` passed on.
+priv fn drop_audio(mut local: Local) needs { std.sys.Process } {
+    if local is .Helper(_) {
+        with_helper(mut local) { mut helper =>
+            helper.cancel()
+            Result<(), lad.pyhelper.Error>.Ok(())
+        } ?? ()
+    }
+}
+
+priv fn close_local(move local: Local) needs { std.sys.Process, lad.tcpp.Native } {
+    match move local {
+        .Unloaded => {}
+        .Helper(helper) => lad.pyhelper.Helper.close(move helper)
+        .Cpp(engine) => lad.tcpp.Engine.close(move engine)
+    }
+}
+
+priv fn drop_local(move local: std.sync.Mutex<Local>) needs { std.sys.Process, lad.tcpp.Native } {
+    close_local(std.sync.Mutex.into_inner(move local))
+}
+
+priv fn helper_result(transcript: lad.pyhelper.Transcript) -> lad.core.TranscriptionResult {
+    lad.core.TranscriptionResult { text: transcript.text.clone(), device: .Some(transcript.device.clone()) }
+}
+
+/// The name of a device in the Python app's results.
+priv fn placement_name(placement: lad.tcpp.Placement) -> str {
+    match placement {
+        .Dgpu => "dgpu"
+        .Igpu => "igpu"
+        .Cpu => "cpu"
+    }
+}
+
+/// The metadata has the names of the Python app's results.
+priv fn cpp_result(transcript: lad.tcpp.Transcript) -> lad.core.TranscriptionResult {
+    let metadata: Map<str, std.json.Value> = Map.new()
+    if transcript.nvidia_out_of_memory { metadata.insert("device_fallback", .Str("nvidia-out-of-memory")) }
+    if transcript.truncated is .Some(reason) { metadata.insert("truncated", .Str(reason.clone())) }
+    lad.core.TranscriptionResult { text: transcript.text.clone(), device: .Some(placement_name(transcript.placement)), metadata }
+}
+
+priv fn import_failed(message: str) -> lad.core.AppError {
+    lad.core.AppError { code: .ModelImportFailed, message: message.clone() }
+}
+
+priv fn helper_error(e: lad.pyhelper.Error) -> lad.core.AppError {
+    let code: lad.core.IssueCode = match e.code {
+        "MODEL_IMPORT_FAILED" => .ModelImportFailed
+        "CUDA_UNAVAILABLE" => .CudaUnavailable
+        _ => .ModelTranscribeFailed
+    }
+    lad.core.AppError { code, message: e.message.clone() }
+}

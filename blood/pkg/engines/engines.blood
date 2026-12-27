@@ -1,0 +1,244 @@
+/// The speech engine of the selected backend, behind `lad.core.Engine`.
+///
+/// ```blood
+/// let options = lad.engines.Options { backend, helper, environment: std.sys.Env.snapshot() }
+/// provide { lad.engines.Selected(options), lad.tcpp.Live, lad.willow.Native } {
+///     lad.engines.serve() { => run_the_app() }
+/// }
+/// ```
+namespace lad.engines
+
+pub struct Options {
+    pub backend: lad.core.Backend
+    /// Keeps every model off the NVIDIA GPU.
+    pub cpu: bool = false
+    /// Lets transcribe.cpp write its messages to stderr.
+    pub debug: bool = false
+    /// The program of the PyTorch backends: `[python, "-m", "local_ai_dictation.helper"]`.
+    pub helper: Vec<str>
+    /// `std.sys.Env.snapshot()`, because tasks cannot read the environment itself.
+    pub environment: std.sys.EnvMap
+}
+
+/// What Python's warm-up transcribes: half a second of silence.
+const WARM_UP_SAMPLES: u64 = 8000
+const MODEL_RATE: u32 = 16000
+
+/// The engine that Python's `load_engine` chooses for `options`. It serves one backend for the time
+/// of its `provide`, and starts nothing before `load`. Leaving the `provide` waits for a call that
+/// still runs.
+///
+/// Only Whisper and Willow take audio while it is recorded. Whisper ignores `until`: it has limits
+/// of its own.
+pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc,
+    lad.tcpp.Native, lad.willow.Native
+} {
+    let runs_on: std.sync.Mutex<Option<str>> = std.sync.Mutex.new(Option<str>.None)
+    let models: Result<lad.models.Cache, lad.models.Error> = model_cache(options)
+    let tstt: Result<lad.tstt.Install, lad.tstt.Error> = tstt_install(options)
+    // Held during an inference, so neither `cancel_stream` nor `abort` may take it.
+    let local: std.sync.Mutex<Local> = std.sync.Mutex.new(Local.Unloaded)
+    let program: std.sync.Mutex<Option<std.sync.Shared<lad.tstt.Engine>>> = std.sync.Mutex.new(Option<std.sync.Shared<lad.tstt.Engine>>.None)
+    let account: std.sync.Mutex<Option<lad.willow.Engine>> = std.sync.Mutex.new(Option<lad.willow.Engine>.None)
+    let session: std.sync.Mutex<Option<std.sync.Shared<lad.willow.Stream>>> = std.sync.Mutex.new(Option<std.sync.Shared<lad.willow.Stream>>.None)
+    let queue: std.sync.Channel<std.sync.Shared<lad.willow.Stream>> = std.sync.Channel.new(1)
+    /// Gets a permit when `work` is done with a stream.
+    let done: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let serving: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    /// Whether Whisper's stream was cancelled.
+    let cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    defer drop_local(move local)
+    defer drop_program(move program)
+    defer drop_queue(move queue)
+    defer drop_session(move session)
+
+    fn load() fails { lad.core.AppError } {
+        match options.backend {
+            .Willow => {
+                let opened = provide { std.sys.Env.Fixed(options.environment.clone()) } {
+                    lad.willow.Engine.open() catch { e => fail willow_error(e) }
+                }
+                account.with { mut slot => slot = .Some(opened.clone()) }
+            }
+            .Tstt => {
+                let engine = std.sync.Shared.new(load_tstt(tstt)?)
+                if move program.with({ mut slot => std.mem.replace(mut slot, .Some(move engine)) }) is .Some(old) { release_program(move old) }
+                runs_on.with { mut word => word = .Some("cpu") }
+            }
+            _ => {
+                let engine = load_local(options, models)?
+                close_local(move local.with { mut slot => std.mem.replace(mut slot, move engine) })
+                let found = local.with { mut slot => device_of(mut slot)? }
+                runs_on.with { mut word => word = .Some(found.clone()) }
+            }
+        }
+    }
+
+    fn device() -> Option<str> { runs_on.with { mut word => word.clone() } }
+
+    fn warm_up() fails { lad.core.AppError } {
+        match options.backend {
+            .Willow => {}
+            .Tstt => {
+                let _ = run_program(program, Vec.filled<i16>(WARM_UP_SAMPLES, 0), MODEL_RATE)?
+            }
+            _ => local.with { mut slot => warm_up_local(mut slot)? }
+        }
+    }
+
+    fn transcribe(samples: [i16], sample_rate: u32) -> lad.core.TranscriptionResult fails { lad.core.AppError } {
+        match options.backend {
+            .Willow => {
+                let .Some(engine) = account.with { mut slot => slot.clone() } else { fail not_loaded() }
+                let transcript = engine.transcribe(samples, sample_rate) catch { e => fail willow_error(e) }
+                willow_result(transcript)
+            }
+            .Tstt => run_program(program, samples, sample_rate)?
+            _ => local.with { mut slot => transcribe_local(mut slot, samples, sample_rate)? }
+        }
+    }
+
+    fn start_stream() -> bool fails { lad.core.AppError } {
+        match options.backend {
+            .Willow => {
+                let .Some(engine) = account.with { mut slot => slot.clone() } else { fail not_loaded() }
+                if !serving.load(.SeqCst) { fail willow_failed("Willow streams only inside lad.engines.serve") }
+                let stream = std.sync.Shared.new(engine.stream() catch { e => fail willow_error(e) })
+                if move queue.try_send(stream.share()) is .Err(refused) {
+                    release_refused(move refused)
+                    release_stream(move stream)
+                    fail willow_failed("The last Willow stream has not ended")
+                }
+                if move session.with({ mut slot => std.mem.replace(mut slot, .Some(move stream)) }) is .Some(old) { release_stream(move old) }
+                true
+            }
+            .Whisper => {
+                cancelled.store(false, .SeqCst)
+                true
+            }
+            _ => false
+        }
+    }
+
+    fn send_audio(samples: [i16]) fails { lad.core.StreamError } {
+        if current_stream(session) is .Some(stream) {
+            defer release_stream(move stream)
+            if stream.with({ s => try s.send(samples) }) is .Err(e) { fail stream_error(e) }
+            return
+        }
+        if cancelled.load(.SeqCst) { fail whisper_cancelled() }
+        local.with { mut slot => send_local(mut slot, samples)? }
+    }
+
+    fn stream_lost() -> bool {
+        let .Some(stream) = current_stream(session) else { return false }
+        let lost = stream.with { s => s.ended_early() }
+        release_stream(move stream)
+        lost
+    }
+
+    fn wait_ready(until: Option<u64>) fails { lad.core.StreamError } {
+        let .Some(stream) = current_stream(session) else { return }
+        defer release_stream(move stream)
+        if stream.with({ s => try s.wait_ready(until) }) is .Err(e) { fail stream_error(e) }
+    }
+
+    fn finish_stream(until: Option<u64>) -> lad.core.TranscriptionResult fails { lad.core.StreamError } {
+        if current_stream(session) is .Some(stream) {
+            defer release_stream(move stream)
+            return match stream.with({ s => try s.finish(until) }) {
+                .Ok(transcript) => willow_result(transcript)
+                .Err(e) => fail stream_error(e)
+            }
+        }
+        if cancelled.load(.SeqCst) { fail whisper_cancelled() }
+        let result = local.with { mut slot => finish_local(mut slot)? }
+        if cancelled.load(.SeqCst) { fail whisper_cancelled() }
+        result
+    }
+
+    fn stream_log() -> Vec<str> {
+        let .Some(stream) = current_stream(session) else { return [] }
+        let lines = stream.with { s => s.result_log() }
+        release_stream(move stream)
+        lines
+    }
+
+    fn cancel_stream() {
+        cancelled.store(true, .SeqCst)
+        let .Some(stream) = current_stream(session) else { return }
+        stream.with { s => s.cancel() }
+        release_stream(move stream)
+    }
+
+    fn end_stream() {
+        if move session.with({ mut slot => std.mem.replace(mut slot, .None) }) is .Some(old) {
+            old.with { s => s.cancel() }
+            done.acquire(1)
+            release_stream(move old)
+        }
+        if options.backend == .Whisper { local.with { mut slot => drop_audio(mut slot) } }
+    }
+
+    fn replay_ns(samples: u64) -> Option<u64> {
+        if options.backend == .Willow { .Some(lad.willow.replay_ns(samples)) } else { .None }
+    }
+
+    /// The Python helper needs nothing: it exits when this process does, also during an inference.
+    fn abort() {
+        let .Some(engine) = current_program(program) else { return }
+        engine.with { e => e.abort() }
+        release_program(move engine)
+    }
+
+    fn begin() { serving.store(true, .SeqCst) }
+
+    fn work() {
+        while move (try queue.recv()) is .Ok(stream) {
+            stream.with { s => s.run() }
+            release_stream(move stream)
+            done.release(1)
+        }
+    }
+
+    fn stop() {
+        serving.store(false, .SeqCst)
+        queue.close()
+        let .Some(stream) = current_stream(session) else { return }
+        stream.with { s => s.cancel() }
+        release_stream(move stream)
+    }
+}
+
+/// The part of the engine that works beside the app.
+pub shareable service Worker {
+    priv fn begin()
+    /// Runs Willow's streams, one after the other, until `stop`.
+    priv fn work()
+    priv fn stop()
+}
+
+/// Runs `app` with a task beside it that connects, sends and receives for Willow's streams. The other
+/// backends do not need it. The layer cannot start a thread for this itself: Blood refuses a thread
+/// that reaches a layer with state.
+@inline
+pub fn serve<R>(app: () -> R) -> R needs { Worker, std.tasks.Tasks } {
+    Worker.begin()
+    scope {
+        let working = fork { Worker.work() }
+        defer std.tasks.Task.join_ok(move working)
+        defer Worker.stop()
+        app()
+    }
+}
+
+priv fn not_loaded() -> lad.core.AppError {
+    lad.core.AppError { code: .ModelImportFailed, message: "The model is not loaded" }
+}
+
+priv fn whisper_cancelled() -> lad.core.StreamError {
+    lad.core.StreamError {
+        error: lad.core.AppError { code: .ModelTranscribeFailed, message: "Whisper streaming session was cancelled" }
+    }
+}

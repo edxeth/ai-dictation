@@ -82,7 +82,12 @@ pub fn Cache.find(cache: Cache, files: Files) -> Option<str> needs { std.sys.Fs 
 
 /// The folder that holds `files`, downloading what the cache lacks. A complete cached copy is
 /// returned without any network access, also when its branch has moved on since.
-pub fn Cache.resolve(cache: Cache, files: Files) -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+///
+/// `report` gets a file's name, the bytes that are there and its size, whenever some arrived.
+pub fn Cache.resolve(cache: Cache, files: Files, report: (str, u64, u64) -> ()) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Error }
+{
     if cache.find(files) is .Some(dir) {
         return dir
     }
@@ -90,15 +95,11 @@ pub fn Cache.resolve(cache: Cache, files: Files) -> str needs { std.sys.Fs, std.
         fail .Offline(files.repo.clone())
     }
     try {
-        download(cache, files)?
+        download(cache, files, report)?
     } catch {
         std.sys.IoError { path, kind } => fail Error.Io { path, kind }
         e => fail e
     }
-}
-
-priv fn io_error(e: std.sys.IoError) -> Error {
-    .Io { path: e.path.clone(), kind: e.kind }
 }
 
 priv fn push_new(mut roots: Vec<str>, move root: str) {

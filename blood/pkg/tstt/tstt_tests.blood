@@ -24,7 +24,7 @@ priv fn release_of(dir: str, program: str) -> Install needs { std.sys.Fs } fails
     let assets: Vec<Asset> = []
     for (name, text) in [(PROGRAM, program.clone()), (MODEL, "model weights"), (LICENSE, "CC-BY-4.0")] {
         std.sys.write_text("$source/$name", text)?
-        assets.push(Asset { name: name.clone(), sha256: std.enc.hex_32(std.crypto.sha256(text)) })
+        assets.push(Asset { name: name.clone(), size: text.len(), sha256: std.enc.hex_32(std.crypto.sha256(text)) })
     }
     Install { dir: "$dir/installed", url: "file://$source", assets, cpu: .X86_64, threads: 8, temp_dir: "$dir/temp" }
 }
@@ -36,7 +36,7 @@ priv fn heard(e: Engine, samples: [i16], sample_rate: u32) -> str needs { std.sy
 
 /// Why `install` did not load, or `""` when it did.
 priv fn load_error(install: Install) -> str needs { std.sys.Fs, std.sys.Process } {
-    let engine = install.load() catch { e => return e.message() }
+    let engine = install.load({ _, _, _ => {} }) catch { e => return e.message() }
     engine.close()
     ""
 }
@@ -58,13 +58,28 @@ test "the first load installs the release once" {
         assert install.is_cached()
 
         std.sys.Fs.remove_tree("${tmp.path()}/source")?
-        let engine = install.load()?
+        let engine = install.load({ _, _, _ => {} })?
         defer engine.close()
         assert heard(engine, Vec.filled<i16>(1600, 0), 16000) == TRANSCRIPT
 
         std.sys.Fs.remove("${install.dir}/$MODEL")?
         assert !install.is_cached()
         assert load_error(install).contains("could not download file://")
+    }
+}
+
+// Requirement: the user sees how far a download is, and a start that downloads nothing shows nothing.
+test "a load reports the progress of its downloads only" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lad-tstt")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let install = release_of(tmp.path(), "program")?
+        let reports: Vec<str> = []
+        install.load({ name, have, total => reports.push("$name $have/$total") })?.close()
+        assert std.text.join(reports, ", ") == "tstt-linux-x86_64 7/7, accurate.q8.tstt 13/13, MODELS-LICENSE.txt 9/9"
+        reports.clear()
+        install.load({ name, have, total => reports.push("$name $have/$total") })?.close()
+        assert reports.is_empty()
     }
 }
 
@@ -125,7 +140,7 @@ test "each utterance runs the program on a 16 kHz mono WAV" {
         let tmp = std.test.TempDir.with_prefix("lad-tstt")?
         defer std.test.TempDir.close_quiet(move tmp)
         let install = release_of(tmp.path(), fake_program(tmp.path()))?
-        let engine = install.load()?
+        let engine = install.load({ _, _, _ => {} })?
         defer engine.close()
         let samples: Vec<i16> = [1, -2, 32767, -32768]
         assert heard(engine, samples, 16000) == TRANSCRIPT
@@ -168,7 +183,7 @@ test "a program failure carries its stderr" {
         let tmp = std.test.TempDir.with_prefix("lad-tstt")?
         defer std.test.TempDir.close_quiet(move tmp)
         let install = release_of(tmp.path(), fake_program(tmp.path()))?
-        let engine = install.load()?
+        let engine = install.load({ _, _, _ => {} })?
         defer engine.close()
         std.sys.Fs.remove("${install.dir}/$MODEL")?
         assert heard(engine, [0], 16000) == "failed: tstt exited with status 1: ${install.dir}/$MODEL: No such file or directory"
@@ -179,7 +194,7 @@ priv fn engine_with(dir: str, program: str, run_limit: u64) -> Engine
     needs { std.sys.Fs, std.sys.Process }
     fails { Error, std.sys.IoError }
 {
-    let engine = release_of(dir, program)?.load()?
+    let engine = release_of(dir, program)?.load({ _, _, _ => {} })?
     engine.run_limit = run_limit
     engine
 }

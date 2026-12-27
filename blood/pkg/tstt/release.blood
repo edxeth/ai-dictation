@@ -3,6 +3,7 @@ namespace lad.tstt
 /// One file of the release, with its line in the release's SHA256SUMS.
 priv struct Asset {
     name: str
+    size: u64
     sha256: str
 }
 
@@ -25,9 +26,9 @@ pub fn Install.from_env() -> Install needs { std.sys.Env, std.os.Libc } fails { 
         dir: std.path.join(cache, "local-ai-dictation/tstt/$RELEASE_TAG")
         url: "https://github.com/spelabs-ai/tstt/releases/download/$RELEASE_TAG"
         assets: [
-            Asset { name: PROGRAM, sha256: "973d4a87634bb1aaa10a2db7342637620e4f2ec3cad1115b398ef16bf14ca840" }
-            Asset { name: MODEL, sha256: "2a817b96d9c9e134d413fbab0d6815bc95dd320a9bafb75f8d03434f04bfbc70" }
-            Asset { name: "MODELS-LICENSE.txt", sha256: "78de8aa73ade91a4fc273e76c0722905732d4c47fa6f9fb19aae76b316fd2984" }
+            Asset { name: PROGRAM, size: 360368, sha256: "973d4a87634bb1aaa10a2db7342637620e4f2ec3cad1115b398ef16bf14ca840" }
+            Asset { name: MODEL, size: 116518407, sha256: "2a817b96d9c9e134d413fbab0d6815bc95dd320a9bafb75f8d03434f04bfbc70" }
+            Asset { name: "MODELS-LICENSE.txt", size: 1148, sha256: "78de8aa73ade91a4fc273e76c0722905732d4c47fa6f9fb19aae76b316fd2984" }
         ]
         cpu: std.os.host_cpu()
         threads: thread_count(std.os.cpu_count())
@@ -56,18 +57,20 @@ pub fn Install.is_cached(install: Install) -> bool needs { std.sys.Fs } {
 }
 
 /// Downloads the release files that are missing and checks every one against its pinned SHA-256:
-/// a cached file can have changed since its download, and one of them is a program.
-pub fn Install.load(install: Install) -> Engine needs { std.sys.Fs, std.sys.Process } fails { Error } {
+/// a cached file can have changed since its download, and one of them is a program. `report` is
+/// that of `lad.models.Cache.resolve`.
+pub fn Install.load(install: Install, report: (str, u64, u64) -> ()) -> Engine
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Error }
+{
     if !install.is_supported() {
         fail .Unsupported("aarch64")
     }
-    std.sys.Fs.make_dir_all(install.dir) catch { e => fail io_error(e) }
+    if !install.is_cached() {
+        download_missing(install, report)?
+    }
     for asset in install.assets {
         let path = std.path.join(install.dir, asset.name)
-        if !is_file(path) {
-            download(install, asset, path)?
-            continue
-        }
         let actual = sha256_file(path) catch { e => fail io_error(e) }
         if actual != asset.sha256 {
             fail .Changed { path, actual, expected: asset.sha256.clone(), dir: install.dir.clone() }
@@ -83,31 +86,32 @@ pub fn Install.load(install: Install) -> Engine needs { std.sys.Fs, std.sys.Proc
     }
 }
 
-/// Fetches one file under a temporary name and gives it its own only once verified, so that an
-/// interrupted or concurrent download never leaves a file that a later load would trust.
-priv fn download(install: Install, asset: Asset, path: str)
+/// Each file gets its own name only once verified, so that an interrupted download never leaves a
+/// file that a later load would trust. The lock keeps two programs from writing one file.
+priv fn download_missing(install: Install, report: (str, u64, u64) -> ())
     needs { std.sys.Fs, std.sys.Process }
     fails { Error }
 {
-    let url = "${install.url}/${asset.name}"
-    let temporary = std.path.join(install.dir, temp_name(asset.name))
-    errdefer discard(temporary)
-    let cmd = std.sys.command("curl")
-    for arg in ["--fail", "--silent", "--show-error", "--location", "--connect-timeout", "60", "--speed-limit", "1", "--speed-time", "60"] {
-        std.sys.arg(mut cmd, arg)
+    let lock = lock_dir(install.dir) catch { e => fail io_error(e) }
+    defer std.sys.Fs.Lock.release(move lock)
+    for asset in install.assets {
+        let path = std.path.join(install.dir, asset.name)
+        if is_file(path) { continue }
+        let source = lad.models.Source {
+            url: "${install.url}/${asset.name}"
+            size: asset.size
+            sha256: .Some(asset.sha256.clone())
+        }
+        lad.models.download_file(source, "$path.incomplete") { _, have, total => report(asset.name, have, total) } catch {
+            e => fail .Download(e)
+        }
+        publish("$path.incomplete", path, if asset.name == PROGRAM { 0o755 } else { 0o644 }) catch { e => fail io_error(e) }
     }
-    std.sys.arg(mut cmd, "--output")
-    std.sys.arg(mut cmd, temporary)
-    std.sys.arg(mut cmd, url)
-    let out = std.sys.Process.run_status(cmd) catch { e => fail io_error(e) }
-    if out.status != std.sys.Exit.Code(0) {
-        fail .Download { url, detail: out.stderr.trim() }
-    }
-    let actual = sha256_file(temporary) catch { e => fail io_error(e) }
-    if actual != asset.sha256 {
-        fail .Corrupt { url, actual, expected: asset.sha256.clone() }
-    }
-    publish(temporary, path, if asset.name == PROGRAM { 0o755 } else { 0o644 }) catch { e => fail io_error(e) }
+}
+
+priv fn lock_dir(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.lock_path(dir)?
 }
 
 priv fn publish(temporary: str, path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {

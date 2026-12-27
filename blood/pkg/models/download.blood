@@ -14,8 +14,30 @@ priv struct Remote {
     size: u64
 }
 
+/// A file whose contents are known before its download. Without `sha256` only the size is checked.
+pub struct Source {
+    pub url: str
+    pub size: u64
+    pub sha256: Option<str>
+}
+
+/// Downloads `source` to `path`, a name that nothing trusts yet, and checks it. An interrupted
+/// download goes on where it stopped; one with other contents is deleted. The caller keeps other
+/// programs from writing `path` meanwhile. `report` is that of `Cache.resolve`.
+pub fn download_file(source: Source, path: str, report: (str, u64, u64) -> ())
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Error }
+{
+    try {
+        receive(source, path, report)?
+    } catch {
+        std.sys.IoError { path: at, kind } => fail Error.Io { path: at, kind }
+        e => fail e
+    }
+}
+
 /// Adds the missing files to the cache in `huggingface_hub`'s layout, so that Python finds them too.
-priv fn download(cache: Cache, files: Files) -> str
+priv fn download(cache: Cache, files: Files, report: (str, u64, u64) -> ()) -> str
     needs { std.sys.Fs, std.sys.Process }
     fails { Error, std.sys.IoError }
 {
@@ -31,7 +53,7 @@ priv fn download(cache: Cache, files: Files) -> str
         }
         let remote = ask("$base/$commit/$name")?
         commit = remote.commit.clone()
-        fetch("$base/$commit/$name", remote, repo_dir, locks, name)?
+        fetch("$base/$commit/$name", remote, repo_dir, locks, name, report)?
     }
     if commit != files.revision {
         let ref_path = std.path.join(repo_dir, "refs/${files.revision}")
@@ -100,7 +122,7 @@ priv fn parse_head(answer: str) -> Option<Remote> {
     .Some(Remote { commit, etag: name, size: bytes })
 }
 
-priv fn fetch(url: str, remote: Remote, repo_dir: str, locks: str, name: str)
+priv fn fetch(url: str, remote: Remote, repo_dir: str, locks: str, name: str, report: (str, u64, u64) -> ())
     needs { std.sys.Fs, std.sys.Process }
     fails { Error, std.sys.IoError }
 {
@@ -113,7 +135,9 @@ priv fn fetch(url: str, remote: Remote, repo_dir: str, locks: str, name: str)
     // Python's huggingface_hub takes the same lock, so two programs never write one blob.
     std.sys.Fs.with_lock(std.path.join(locks, "${remote.etag}.lock"), std.os.FlockMode.Exclusive) { =>
         if !is_file(blob) {
-            receive(url, remote, "$blob.incomplete")?
+            // Only a large file's ETag is a SHA-256; a small one is checked by size, as Python does.
+            let sha256: Option<str> = if remote.etag.len() == 64 { .Some(remote.etag.clone()) } else { .None }
+            receive(Source { url: url.clone(), size: remote.size, sha256 }, "$blob.incomplete", report)?
             std.sys.Fs.rename("$blob.incomplete", blob)?
         }
         if !is_file(pointer) {
@@ -127,8 +151,7 @@ priv fn fetch(url: str, remote: Remote, repo_dir: str, locks: str, name: str)
     }?
 }
 
-/// Downloads `url` to `path`, continuing a download that was interrupted earlier.
-priv fn receive(url: str, remote: Remote, path: str)
+priv fn receive(source: Source, path: str, report: (str, u64, u64) -> ())
     needs { std.sys.Fs, std.sys.Process }
     fails { Error, std.sys.IoError }
 {
@@ -142,31 +165,35 @@ priv fn receive(url: str, remote: Remote, path: str)
         have += chunk.len()
         chunk.clear()
     }
+    let url = source.url
     let attempt: u64 = 0
-    while have < remote.size {
+    while have < source.size {
         attempt += 1
         let before = have
-        let out = transfer(url, fd, mut hash, mut have, mut chunk)?
+        let out = transfer(source, fd, mut hash, mut have, mut chunk, report)?
         if out.status is .Code(33) && before > 0 {
             // The server cannot continue a download: start over.
             std.sys.Fs.truncate(fd, 0)?
             hash.reset()
             have = 0
-        } else if have < remote.size && (have == before || attempt == MAX_ATTEMPTS) {
-            fail Error.Download { url: url.clone(), detail: "${out.stderr.trim()} (${have} of ${remote.size} bytes)" }
+        } else if have < source.size && (have == before || attempt == MAX_ATTEMPTS) {
+            fail Error.Download { url: url.clone(), detail: "${out.stderr.trim()} (${have} of ${source.size} bytes)" }
         }
     }
-    // Only a large file's ETag is a SHA-256; a small one is checked by size, as Python does.
     let actual = std.enc.hex_32(hash.finish())
-    if have != remote.size || (remote.etag.len() == 64 && actual != remote.etag) {
+    let expected = (source.sha256 ?? actual).clone()
+    if have != source.size || actual != expected {
         std.sys.Fs.remove(path)?
-        fail Error.Corrupt { url: url.clone(), actual, expected: remote.etag.clone() }
+        fail Error.Corrupt { url: url.clone(), actual, expected }
     }
 }
 
 /// Runs curl once from byte `have` on. This process writes the file, not curl, so a curl that
 /// outlives it cannot keep writing after the lock is gone.
-priv fn transfer(url: str, fd: std.os.Fd, mut hash: std.crypto.Sha256, mut have: u64, mut chunk: std.bytes.Bytes) -> std.sys.Output
+priv fn transfer(
+    source: Source, fd: std.os.Fd, mut hash: std.crypto.Sha256, mut have: u64, mut chunk: std.bytes.Bytes,
+    report: (str, u64, u64) -> (),
+) -> std.sys.Output
     needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError }
 {
@@ -175,15 +202,17 @@ priv fn transfer(url: str, fd: std.os.Fd, mut hash: std.crypto.Sha256, mut have:
         std.sys.arg(mut cmd, "--continue-at")
         std.sys.arg(mut cmd, "$have")
     }
-    std.sys.arg(mut cmd, url)
+    std.sys.arg(mut cmd, source.url)
     let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, ..std.sys.SpawnOptions.piped() }
     let child = std.sys.spawn_io(cmd, options)?
+    let name = std.path.file_name(source.url) ?? source.url
     try {
         while child.read_stdout_some(mut chunk)? > 0 {
             std.sys.Fs.write_at(fd, have, chunk)?
             hash.update(chunk)
             have += chunk.len()
             chunk.clear()
+            report(name, have, source.size)
         }
     } catch {
         e => {

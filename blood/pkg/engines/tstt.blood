@@ -1,0 +1,48 @@
+// tstt, whose program runs once per utterance and must be stopped when the app ends.
+namespace lad.engines
+
+/// The release for `environment`, or why there is none.
+priv fn tstt_install(options: Options) -> Result<lad.tstt.Install, lad.tstt.Error> needs { std.os.Libc } {
+    provide { std.sys.Env.Fixed(options.environment.clone()) } { try lad.tstt.Install.from_env() }
+}
+
+priv fn load_tstt(install: Result<lad.tstt.Install, lad.tstt.Error>) -> lad.tstt.Engine
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { lad.core.AppError }
+{
+    let shown = Shown {}
+    let loaded = match install {
+        .Ok(found) => try found.load({ name, have, total => show_progress(mut shown, name, have, total) })
+        .Err(e) => Result<lad.tstt.Engine, lad.tstt.Error>.Err(e.clone())
+    }
+    match move loaded {
+        .Ok(engine) => engine
+        .Err(e) => fail import_failed("Could not load tstt Accurate: ${e.message()}")
+    }
+}
+
+priv fn run_program(program: std.sync.Mutex<Option<std.sync.Shared<lad.tstt.Engine>>>, samples: [i16], sample_rate: u32) -> lad.core.TranscriptionResult
+    needs { std.sys.Fs, std.sys.Process }
+    fails { lad.core.AppError }
+{
+    let .Some(engine) = current_program(program) else { fail not_loaded() }
+    defer release_program(move engine)
+    match engine.with({ e => try e.transcribe(samples, sample_rate) }) {
+        .Ok(transcript) => lad.core.TranscriptionResult { text: transcript.text.clone(), device: .Some("cpu") }
+        .Err(e) => fail lad.core.AppError { code: .ModelTranscribeFailed, message: e.message() }
+    }
+}
+
+priv fn current_program(program: std.sync.Mutex<Option<std.sync.Shared<lad.tstt.Engine>>>) -> Option<std.sync.Shared<lad.tstt.Engine>> {
+    program.with { mut slot =>
+        if slot is .Some(engine) { Option<std.sync.Shared<lad.tstt.Engine>>.Some(engine.share()) } else { .None }
+    }
+}
+
+priv fn release_program(move engine: std.sync.Shared<lad.tstt.Engine>) {
+    std.sync.Shared.release_with(move engine) { move e => e.close() }
+}
+
+priv fn drop_program(move program: std.sync.Mutex<Option<std.sync.Shared<lad.tstt.Engine>>>) {
+    if move std.sync.Mutex.into_inner(move program) is .Some(engine) { release_program(move engine) }
+}

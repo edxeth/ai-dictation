@@ -1,6 +1,7 @@
 Package {
     name: "lad.tstt"
     version: "0.1.0"
+    deps: [Dep { name: "lad.models", caps: [.Env, .Fs, .Process] }]
     ffi: Ffi {}
     caps: [.Env, .Fs, .Process]
     test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler]

@@ -9,7 +9,8 @@ pub const RELEASE_TAG: str = "v0.2.0"
 pub const MODEL_ID: str = "spelabs-ai/tstt v0.2.0 accurate.q8.tstt"
 
 const PROGRAM: str = "tstt-linux-x86_64"
-const MODEL: str = "accurate.q8.tstt"
+/// The model's file name in the release and in the cache.
+pub const MODEL: str = "accurate.q8.tstt"
 /// More threads were slower on an 8-core Ryzen 7 5800H.
 const MAX_THREADS: u64 = 8
 const SECOND: u64 = 1_000_000_000
@@ -20,10 +21,8 @@ const RUN_LIMIT: u64 = 20 * SECOND
 pub enum Error {
     /// The release has no program for this processor.
     Unsupported { cpu: str }
-    /// A release file could not be fetched; `detail` is what curl said.
-    Download { url: str, detail: str }
-    /// `url` did not arrive as released, and was deleted.
-    Corrupt { url: str, actual: str, expected: str }
+    /// A release file could not be fetched, or did not arrive as released.
+    Download(lad.models.Error)
     /// A cached file changed since its download; it is neither run nor replaced.
     Changed { path: str, actual: str, expected: str, dir: str }
     /// `abort` was called.
@@ -37,8 +36,7 @@ pub enum Error {
 pub fn Error.message(e: Error) -> str {
     match e {
         .Unsupported(cpu) => "the tstt $RELEASE_TAG release has no Linux binary for $cpu"
-        .Download { url, detail } => "could not download $url: $detail"
-        .Corrupt { url, actual, expected } => "$url has SHA256 $actual, expected $expected"
+        .Download(cause) => cause.message()
         .Changed { path, actual, expected, dir } => "cached file $path has SHA256 $actual, expected $expected; delete $dir to download the release again"
         .Closed => "tstt engine was closed"
         .TimedOut(limit_ns) => "tstt did not finish within ${std.text.fmt_f64_fixed(limit_ns.to_f64() / SECOND.to_f64(), 1)} s and was stopped"

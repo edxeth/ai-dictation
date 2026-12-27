@@ -34,7 +34,7 @@ priv fn cache_with(pairs: [(str, str)]) -> Cache fails { Error, std.Malformed } 
 }
 
 priv fn outcome(cache: Cache, files: Files) -> str needs { std.sys.Fs, std.sys.Process } {
-    try { cache.resolve(files)? } catch { e => "failed: ${e.message()}" }
+    try { cache.resolve(files, { _, _, _ => {} })? } catch { e => "failed: ${e.message()}" }
 }
 
 priv fn ultra() -> Files {

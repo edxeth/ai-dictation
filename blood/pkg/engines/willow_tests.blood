@@ -1,0 +1,178 @@
+namespace lad.engines
+
+/// A local stand-in for Willow. It prints its port, then serves one session for each word it is
+/// given: `text` answers with the number of samples it heard, `empty` without text, `closed` not at
+/// all, `refused` refuses the login, `leaves` closes before the end of the audio, and `silent` tells
+/// through a pipe that the audio ended and then waits.
+const SERVER: str = r#"
+import base64, hashlib, socket, sys
+folder, *sessions = sys.argv[1:]
+server = socket.create_server(("127.0.0.1", 0))
+print(server.getsockname()[1], flush=True)
+def text(words):
+    return bytes([0xD9, len(words)]) + words.encode()
+def message(key, data):
+    return b"\x82" + text("seq") + b"\x00" + text("d") + b"\x82" + text("key") + text(key) + text("data") + data
+def serve(peer, kind):
+    stream, head, heard = peer.makefile("rb"), {}, 0
+    while (line := stream.readline().decode().strip()):
+        name, _, value = line.partition(": ")
+        head[name.lower()] = value
+    if kind == "refused":
+        return peer.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    accept = base64.b64encode(hashlib.sha1((head["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+    peer.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+    def send(first, body):
+        peer.sendall(bytes([first, len(body)]) + body)
+    def leave():
+        send(0x88, b"\x03\xe8Session complete")
+    while len(start := stream.read(2)) == 2 and start[0] & 15 != 8:
+        size = start[1] & 127
+        if size == 126:
+            size = int.from_bytes(stream.read(2), "big")
+        mask = stream.read(4)
+        body = bytes(b ^ mask[i % 4] for i, b in enumerate(stream.read(size)))
+        if b"health_packet" in body:
+            send(0x82, message("health_packet", b"\x90"))
+        elif b"audio_packet" in body:
+            data = body[body.index(b"data") + 4:]
+            heard += (len(data) - (2 if data[0] == 0xC4 else 3)) // 2
+            if kind == "leaves":
+                return leave()
+        elif b"flush_packet" in body:
+            if kind == "silent":
+                open(folder + "/flushed", "w").close()
+                continue
+            if kind == "text":
+                send(0x82, message("result_actions", b"\x91\x82" + text("type") + text("paste") + text("text") + text(f"heard {heard}")))
+            if kind == "empty":
+                send(0x82, message("result_actions", b"\x90"))
+            return leave()
+for kind in sessions:
+    peer, _ = server.accept()
+    with peer:
+        serve(peer, kind)
+"#
+
+/// Runs the stand-in for `sessions`; returns it and the options of a user who is signed in there.
+priv fn start_server(home: str, sessions: [str]) -> (std.sys.IoChild, Options)
+    needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let command = std.sys.command("python3")
+    for arg in ["-c", SERVER, home.clone()] { std.sys.arg(mut command, arg) }
+    for kind in sessions { std.sys.arg(mut command, kind) }
+    let server = std.sys.spawn_io(command, std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() })?
+    let port = std.bytes.Bytes.new()
+    errdefer server.abort()
+    let _ = server.read_stdout_some(mut port)?
+    let environment = std.sys.EnvMap.from([
+        ("HOME", home.clone()),
+        ("WILLOW_ACCESS_TOKEN", "test-token"),
+        ("WILLOW_TRANSCRIBE_URL", "ws://127.0.0.1:${std.text.from_utf8_lossy(port).trim()}/transcribe"),
+    ])?
+    (move server, Options { backend: .Willow, helper: [], environment })
+}
+
+/// Opens a stream, sends `samples` and ends it. A failure is told by its code, the reason for no text
+/// and whether a retry can help.
+priv fn ending(samples: [i16]) -> str needs { lad.core.Engine } {
+    try {
+        let _ = lad.core.Engine.start_stream()?
+        lad.core.Engine.send_audio(samples)?
+        let answer = try lad.core.Engine.finish_stream(.None)
+        lad.core.Engine.end_stream()
+        answer?.text
+    } catch {
+        lad.core.StreamError { error, retry } => {
+            let why = if error.no_text is .Some(reason) { reason.outcome() } else { "no reason" }
+            "${error.code.id()}, $why, ${if retry { "retry" } else { "no retry" }}"
+        }
+        lad.core.AppError { message, .. } => "did not start: $message"
+    }
+}
+
+/// Cancels a stream once the server has all its audio and `finish_stream` waits for the text.
+priv fn cancel_while_waiting(samples: [i16], flushed: str) -> str needs { lad.core.Engine, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let answer = fork { ending(samples) }
+        let _ = std.sys.Fs.read_text(flushed) ?? ""
+        lad.core.Engine.cancel_stream()
+        std.tasks.Task.join_ok(move answer)
+    }
+}
+
+/// Whether the engine sees that the server left during the recording.
+priv fn sees_loss(samples: [i16]) -> bool needs { lad.core.Engine, std.sys.Clock } {
+    try {
+        let _ = lad.core.Engine.start_stream()?
+        lad.core.Engine.wait_ready(.None)?
+        let early = lad.core.Engine.stream_lost()
+        lad.core.Engine.send_audio(samples)?
+        while !lad.core.Engine.stream_lost() { std.sys.Clock.sleep(std.time.millis(1)) }
+        lad.core.Engine.end_stream()
+        !early
+    } catch { lad.core.StreamError { .. } | lad.core.AppError { .. } => false }
+}
+
+// Requirement (test_willow.py, bridge.py): Willow gets the audio while it is recorded, the result is
+// marked as made in the cloud, and the time to send a recording again is known, so that the bridge
+// can replace a lost session. Willow takes audio at 8 times the speed of speech.
+@timeout(ms: 60000)
+test "Willow streams a recording, and can take it again in a new session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, lad.tcpp.Live, lad.willow.Native } {
+        let tmp = std.test.TempDir.with_prefix("lad-engines")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let flushed = "${tmp.path()}/flushed"
+        make_pipe(flushed)?
+        let (server, options) = start_server(tmp.path(), ["text", "text", "leaves", "silent", "text"])?
+        defer server.abort()
+        let recording = Vec.filled<i16>(1000, 7)
+        provide { Selected(options) } {
+            lad.core.Engine.load()?
+            lad.core.Engine.warm_up()?
+            assert shown(try lad.core.Engine.transcribe(recording, 16000)) == "heard 1000 on cloud"
+            assert lad.core.Engine.replay_ns(8 * 16000) == .Some(1_000_000_000)
+            serve() { =>
+                assert heard_in_stream(recording) == "heard 1000 on cloud"
+                assert sees_loss(recording)
+                assert cancel_while_waiting(recording, flushed) == "MODEL_TRANSCRIBE_FAILED, no reason, no retry"
+                assert ending(recording) == "heard 1000"
+            }
+        }
+    }
+}
+
+// Requirement (test_willow.py, bridge.py): what the bridge has to tell apart to retry, to file the
+// recording and to ask for a new sign-in.
+@timeout(ms: 60000)
+test "Willow's failures keep their code, the reason for no text and whether a retry can help" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, lad.tcpp.Live, lad.willow.Native } {
+        let tmp = std.test.TempDir.with_prefix("lad-engines")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (server, options) = start_server(tmp.path(), ["empty", "closed", "refused"])?
+        defer server.abort()
+        provide { Selected(options) } {
+            lad.core.Engine.load()?
+            serve() { =>
+                assert ending([1, 2, 3]) == "MODEL_TRANSCRIBE_FAILED, empty_result, retry"
+                assert ending([1, 2, 3]) == "MODEL_TRANSCRIBE_FAILED, closed_without_result, retry"
+                assert ending([1, 2, 3]) == "WILLOW_AUTH_REQUIRED, no reason, no retry"
+            }
+            // Nothing would connect the stream.
+            assert ending([1, 2, 3]).starts_with("did not start:")
+        }
+    }
+}
+
+// Requirement (test_willow.py): without a login the user is asked to sign in.
+test "Willow without a login fails to load" {
+    provide { std.sys.Host, std.os.Libc, lad.tcpp.Live, lad.willow.Native } {
+        let tmp = std.test.TempDir.with_prefix("lad-engines")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        provide { Selected(options_in(tmp.path(), .Willow, "")?) } {
+            let refused = try lad.core.Engine.load()
+            assert refused is .Err(e) && e.code == lad.core.IssueCode.WillowAuthRequired
+        }
+    }
+}

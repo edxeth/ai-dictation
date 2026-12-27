@@ -1,0 +1,32 @@
+// Model downloads, shown on standard error.
+namespace lad.engines
+
+/// The file and percentage that were shown last.
+priv struct Shown {
+    name: str = ""
+    percent: u64 = 0
+}
+
+/// The folder with `files`, downloaded if they are missing.
+priv fn resolve(cache: lad.models.Cache, files: lad.models.Files) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { lad.models.Error }
+{
+    let shown = Shown {}
+    cache.resolve(files, { name, have, total => show_progress(mut shown, name, have, total) })?
+}
+
+/// Redraws one line per file on a terminal, at most once per percent. A log gets one line per file.
+priv fn show_progress(mut shown: Shown, name: str, have: u64, total: u64) needs { std.sys.Stdio } {
+    let percent = have * 100 / total
+    let is_new = shown.name != name
+    if !is_new && percent == shown.percent { return }
+    shown.name = name.clone()
+    shown.percent = percent
+    let size = "${(total + 999_999) / 1_000_000} MB"
+    if std.sys.Stdio.is_tty(2) {
+        std.sys.Stdio.write_err_bytes("\rDownloading $name: $percent% of $size${if have == total { "\n" } else { "" }}") ?? ()
+    } else if is_new {
+        std.sys.Stdio.eprintln("Downloading $name ($size)")
+    }
+}

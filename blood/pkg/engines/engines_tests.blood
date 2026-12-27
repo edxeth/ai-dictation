@@ -1,0 +1,320 @@
+namespace lad.engines
+
+/// Computers with and without the NVIDIA driver. Neither shows a Vulkan driver, so transcribe.cpp opens
+/// no GPU in these tests.
+layer NvidiaLoaded: std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == "/proc/modules" { b"nvidia_uvm 1 0 - Live 0x0\nnvidia 1 0 - Live 0x0\n" } else { std.sys.Fs.read(path)? }
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { !path.starts_with("/usr/share/vulkan/") && std.sys.Fs.exists(path)? }
+    ..
+}
+
+layer NvidiaAbsent: std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == "/proc/modules" { b"amdgpu 1 0 - Live 0x0\n" } else { std.sys.Fs.read(path)? }
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { !path.starts_with("/usr/share/vulkan/") && std.sys.Fs.exists(path)? }
+    ..
+}
+
+/// Speaks the protocol of lad.pyhelper's README.md. It is told whether CUDA is usable, or how to
+/// fail, and tells what it was asked in its transcripts.
+const HELPER: str = r#"
+import json, struct, sys
+mode, folder = sys.argv[1:]
+requests, replies = sys.stdin.buffer, sys.stdout.buffer
+def reply(**fields):
+    body = json.dumps(fields).encode()
+    replies.write(struct.pack("<I", len(body)) + body)
+    replies.flush()
+heard = warm = 0
+while header := requests.read(5):
+    size, operation = struct.unpack("<IB", header)
+    payload = requests.read(size)
+    if operation == 1:
+        asked = json.loads(payload)
+        cuda = mode != "no-cuda" and not asked["cpu"]
+        if mode == "broken":
+            reply(ok=False, code="MODEL_IMPORT_FAILED", kind="failed", message="weights cannot be loaded")
+        elif asked["backend"] == "parakeet" and not cuda:
+            reply(ok=False, code="CUDA_UNAVAILABLE", kind="failed", message="needs CUDA")
+        else:
+            reply(ok=True, device="cuda" if cuda else "cpu")
+    elif operation == 2:
+        warm += 1
+        reply(ok=True)
+    elif operation == 3:
+        heard += size // 2
+    elif operation == 4:
+        heard += (size - 4) // 2
+        if mode == "gated":
+            open(folder + "/started", "w").close()
+            open(folder + "/go").close()
+            mode = "cuda"
+        if mode == "deaf":
+            reply(ok=False, code="MODEL_TRANSCRIBE_FAILED", kind="failed", message="invalid WAV")
+        else:
+            reply(ok=True, text=f"{asked['backend']} heard {heard}, warmed {warm}")
+        heard = 0
+    elif operation == 5:
+        heard = 0
+"#
+
+/// A user whose home is `home` and who is offline, so that a missing model is an error.
+priv fn options_in(home: str, backend: lad.core.Backend, helper: str) -> Options fails { std.Malformed } {
+    Options {
+        backend
+        helper: ["python3", "-c", HELPER, helper.clone(), home.clone()]
+        environment: std.sys.EnvMap.from([("HOME", home.clone()), ("HF_HUB_OFFLINE", "1")])?
+    }
+}
+
+/// Puts empty files where the PyTorch backends' models are cached.
+priv fn cache_checkpoints(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let commit = "73175eb7aeb0d82f1e2a6b53b3aabc10a90bcd0b"
+    let kestrel = ["config.json", "tokenizer.json", "model.safetensors", "ternary.json"]
+    for (repo, revision, names) in [
+        ("deepdml--faster-distil-whisper-large-v3.5", commit.clone(), ["config.json", "preprocessor_config.json", "model.bin", "tokenizer.json", "vocabulary.json"].to_vec()),
+        ("moondream--parakeet-redux", commit.clone(), kestrel.to_vec()),
+        ("ConwayResearch--Underdog-Bark-3.0", "85db2ad18ab41e534a222ee253c29191d77ed919", ["model.bark"].to_vec()),
+        ("ConwayResearch--Underdog-Bark-3.0-Pro", "4b5c51e04aa8d16dda9ecdff71bc29f7360149e4", kestrel.to_vec()),
+    ] {
+        let folder = "$home/.cache/huggingface/hub/models--$repo"
+        std.sys.Fs.make_dir_all("$folder/refs")?
+        std.sys.write_text("$folder/refs/main", commit)?
+        std.sys.Fs.make_dir_all("$folder/snapshots/$revision")?
+        for name in names { std.sys.write_text("$folder/snapshots/$revision/$name", "")? }
+    }
+}
+
+/// What a user gets from loading, warming up and transcribing three samples.
+priv fn outcome(options: Options, nvidia_loaded: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, lad.tcpp.Native } {
+    // Not through `Selected`: its Willow thread cannot use a layer that wraps the file system.
+    let loaded = if nvidia_loaded {
+        provide { NvidiaLoaded } { try load_local(options, model_cache(options)) }
+    } else {
+        provide { NvidiaAbsent } { try load_local(options, model_cache(options)) }
+    }
+    match move loaded {
+        .Ok(local) => {
+            let answer = try {
+                warm_up_local(mut local)?
+                transcribe_local(mut local, [1, 2, 3], 16000)?
+            }
+            close_local(move local)
+            shown(answer)
+        }
+        .Err(e) => "$e"
+    }
+}
+
+priv fn shown(answer: Result<lad.core.TranscriptionResult, lad.core.AppError>) -> str {
+    match answer {
+        .Ok(result) => "${result.text} on ${result.device ?? "nothing"}"
+        .Err(e) => "$e"
+    }
+}
+
+/// transcribe.cpp shows itself by the model it misses.
+priv fn missing(name: str, repo: str) -> str {
+    "MODEL_IMPORT_FAILED: Could not load $name on transcribe.cpp: handy-computer/$repo is not cached and HF_HUB_OFFLINE is set"
+}
+
+// Requirement (test_model.py, test_gpu.py, model.load_engine, dictation._load_model): which engine
+// serves a backend when CUDA can be used and when it cannot: because PyTorch says so, because the
+// driver is not loaded, or because the user chose the CPU.
+test "each backend loads the engine that the Python app chooses" {
+    provide { std.sys.Host, lad.tcpp.Live } {
+        let tmp = std.test.TempDir.with_prefix("lad-engines")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        cache_checkpoints(home)?
+        let ultra = missing("Parakeet Ultra", "parakeet-ultra-gguf")
+        let cohere = missing("Cohere Transcribe 2", "cohere-transcribe-2.0-gguf")
+        let nano = missing("Cohere Transcribe 2 Nano", "cohere-transcribe-2.0-nano-gguf")
+        for (backend, with_cuda, without_cuda) in [
+            (lad.core.Backend.Whisper, "whisper heard 3, warmed 1 on cuda", "whisper heard 3, warmed 1 on cpu"),
+            (lad.core.Backend.Parakeet, "parakeet heard 3, warmed 1 on cuda", ultra.clone()),
+            (lad.core.Backend.ParakeetRedux, "parakeet-redux heard 3, warmed 1 on cuda", "parakeet-redux heard 3, warmed 1 on cpu"),
+            (lad.core.Backend.Bark, "bark heard 3, warmed 1 on cuda", "bark heard 3, warmed 1 on cpu"),
+            (lad.core.Backend.BarkPro, "bark-pro heard 3, warmed 1 on cuda", "bark-pro heard 3, warmed 1 on cpu"),
+            (lad.core.Backend.Cohere, cohere.clone(), cohere.clone()),
+            (lad.core.Backend.CohereNano, nano.clone(), nano.clone()),
+        ] {
+            assert outcome(options_in(home, backend, "cuda")?, true) == with_cuda
+            assert outcome(options_in(home, backend, "no-cuda")?, true) == without_cuda
+            assert outcome(options_in(home, backend, "no-cuda")?, false) == without_cuda
+            assert outcome(Options { cpu: true, ..options_in(home, backend, "cuda")? }, true) == without_cuda
+        }
+    }
+}
+
+// GPU rule (AGENTS.md, test_gpu.py): asking PyTorch can wake the NVIDIA card, so Parakeet starts no
+// Python when the driver is not loaded or the user chose the CPU.
+test "Parakeet without the NVIDIA driver never starts Python" {
+    provide { std.sys.Host, lad.tcpp.Live } {
+        let tmp = std.test.TempDir.with_prefix("lad-engines")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let options = Options { helper: ["/nonexistent/python"], ..options_in(tmp.path(), .Parakeet, "")? }
+        assert outcome(options, true).contains("Could not start the Python helper")
+        assert outcome(options, false) == missing("Parakeet Ultra", "parakeet-ultra-gguf")
+        assert outcome(Options { cpu: true, ..options.clone() }, true) == missing("Parakeet Ultra", "parakeet-ultra-gguf")
+    }
+}
+
+// Requirement (test_model.py): each PyTorch backend uses its own model. A missing one is named
+// before Python starts; Bark needs no download once it is decoded.
+test "a missing PyTorch model is looked up under its own name" {
+    provide { std.sys.Host, lad.tcpp.Live } {
+        let tmp = std.test.TempDir.with_prefix("lad-engines")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        for (backend, repo) in [
+            (lad.core.Backend.Whisper, "deepdml/faster-distil-whisper-large-v3.5"),
+            (lad.core.Backend.ParakeetRedux, "moondream/parakeet-redux"),
+            (lad.core.Backend.Bark, "ConwayResearch/Underdog-Bark-3.0"),
+            (lad.core.Backend.BarkPro, "ConwayResearch/Underdog-Bark-3.0-Pro"),
+        ] {
+            assert outcome(options_in(home, backend, "cuda")?, true) == "MODEL_IMPORT_FAILED: $repo is not cached and HF_HUB_OFFLINE is set"
+        }
+        let decoded = "$home/.cache/local-ai-dictation/models/ConwayResearch--Underdog-Bark-3.0/85db2ad18ab41e534a222ee253c29191d77ed919"
+        std.sys.Fs.make_dir_all(decoded)?
+        for name in ["config.json", "tokenizer.json", "model.safetensors"] { std.sys.write_text("$decoded/$name", "")? }
+        assert outcome(options_in(home, .Bark, "cuda")?, true) == "bark heard 3, warmed 1 on cuda"
+    }
+}
+
+// Requirement (test_model.py, test_transcribe_once.py): an engine's own error keeps its code and
+// message, and the code appears once.
+test "errors of the PyTorch engines keep their code" {
+    provide { std.sys.Host, lad.tcpp.Live } {
+        let tmp = std.test.TempDir.with_prefix("lad-engines")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        assert outcome(options_in(tmp.path(), .Parakeet, "broken")?, true) == "MODEL_IMPORT_FAILED: weights cannot be loaded"
+        assert outcome(options_in(tmp.path(), .Parakeet, "deaf")?, true) == "MODEL_TRANSCRIBE_FAILED: invalid WAV"
+    }
+}
+
+// Requirement (test_cohere.py): results name the device, a fallback from a full NVIDIA card and a
+// decode that was cut off, under the keys that the bridge's history and Waybar read.
+test "a transcribe.cpp result carries its device and what went wrong" {
+    let fallen = cpp_result(lad.tcpp.Transcript { text: "Hi", placement: .Igpu, nvidia_out_of_memory: true, truncated: .Some("token budget") })
+    assert fallen.device == .Some("igpu")
+    assert fallen.metadata.len() == 2
+    assert fallen.metadata.get_view("device_fallback") is .Some(.Str(why)) && why == "nvidia-out-of-memory"
+    assert fallen.metadata.get_view("truncated") is .Some(.Str(why)) && why == "token budget"
+    let plain = cpp_result(lad.tcpp.Transcript { text: "Hi", placement: .Dgpu, nvidia_out_of_memory: false, truncated: .None })
+    assert plain.device == .Some("dgpu") && plain.metadata.is_empty()
+}
+
+// Requirement: a download shows its progress on standard error; a log is not flooded with it.
+test "download progress is one changing line on a terminal and one line in a log" {
+    provide { std.sys.Stdio.Capture } {
+        for tty in [true, false] {
+            std.sys.Stdio.Capture.set_tty(tty)
+            let last = Shown {}
+            for have in [10_000_000u64, 10_000_001, 1_000_000_000, 2_000_000_000] { show_progress(mut last, "model.gguf", have, 2_000_000_000) }
+            let expected = if tty {
+                "\rDownloading model.gguf: 0% of 2000 MB\rDownloading model.gguf: 50% of 2000 MB\rDownloading model.gguf: 100% of 2000 MB\n"
+            } else {
+                "Downloading model.gguf (2000 MB)\n"
+            }
+            assert std.sys.Stdio.Capture.stderr_text()? == expected
+            std.sys.Stdio.Capture.clear_stderr()
+        }
+    }
+}
+
+priv fn make_pipe(path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let mkfifo = std.sys.command("mkfifo")
+    std.sys.arg(mut mkfifo, path)
+    let _ = std.sys.Process.run(mkfifo)?
+}
+
+/// Lets a program go on that waits to read from the pipe at `path`.
+priv fn open_gate(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.close(std.sys.Fs.open(path, .Truncate)?)?
+}
+
+priv fn heard_in_stream(samples: [i16]) -> str needs { lad.core.Engine } {
+    try {
+        if !lad.core.Engine.start_stream()? { return "no stream" }
+        lad.core.Engine.wait_ready(.None)?
+        lad.core.Engine.send_audio(samples)?
+        let result = lad.core.Engine.finish_stream(.None)?
+        lad.core.Engine.end_stream()
+        shown(.Ok(result))
+    } catch {
+        lad.core.StreamError { error, .. } => "$error"
+        lad.core.AppError { code, message, .. } => "${code.id()}: $message"
+    }
+}
+
+// Requirement (test_whisper.py, bridge.py): Whisper takes the audio while it is recorded. A cancel
+// returns while an inference still runs; that inference gives no text, and the engine then goes on.
+// The device is known once the model is loaded.
+@timeout(ms: 60000)
+test "Whisper streams, and a cancel does not wait for the running inference" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, lad.tcpp.Live, lad.willow.Native } {
+        let tmp = std.test.TempDir.with_prefix("lad-engines")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        cache_checkpoints(home)?
+        make_pipe("$home/started")?
+        make_pipe("$home/go")?
+        provide { Selected(Options { cpu: true, ..options_in(home, .Whisper, "gated")? }) } {
+            assert lad.core.Engine.device() is .None
+            lad.core.Engine.load()?
+            assert lad.core.Engine.device() == .Some("cpu")
+            assert lad.core.Engine.start_stream()?
+            lad.core.Engine.send_audio([1, 2, 3, 4])?
+            let answer = scope {
+                let finish = fork { try lad.core.Engine.finish_stream(.None) }
+                let _ = std.sys.Fs.read_text("$home/started") ?? ""
+                lad.core.Engine.cancel_stream()
+                open_gate("$home/go") ?? ()
+                std.tasks.Task.join_ok(move finish)
+            }
+            assert answer is .Err(e) && e.error.message == "Whisper streaming session was cancelled"
+            lad.core.Engine.end_stream()
+
+            assert heard_in_stream([1, 2, 3, 4, 5]) == "whisper heard 5, warmed 0 on cpu"
+            assert lad.core.Engine.start_stream()?
+            lad.core.Engine.send_audio([1, 2, 3, 4])?
+            lad.core.Engine.cancel_stream()
+            lad.core.Engine.end_stream()
+            assert heard_in_stream([1, 2]) == "whisper heard 2, warmed 0 on cpu"
+        }
+    }
+}
+
+// Requirement (bridge.py): only Whisper and Willow stream.
+test "Kestrel takes only whole recordings" {
+    provide { std.sys.Host, std.os.Libc, lad.tcpp.Live, lad.willow.Native } {
+        let tmp = std.test.TempDir.with_prefix("lad-engines")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        cache_checkpoints(tmp.path())?
+        provide { Selected(Options { cpu: true, ..options_in(tmp.path(), .BarkPro, "")? }) } {
+            lad.core.Engine.load()?
+            assert heard_in_stream([1]) == "no stream"
+            assert lad.core.Engine.transcribe([1], 16000)?.text == "bark-pro heard 1, warmed 0"
+        }
+    }
+}
+
+// Requirement (tstt.py): tstt loads its pinned release from the app's cache, and says which engine
+// could not be loaded.
+test "tstt is loaded from the app cache of the given environment" {
+    provide { std.sys.Host, std.os.Libc, lad.tcpp.Live, lad.willow.Native } {
+        let tmp = std.test.TempDir.with_prefix("lad-engines")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let folder = "${tmp.path()}/.cache/local-ai-dictation/tstt/v0.2.0"
+        std.sys.Fs.make_dir_all(folder)?
+        for name in ["tstt-linux-x86_64", "accurate.q8.tstt", "MODELS-LICENSE.txt"] { std.sys.write_text("$folder/$name", "changed")? }
+        provide { Selected(options_in(tmp.path(), .Tstt, "")?) } {
+            let refused = try lad.core.Engine.load()
+            assert refused is .Err(e) && "$e".starts_with("MODEL_IMPORT_FAILED: Could not load tstt Accurate: cached file $folder/tstt-linux-x86_64 has SHA256")
+        }
+    }
+}
