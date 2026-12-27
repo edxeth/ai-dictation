@@ -1,0 +1,102 @@
+// Two clients press keys in any order while the engine answers, fails or stays blank.
+namespace lad.session
+
+const PRESSES: u64 = 8
+
+/// One client. It gives what was wrong with the payloads that it saw.
+priv fn press_keys(c: Controller, seed: u64) -> Vec<str> needs {
+    lad.core.Engine, Microphone, std.sys.Clock, std.sys.Stdio
+} {
+    let tape = std.tape.fresh(seed)
+    let faults: Vec<str> = []
+    for _ in 0..PRESSES {
+        let answer = match tape.pick(6) {
+            0 => try c.start()
+            1 | 2 => try c.stop()
+            3 | 4 => try c.toggle()
+            _ => Result<Payload, Error>.Ok(c.clear_history())
+        }
+        match answer {
+            .Ok(payload) => faults.append_move(faults_of(payload))
+            .Err(.InvalidState(_)) => {}
+            .Err(.TimedOut(text)) => faults.push(text.clone())
+        }
+        faults.append_move(faults_of(c.session_payload()))
+        std.sys.Clock.sleep(std.time.millis(tape.pick(60).to_i64()))
+    }
+    faults
+}
+
+/// What each state promises to clients.
+priv fn faults_of(p: Payload) -> Vec<str> {
+    let started = p.started_at.is_some()
+    let recorded = p.recording_started_at.is_some()
+    let valid = match p.state {
+        .Stopped => !started && p.last_error.is_none()
+        .Starting => started && !recorded && p.last_error.is_none()
+        .Recording | .Transcribing => started && recorded && p.last_error.is_none()
+        .Idle => !started && p.last_error.is_none()
+        .Error => !started && message_of(p).contains("Recording kept: ")
+    }
+    if valid { [] } else { ["${p.state.id()} with ${std.json.encode(p)}"] }
+}
+
+priv fn any_answers(mut tape: std.Tape) -> Vec<Answer> {
+    let answers: Vec<Answer> = []
+    for _ in 0..40 {
+        answers.push(match tape.pick(6) {
+            0 | 1 => .Text("words")
+            2 => .Text(" ")
+            3 => .Fails(stream_error("out of memory", false))
+            4 => .Fails(stream_error("connection reset", true))
+            _ => .NotReady(stream_error("handshake timed out", true))
+        })
+    }
+    answers
+}
+
+priv fn press_from_two_clients(c: Controller, seed: u64) -> Vec<str> needs {
+    lad.core.Engine, Microphone, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} {
+    scope {
+        let other = fork { press_keys(c, seed + 1_000_000) }
+        let faults = press_keys(c, seed)
+        faults.append_move(std.tasks.Task.join_ok(move other))
+        faults
+    }
+}
+
+test "any order of presses and engine outcomes keeps the states valid and loses no recording" (seed: u64) {
+    provide { Machine } {
+        let tape = std.tape.fresh(seed)
+        let streams = tape.bool()
+        let replay: Option<u64> = if tape.bool() { .Some(MS) } else { .None }
+        EngineControl.plan(any_answers(mut tape), streams, replay)
+        MicControl.change({ mut s => s.greeting = speech(2) })
+        with_controller(test_options(.Willow)) { c =>
+            assert press_from_two_clients(c, seed) == []
+            // Also a recording that the shutdown interrupts counts.
+            let _ = try c.start()
+            assert await_past_start(c)
+            c.shutdown()
+            assert await_end(c)
+
+            let files = [samples_of(path) for path in all_kept(c)]
+            let takes = MicControl.look().takes
+            // Each take with all of the speech has its file, and there is no other file.
+            for take in takes {
+                if take.len() >= 2 * TENTH { assert files.count({ file => file == take }) >= 1 }
+            }
+            for file in files { assert takes.contains(file) }
+            assert files.len() >= takes.count { take => take.len() >= 2 * TENTH }
+            assert files.len() <= takes.len()
+            assert kept(c, "delivered").len() == DesktopControl.look().pastes.len()
+            assert !EngineControl.look().open && !MicControl.look().open
+        }?
+    }
+}
+
+/// Waits until the running session recorded its speech, or is over.
+priv fn await_past_start(c: Controller) -> bool needs { MicControl, std.sys.Clock } {
+    eventually() { MicControl.look().delivered.len() >= 2 * TENTH || c.session_payload().state is .Idle | .Error }
+}

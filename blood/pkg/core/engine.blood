@@ -1,0 +1,72 @@
+// The service through which the app reaches the speech engine of the selected backend.
+namespace lad.core
+
+/// A failure of an `Engine` stream.
+pub struct StreamError {
+    pub error: AppError
+    /// Whether sending the whole recording again in a new stream can help, as after a broken
+    /// connection or an answer without text.
+    pub retry: bool = false
+}
+
+/// A speech engine. Audio is mono PCM16.
+///
+/// One task calls `load` to `end_stream`, one after the other. `cancel_stream` and `abort` come from
+/// other tasks, also while one of those calls blocks. An engine without streaming implements only
+/// `load` and `transcribe`.
+pub shareable service Engine {
+    /// Makes the engine ready. Called once until it succeeds; a load may download the model.
+    fn load() fails { AppError };
+
+    /// The device the loaded engine runs on, such as `cuda` or `cpu`, for the log. `.None` before
+    /// `load`, or when the engine cannot tell.
+    fn device() -> Option<str> { .None }
+
+    /// Runs one inference, so that the first dictation is not slower than the others.
+    fn warm_up() fails { AppError } {}
+
+    /// Transcribes a whole recording and sets the result's `device`. An engine that cut the text off
+    /// puts the reason in the metadata as `truncated`, and one that misses a part puts a
+    /// `warning` there. It ends a run that hangs by itself, within 20 s and 3 s for each second of
+    /// audio. An open stream is over: its audio is dropped.
+    fn transcribe(samples: [i16], sample_rate: u32) -> TranscriptionResult fails { AppError };
+
+    /// Opens a stream that takes 16 kHz audio while it is recorded, and returns at once: a
+    /// connection goes on in the background. False means that this engine has none, and that the
+    /// recording goes to `transcribe`.
+    fn start_stream() -> bool fails { AppError } { false }
+
+    /// Takes the next audio, also before the stream is ready. The capture waits for this call, so it
+    /// blocks for a second at most. A replay passes the whole recording in one call.
+    fn send_audio(samples: [i16]) fails { StreamError } {}
+
+    /// Whether the stream ended by itself: it no longer has all the audio.
+    fn stream_lost() -> bool { false }
+
+    /// Waits until the stream is ready. At `until`, a `Clock.now()` time, it gives up and fails.
+    fn wait_ready(until: Option<u64>) fails { StreamError } {}
+
+    /// Ends the audio and returns the text, as `transcribe` does. At `until` it gives up and fails.
+    fn finish_stream(until: Option<u64>) -> TranscriptionResult fails { StreamError } {
+        fail StreamError { error: AppError { code: .ModelTranscribeFailed, message: "This engine has no stream" } }
+    }
+
+    /// Lines for the log about the stream's results. They never hold text of the user.
+    fn stream_log() -> Vec<str> { [] }
+
+    /// Makes the running and all later calls for this stream fail soon; an inference that cannot be
+    /// interrupted may run to its end. It returns at once, because the caller holds a lock.
+    fn cancel_stream() {}
+
+    /// Waits until nothing of the stream runs any more, and frees it. Called once for each stream,
+    /// after `cancel_stream` when it did not finish.
+    fn end_stream() {}
+
+    /// How long it takes to send `samples` again. `.None` means that a new stream cannot replace a
+    /// lost one, as with a local model: `transcribe` then takes the whole recording.
+    fn replay_ns(samples: u64) -> Option<u64> { .None }
+
+    /// The app ends: stops programs that the engine started and that would outlive the app. It does
+    /// not wait for an inference inside this process, which ends with it.
+    fn abort() {}
+}

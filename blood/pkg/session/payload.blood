@@ -1,0 +1,142 @@
+// The JSON that the bridge's clients read: the desktop window, the hotkey script and Waybar.
+namespace lad.session
+
+const SCHEMA_VERSION: u32 = 1
+/// The payload shows this many of the last diagnostics.
+const SHOWN_DIAGNOSTICS: u64 = 20
+
+/// Where the session stands: the `state` of the payload.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Phase {
+    /// No session yet, or the bridge shut down.
+    Stopped
+    /// The model loads or the microphone opens.
+    Starting
+    Recording
+    Transcribing
+    /// The last session ended without an error.
+    Idle
+    Error
+}
+
+pub fn Phase.id(s: Phase) -> str {
+    match s {
+        .Stopped => "stopped"
+        .Starting => "starting"
+        .Recording => "recording"
+        .Transcribing => "transcribing"
+        .Idle => "idle"
+        .Error => "error"
+    }
+}
+
+/// Answers `GET /health`, and the `session` events. Times are seconds since 1970.
+@derive(std.Json)
+pub struct HealthPayload {
+    pub schema_version: u32 = SCHEMA_VERSION
+    pub ok: bool = true
+    pub bridge: BridgePayload
+    pub session: Payload
+}
+
+@derive(std.Json)
+pub struct BridgePayload {
+    pub backend: str = "local-ai-dictation-bridge"
+    pub model_backend: str
+    pub model_loaded: bool
+    pub model_loading: bool
+    pub e2e_mode: bool
+}
+
+/// Answers `GET /session` and the session requests.
+@derive(std.Json)
+pub struct Payload {
+    pub schema_version: u32 = SCHEMA_VERSION
+    pub state: Phase
+    pub started_at: Option<f64>
+    pub recording_started_at: Option<f64>
+    pub last_completed_at: Option<f64>
+    pub clipboard_copied_at: Option<f64>
+    pub paste_dispatched_at: Option<f64>
+    /// What `lad.output.render` gives as JSON.
+    pub last_transcript: Option<std.json.Value>
+    pub last_error: Option<str>
+    pub last_error_code: Option<str>
+    pub auth_required: bool
+    pub model_loaded: bool
+    pub model_loading: bool
+    pub history: Vec<HistoryItem>
+    pub config: ConfigPayload
+    pub stderr_tail: Vec<str>
+}
+
+@derive(std.Json)
+pub struct HistoryItem {
+    pub id: str
+    pub completed_at: f64
+    pub payload: std.json.Value
+}
+
+@derive(std.Json)
+pub struct ConfigPayload {
+    pub backend: str
+    pub cpu: bool
+    /// An index, a name or null.
+    pub input_device: std.json.Value
+    pub vad: bool
+    pub max_silence_ms: i64
+    pub min_speech_ms: i64
+    pub vad_mode: i64
+    pub debug: bool
+    pub clipboard: bool
+    pub retain_audio: bool
+}
+
+priv fn health_payload(options: Options, s: State) -> HealthPayload {
+    HealthPayload {
+        bridge: BridgePayload {
+            model_backend: options.backend.id()
+            model_loaded: s.model_loaded
+            model_loading: s.model_loading
+            e2e_mode: options.e2e.is_some()
+        }
+        session: session_payload(options, s)
+    }
+}
+
+priv fn session_payload(options: Options, s: State) -> Payload {
+    let shown = std.num.min(s.diagnostics.len(), SHOWN_DIAGNOSTICS)
+    Payload {
+        state: s.state
+        started_at: s.started_at
+        recording_started_at: s.recording_started_at
+        last_completed_at: s.last_completed_at
+        clipboard_copied_at: s.clipboard_copied_at
+        paste_dispatched_at: s.paste_dispatched_at
+        last_transcript: s.last_transcript.clone()
+        last_error: s.last_error.clone()
+        last_error_code: match s.last_error_code { .Some(code) => .Some(code.id()), .None => .None }
+        auth_required: s.last_error_code == .Some(lad.core.IssueCode.WillowAuthRequired)
+        model_loaded: s.model_loaded
+        model_loading: s.model_loading
+        history: s.history.clone()
+        config: ConfigPayload {
+            backend: options.backend.id()
+            cpu: options.cpu
+            input_device: match options.input_device {
+                .None => std.json.Value.Null
+                .Some(.Index(index)) => std.json.Value.from_i64(index)
+                .Some(.Name(name)) => std.json.Value.Str(name.clone())
+            }
+            vad: options.vad
+            max_silence_ms: options.max_silence_ms
+            min_speech_ms: options.min_speech_ms
+            vad_mode: options.vad_mode
+            debug: options.debug
+            clipboard: options.clipboard
+            retain_audio: options.retain_audio
+        }
+        stderr_tail: s.diagnostics.slice(s.diagnostics.len() - shown, s.diagnostics.len())
+    }
+}

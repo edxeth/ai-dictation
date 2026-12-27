@@ -1,0 +1,120 @@
+// What the tasks of a controller share, and how it changes.
+namespace lad.session
+
+/// The controller keeps this many diagnostics.
+const KEPT_DIAGNOSTICS: u64 = 200
+const RECORDING_STARTED: str = "🎤 Recording..."
+
+@derive(Copy)
+enum Job {
+    WarmUp
+    Session
+}
+
+linear struct State {
+    /// Replaced and set at each change, so that a task can wait for the next one.
+    priv changed: std.sync.Shared<std.sync.WaitFlag>
+    /// Counts the changes that clients hear of.
+    priv version: u64
+    priv shutdown: bool
+
+    /// The number of the current or last session.
+    priv session: u64
+    /// The worker has not finished the session.
+    priv running: bool
+    priv stop_requested: bool
+    /// The session no longer records.
+    priv captured: bool
+    /// The session has an open engine stream.
+    priv streaming: bool
+    /// Set when `stop` reported a timeout or the shutdown began: from then on the worker changes no
+    /// state and delivers nothing.
+    priv abandoned: bool
+    /// The text is on its way to the clipboard, so `stop` waits for it instead of reporting a timeout.
+    priv delivering: bool
+    /// Time beyond `Limits.stop_wait_ns` that the recorded audio may take.
+    priv transcription_wait_ns: u64
+    /// A session failed before the user stopped it, so no request has returned the error yet. The
+    /// next stop or toggle returns it.
+    priv error_unseen: bool
+
+    priv state: Phase
+    priv started_at: Option<f64>
+    priv recording_started_at: Option<f64>
+    priv last_completed_at: Option<f64>
+    priv clipboard_copied_at: Option<f64>
+    priv paste_dispatched_at: Option<f64>
+    priv last_transcript: Option<std.json.Value>
+    priv last_error: Option<str>
+    priv last_error_code: Option<lad.core.IssueCode>
+    priv diagnostics: Vec<str>
+    priv history: Vec<HistoryItem>
+    priv model_loaded: bool
+    priv model_loading: bool
+}
+
+priv fn new_state(model_loaded: bool) -> State {
+    State {
+        changed: new_signal(), version: 0, shutdown: false,
+        session: 0, running: false, stop_requested: false, captured: false, streaming: false, abandoned: false,
+        delivering: false, transcription_wait_ns: 0, error_unseen: false,
+        state: .Stopped, started_at: .None, recording_started_at: .None, last_completed_at: .None,
+        clipboard_copied_at: .None, paste_dispatched_at: .None, last_transcript: .None,
+        last_error: .None, last_error_code: .None, diagnostics: [], history: [],
+        model_loaded, model_loading: false,
+    }
+}
+
+priv fn new_signal() -> std.sync.Shared<std.sync.WaitFlag> { std.sync.Shared.new(std.sync.WaitFlag.new()) }
+
+priv fn release_signal(move signal: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move signal) { move flag => std.sync.WaitFlag.close(move flag) }
+}
+
+/// Wakes every task that waits for a change.
+priv fn wake(mut s: State) {
+    let old = std.mem.replace(mut s.changed, new_signal())
+    old.with { flag => flag.notify_all() }
+    release_signal(move old)
+}
+
+/// Adds a line to the log that clients see; false when it only repeats the last one.
+priv fn add_diagnostic(mut s: State, text: str) -> bool {
+    let last = s.diagnostics.len()
+    if text != RECORDING_STARTED && last > 0 && s.diagnostics[last - 1] == text { return false }
+    s.diagnostics.push(text.clone())
+    if s.diagnostics.len() > KEPT_DIAGNOSTICS { s.diagnostics.drop_front(1) }
+    true
+}
+
+priv fn is_active(state: Phase) -> bool { state is .Starting | .Recording | .Transcribing }
+
+/// The user stopped the session before the microphone gave audio, so there is nothing to deliver.
+priv fn stopped_before_ready(s: State) -> bool { s.stop_requested && s.recording_started_at.is_none() }
+
+/// What a task can wait for.
+@derive(Copy)
+enum Event {
+    /// The worker is done with this session.
+    SessionOver(u64)
+    /// This session no longer records.
+    CaptureOver(u64)
+    /// Clients hear of a change after this version, or of the shutdown.
+    ChangedSince(u64)
+    StopRequested
+    ShutDown
+}
+
+priv fn has_happened(s: State, event: Event) -> bool {
+    match event {
+        .SessionOver(session) => is_over(s, session)
+        .CaptureOver(session) => s.captured || is_over(s, session)
+        .ChangedSince(version) => s.version != version || s.shutdown
+        .StopRequested => s.stop_requested
+        .ShutDown => s.shutdown
+    }
+}
+
+priv fn is_over(s: State, session: u64) -> bool { !s.running || s.session != session }
+
+priv fn seconds(t: std.time.Timestamp) -> f64 { t.ns.to_f64() / 1e9 }

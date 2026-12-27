@@ -1,0 +1,97 @@
+// What a session controller is told at the start.
+namespace lad.session
+
+const DEFAULT_E2E_TRANSCRIPT: str = "AI Dictation deterministic E2E transcript"
+const MS: u64 = 1_000_000
+const SECOND: u64 = 1_000_000_000
+
+pub struct Options {
+    pub backend: lad.core.Backend = lad.core.Backend.Whisper
+    pub cpu: bool = false
+    pub input_device: Option<lad.core.InputDevice> = .None
+    /// End a recording by itself after `max_silence_ms` without speech.
+    pub vad: bool = false
+    pub max_silence_ms: i64 = 1200
+    pub min_speech_ms: i64 = 300
+    pub vad_mode: i64 = 2
+    pub debug: bool = false
+    pub clipboard: bool = true
+    /// Keep the audio of the last session in `diagnostics_dir`.
+    pub retain_audio: bool = false
+    pub e2e: Option<E2e> = .None
+    pub recordings_dir: str
+    pub diagnostics_dir: str
+    pub limits: Limits = Limits {}
+}
+
+/// A session without microphone and engine that always gives the same text, for tests of the apps
+/// around the bridge.
+pub struct E2e {
+    pub transcript: str = DEFAULT_E2E_TRANSCRIPT
+    pub start_delay_ms: u64 = 0
+    pub stop_delay_ms: u64 = 0
+}
+
+/// How long the controller waits. The defaults are those of the Python app; tests shorten them.
+@derive(Copy)
+pub struct Limits {
+    /// How long `stop` waits for the session before it reports a timeout and abandons it. The time
+    /// for replays or for the local model comes on top, so a long recording can take longer than a
+    /// client waits for one answer. The clients then ask for the state until it is no longer
+    /// "transcribing": local-ai-dictation-toggle.sh and desktop.run_bridge_toggle_command.
+    pub stop_wait_ns: u64 = 30_000_000_000
+    /// Time that a local model may take for each second of audio, on top of the stop wait. It only
+    /// ends a model that hangs: the slowest one measured, Whisper on the CPU, needed 0.72 s.
+    pub local_wait_per_audio_second_ns: u64 = 3_000_000_000
+    /// Time to transcribe with an engine that can replay, plus `REPLAYS_ALLOWED` replays.
+    pub finalize_ns: u64 = 20_000_000_000
+    /// A retry starts only when this much time is left besides its replay.
+    pub replay_margin_ns: u64 = 3_000_000_000
+    /// The waits before the retries; there is one retry for each.
+    pub retry_delays_ns: [u64; 2] = [1_000_000_000, 2_000_000_000]
+    /// How long `shutdown` waits for the session before it leaves it to end with the process.
+    pub shutdown_wait_ns: u64 = 5_000_000_000
+}
+
+/// The options of the bridge for a resolved configuration, with what only the environment sets: the
+/// E2E mode, `LOCAL_AI_DICTATION_RETAIN_AUDIO` and the folders.
+pub fn Options.from_env(config: lad.core.DictationConfig) -> Options needs { std.sys.Env, std.sys.Fs } fails {
+    lad.core.InvalidValue, std.sys.IoError, std.Malformed
+} {
+    let e2e: Option<E2e> = .None
+    if is_on("LOCAL_AI_DICTATION_E2E_MODE") {
+        e2e = .Some(E2e {
+            transcript: std.sys.Env.var("LOCAL_AI_DICTATION_E2E_TRANSCRIPT") ?? DEFAULT_E2E_TRANSCRIPT
+            start_delay_ms: delay("LOCAL_AI_DICTATION_E2E_START_DELAY_MS")?
+            stop_delay_ms: delay("LOCAL_AI_DICTATION_E2E_STOP_DELAY_MS")?
+        })
+    }
+    Options {
+        backend: config.backend
+        cpu: config.cpu
+        input_device: config.input_device.clone()
+        vad: config.vad
+        max_silence_ms: config.max_silence_ms
+        min_speech_ms: config.min_speech_ms
+        vad_mode: config.vad_mode
+        debug: config.debug
+        clipboard: config.clipboard
+        retain_audio: is_on("LOCAL_AI_DICTATION_RETAIN_AUDIO")
+        e2e
+        recordings_dir: lad.recordings.directory()?
+        // The state folder of the app, which also holds the selected backend.
+        diagnostics_dir: std.path.join(std.path.parent(lad.core.state_path()) ?? "/tmp", "diagnostic-audio")
+    }
+}
+
+priv fn is_on(name: str) -> bool needs { std.sys.Env } {
+    std.text.lower((std.sys.Env.var(name) ?? "").trim()) is "1" | "true" | "yes" | "on"
+}
+
+/// Milliseconds; negative ones count as 0, as in the Python app.
+priv fn delay(name: str) -> u64 needs { std.sys.Env } fails { lad.core.InvalidValue } {
+    let text = (std.sys.Env.var(name) ?? "").trim()
+    if text.is_empty() { return 0 }
+    let ms = std.num.parse_i64(text) catch { _ => fail lad.core.InvalidValue { what: name.clone(), value: text } }
+    std.num.max(ms, 0).to_u64()
+}

@@ -1,0 +1,34 @@
+namespace lad.session
+
+/// A pause this long after the stop press ends the recording.
+const PAUSE_NS: u64 = 150 * MS
+/// The recording ends this long after the stop press, also in a noisy room.
+pub const MAX_TAIL_NS: u64 = 600 * MS
+const RECHECK_NS: u64 = 60 * MS
+/// `PAUSE_NS` of audio.
+const PAUSE_SAMPLES: u64 = 2400
+const TAIL_VAD_MODE: i64 = 2
+const TAIL_VOICED_MS: u64 = 30
+
+/// The rest of a recording after the stop press, so that a word that spans the press is kept.
+@derive(Copy)
+priv struct CaptureTail {
+    /// The length of the recording at the press. Only later audio counts.
+    start: u64
+    check_at: u64
+    limit: u64
+}
+
+priv fn new_tail(now: u64, recorded: u64) -> CaptureTail {
+    CaptureTail { start: recorded, check_at: now + PAUSE_NS, limit: now + MAX_TAIL_NS }
+}
+
+/// Whether the recording `audio` is complete.
+priv fn tail_is_over(mut tail: CaptureTail, now: u64, audio: Vec<i16>) -> bool {
+    if now >= tail.limit { return true }
+    if now < tail.check_at { return false }
+    let from = std.num.max(tail.start, audio.len().saturating_sub(PAUSE_SAMPLES))
+    let speaking = lad.vad.has_probable_speech(audio.view_of()[from..], SAMPLE_RATE, TAIL_VAD_MODE, TAIL_VOICED_MS) ?? true
+    tail.check_at = now + RECHECK_NS
+    !speaking
+}

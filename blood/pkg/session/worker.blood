@@ -1,0 +1,455 @@
+// What the worker does: the warm-up, and a session from the open microphone to the delivered text.
+namespace lad.session
+
+pub const SAMPLE_RATE: u32 = 16000
+/// What the capture hands on at once: 10 ms, the period that `lad.mic` asks PipeWire for.
+const FRAME_SAMPLES: u64 = 160
+/// A recording must hold this much speech to be transcribed.
+pub const MIN_VOICED_MS: u64 = 90
+/// Three leave room for one full replay also when the live stream failed as late as it can: its own
+/// wait for the result grows by one.
+const REPLAYS_ALLOWED: u64 = 3
+const CUT_SHORT: str = "The text was cut off, so the end may be missing."
+
+/// Why a session has no text.
+struct Failure {
+    /// As the user sees it: "CODE: message" when there is a code.
+    priv message: str
+    priv code: Option<lad.core.IssueCode> = .None
+    priv no_text: Option<lad.core.NoText> = .None
+}
+
+priv fn failure(e: lad.core.AppError) -> Failure {
+    Failure { message: "$e", code: .Some(e.code), no_text: e.no_text }
+}
+
+/// How the session ended, for the log, and where its recording goes; `.None` when there is nothing
+/// worth keeping.
+struct Outcome {
+    priv name: str = "error"
+    priv group: Option<lad.recordings.Group> = .Some(lad.recordings.Group.Unresolved)
+}
+
+priv fn warm_up(c: Controller) needs { lad.core.Engine, std.sys.Stdio } {
+    let result = try {
+        load_model(c)?
+        if !is_shutting_down(c) {
+            log(c, "Warming model")
+            lad.core.Engine.warm_up()?
+        }
+    }
+    c.state.with { mut s =>
+        if result is .Err(e) {
+            s.last_error = .Some("$e")
+            s.last_error_code = .Some(e.code)
+        }
+        s.model_loading = false
+        announce(c, mut s)
+    }
+}
+
+priv fn load_model(c: Controller) needs { lad.core.Engine, std.sys.Stdio } fails { lad.core.AppError } {
+    if c.state.with({ mut s => s.model_loaded }) { return }
+    log(c, "Starting...")
+    log(c, "⏳ Loading model")
+    lad.core.Engine.load()?
+    c.state.with { mut s =>
+        s.model_loaded = true
+        announce(c, mut s)
+    }
+}
+
+priv fn run_session(c: Controller) needs {
+    lad.core.Engine, Microphone, Desktop, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Stdio
+} {
+    open_recording(c)
+    let outcome = Outcome {}
+    if (try dictate(c, mut outcome)) is .Err(e) {
+        if e.no_text is .Some(reason) {
+            outcome.name = reason.outcome()
+            // Noise is the usual cause of an explicit empty answer.
+            if reason == lad.core.NoText.EmptyResult { outcome.group = .Some(.Blank) }
+        }
+        log(c, "Session error: ${e.message}")
+        close_recording(c, outcome.name.clone(), outcome.group)
+        fail_session(c, with_notice(c, e.message), e.code)
+    }
+    end_stream(c)
+    // Does nothing when the text or the error was reported above.
+    close_recording(c, outcome.name.clone(), outcome.group)
+    c.state.with { mut s =>
+        s.transcription_wait_ns = 0
+        s.running = false
+        wake(mut s)
+    }
+}
+
+priv fn fail_session(c: Controller, message: str, code: Option<lad.core.IssueCode>) {
+    c.state.with { mut s =>
+        if s.abandoned { return }
+        s.last_error = .Some(message.clone())
+        s.last_error_code = code
+        s.error_unseen = !s.stop_requested
+        s.state = .Error
+        s.started_at = .None
+        announce(c, mut s)
+    }
+}
+
+priv fn dictate(c: Controller, mut outcome: Outcome) needs {
+    lad.core.Engine, Microphone, Desktop, std.sys.Fs, std.sys.Clock, std.sys.Stdio
+} fails { Failure } {
+    if c.options.e2e is .Some(e2e) {
+        outcome = Outcome { name: "e2e", group: .None }
+        run_e2e(c, e2e)
+        return
+    }
+    if stop_requested(c) { return cancel(c, mut outcome) }
+    load_model(c) catch { e => fail failure(e) }
+    if stop_requested(c) { return cancel(c, mut outcome) }
+
+    let audio: Vec<i16> = []
+    // The stream buffers the audio until it is ready, so nothing holds up the microphone.
+    let live = start_stream(c) catch { e => fail failure(e) }
+    if !stop_requested(c) { record(c, mut audio, mut live)? }
+    let (cancelled, shutdown) = c.state.with { mut s =>
+        s.captured = true
+        wake(mut s)
+        (stopped_before_ready(s), s.shutdown)
+    }
+    if shutdown { return }
+    if audio.is_empty() || cancelled { return cancel(c, mut outcome) }
+    if c.options.retain_audio { retain(c, audio) catch { e => fail Failure { message: "$e" } } }
+    // Nobody waits any more for a recording that ended after the stop timed out.
+    if !enter(c, .Transcribing) { return }
+    let result = transcribe(c, audio, live)?
+    deliver(c, move result, mut outcome)
+}
+
+priv fn cancel(c: Controller, mut outcome: Outcome) needs { std.sys.Clock } {
+    outcome = Outcome { name: "cancelled", group: .None }
+    c.state.with { mut s => cancelled_before_recording(c, mut s) }
+}
+
+/// Both files hold 16 kHz audio: `lad.mic` delivers no other. Their names are those of the Python app.
+priv fn retain(c: Controller, audio: Vec<i16>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_diagnostic_audio(c.options.diagnostics_dir, "last-capture-raw.wav", audio)?
+    save_diagnostic_audio(c.options.diagnostics_dir, "last-capture-16k.wav", audio)?
+}
+
+/// Whether the live stream still has all the audio.
+@derive(Copy)
+enum Live {
+    /// The engine has none.
+    Without
+    Whole
+    Lost
+}
+
+priv fn start_stream(c: Controller) -> Live needs { lad.core.Engine } fails { lad.core.AppError } {
+    if !lad.core.Engine.start_stream()? { return .Without }
+    c.state.with { mut s =>
+        s.streaming = true
+        // Whoever cancels sees `streaming`, or was here first.
+        if s.shutdown { lad.core.Engine.cancel_stream() }
+    }
+    .Whole
+}
+
+/// Ends the open stream, if any, and waits for its end. For one that gave its text the cancel comes
+/// too late to matter.
+priv fn end_stream(c: Controller) needs { lad.core.Engine } {
+    let open = c.state.with { mut s =>
+        if s.streaming { lad.core.Engine.cancel_stream() }
+        std.mem.replace(mut s.streaming, false)
+    }
+    if open { lad.core.Engine.end_stream() }
+}
+
+/// Records into `audio` until the stop press and the rest of a word, and passes the audio on as it
+/// comes. A microphone that cannot start is logged and leaves `audio` empty.
+priv fn record(c: Controller, mut audio: Vec<i16>, mut live: Live) needs {
+    lad.core.Engine, Microphone, std.sys.Clock, std.sys.Stdio
+} fails { Failure } {
+    let options = c.options
+    let voice_stop = VoiceStop.new(options.vad_mode, options.min_speech_ms, options.max_silence_ms) catch {
+        e => {
+            log(c, "❌ Audio error: AUDIO_BACKEND_UNREACHABLE: WebRTC VAD unavailable: $e")
+            return
+        }
+    }
+    let writer = c.audio.with { mut a =>
+        if a.recording is .Some(recording) { Option<lad.recordings.Writer>.Some(recording.writer()) } else { Option<lad.recordings.Writer>.None }
+    }
+    defer release_writer(move writer)
+    let recording = false
+    let captured = try capture(
+        options.input_device, if options.vad { .Some(voice_stop) } else { .None }, mut audio,
+        { => c.state.with { mut s => asked(s) } },
+        { heard =>
+            if !recording {
+                recording = true
+                if !recording_started(c) { return false }
+            }
+            if writer is .Some(w) { w.write(heard, SAMPLE_RATE) }
+            forward(c, heard, mut live)
+            log_reports(c)
+            true
+        },
+    )
+    if captured is .Err(e) {
+        if e is .Interrupted(reason) { fail Failure { message: "The microphone stopped during the recording: $reason" } }
+        log(c, "❌ Audio error: ${audio_error(e)}")
+    }
+}
+
+priv fn asked(s: State) -> Press {
+    // Without audio before the press there is no word to finish.
+    if s.shutdown || stopped_before_ready(s) { return .Now }
+    if s.stop_requested { .Finish } else { .None }
+}
+
+priv fn release_writer(move writer: Option<lad.recordings.Writer>) {
+    if move writer is .Some(w) { w.release() }
+}
+
+/// A failure of the microphone as the app reports it.
+pub fn audio_error(e: lad.mic.Error) -> lad.core.AppError {
+    let message = match e {
+        .NoSuchDevice(name) => "No input device named '$name'"
+        .Unavailable(reason) => reason.clone()
+        .Interrupted(reason) => reason.clone()
+    }
+    lad.core.AppError { code: .AudioBackendUnreachable, message }
+}
+
+/// Passes audio to the live stream. When the stream is lost the recording goes on: the engine gets
+/// all of it after the stop.
+priv fn forward(c: Controller, heard: [i16], mut live: Live) needs { lad.core.Engine, std.sys.Stdio } {
+    if !(live is .Whole) { return }
+    let engine = c.options.backend.label()
+    if lad.core.Engine.stream_lost() {
+        live = .Lost
+        log(c, "$engine ended the session; recording continues")
+    } else if (try lad.core.Engine.send_audio(heard)) is .Err(e) {
+        live = .Lost
+        log(c, "$engine stopped taking audio; recording continues: ${e.error}")
+    }
+}
+
+/// The text for the recording `audio`.
+priv fn transcribe(c: Controller, audio: Vec<i16>, live: Live) -> lad.core.TranscriptionResult needs {
+    lad.core.Engine, std.sys.Clock, std.sys.Stdio
+} fails { Failure } {
+    let speech = lad.vad.has_probable_speech(audio, SAMPLE_RATE, c.options.vad_mode, MIN_VOICED_MS) ?? true
+    let replay = lad.core.Engine.replay_ns(audio.len())
+    c.state.with { mut s =>
+        s.transcription_wait_ns = match replay {
+            .Some(ns) => REPLAYS_ALLOWED * ns
+            .None => c.options.limits.local_wait_per_audio_second_ns * audio.len() / SAMPLE_RATE.to_u64()
+        }
+    }
+    let result = match (live, replay) {
+        (.Whole, _) | (.Lost, .Some(_)) => finish_stream(c, audio, live, speech, replay)?
+        _ => transcribe_whole(c, audio, speech)?
+    }
+    if speech && result.metadata.get_view("truncated") is .Some(reason) {
+        let why = reason.as_str() ?? "$reason"
+        log(c, "⚠️ Transcript cut short ($why); kept the text decoded so far")
+    }
+    let metadata: Map<str, std.json.Value> = Map.new()
+    metadata.insert("backend", .Str(c.options.backend.id()))
+    if !speech { metadata.insert("silence_filtered", .Bool(true)) }
+    result.metadata.for_each { key, value => metadata.insert(key.clone(), value.clone()) }
+    lad.core.TranscriptionResult { metadata, ..result }
+}
+
+priv fn transcribe_whole(c: Controller, audio: Vec<i16>, speech: bool) -> lad.core.TranscriptionResult needs {
+    lad.core.Engine, std.sys.Stdio
+} fails { Failure } {
+    end_stream(c)
+    if !speech { return lad.core.TranscriptionResult { text: "" } }
+    count_attempt(c)
+    log(c, "🤖 Generating...")
+    let result = lad.core.Engine.transcribe(audio, SAMPLE_RATE) catch { e => fail failure(e) }
+    require_text(c, result.text) catch { e => fail failure(e) }
+    result
+}
+
+/// Audio that passed the speech check must give text: a blank result reported as success would lose
+/// the dictation unnoticed.
+priv fn require_text(c: Controller, text: str) fails { lad.core.AppError } {
+    if text.trim().is_empty() {
+        fail lad.core.AppError {
+            code: .ModelTranscribeFailed
+            message: "${c.options.backend.label()} returned no text"
+            no_text: .Some(.EmptyResult)
+        }
+    }
+}
+
+/// Takes the text of the live stream. With an engine that can replay, a lost stream or a failure that
+/// may pass gives the whole recording to a new one, until the deadline.
+priv fn finish_stream(c: Controller, audio: Vec<i16>, live: Live, speech: bool, replay: Option<u64>) -> lad.core.TranscriptionResult needs {
+    lad.core.Engine, std.sys.Clock, std.sys.Stdio
+} fails { Failure } {
+    let limits = c.options.limits
+    let until: Option<u64> = match replay {
+        .Some(ns) => .Some(std.sys.Clock.now() + limits.finalize_ns + REPLAYS_ALLOWED * ns)
+        .None => .None
+    }
+    let replaying = false
+    if speech && replay.is_some() && (live is .Lost || lad.core.Engine.stream_lost()) {
+        // The live stream has only part of the audio, so its text would be partial.
+        count_attempt(c)
+        replace_stream(c)?
+        replaying = true
+    }
+    let retries: u64 = 0
+    while true {
+        let answer = try finish_once(c, audio, speech, replaying, until)
+        let problem = match move answer {
+            .Ok(result) => return result
+            .Err(e) => e
+        }
+        let .Some(deadline) = until else { fail failure(problem.error) }
+        if is_shutting_down(c) || std.sys.Clock.now() >= deadline { fail too_late(c, problem.error) }
+        let left = deadline.saturating_sub(std.sys.Clock.now())
+        if !problem.retry || retries >= limits.retry_delays_ns.len() || left < (replay ?? 0) + limits.replay_margin_ns {
+            fail failure(problem.error)
+        }
+        let delay = limits.retry_delays_ns[retries]
+        retries += 1
+        log(c, "${problem.error.message}; retrying transcription ($retries/${limits.retry_delays_ns.len()})")
+        end_stream(c)
+        if wait_until(c, std.num.min(delay, left), .ShutDown) || std.sys.Clock.now() >= deadline {
+            fail too_late(c, problem.error)
+        }
+        replace_stream(c)?
+        replaying = true
+    }
+    fail Failure { message: "unreachable" }
+}
+
+priv fn replace_stream(c: Controller) needs { lad.core.Engine } fails { Failure } {
+    end_stream(c)
+    let _ = start_stream(c) catch { e => fail failure(e) }
+}
+
+priv fn finish_once(c: Controller, audio: Vec<i16>, speech: bool, replaying: bool, until: Option<u64>) -> lad.core.TranscriptionResult needs {
+    lad.core.Engine, std.sys.Stdio
+} fails { lad.core.StreamError } {
+    if speech { count_attempt(c) }
+    lad.core.Engine.wait_ready(until)?
+    if replaying { lad.core.Engine.send_audio(audio)? }
+    if !speech {
+        end_stream(c)
+        return lad.core.TranscriptionResult { text: "" }
+    }
+    log(c, "🤖 Generating...")
+    let answer = try lad.core.Engine.finish_stream(until)
+    for line in lad.core.Engine.stream_log() { log(c, "${c.options.backend.label()} result: $line") }
+    let result = answer?
+    require_text(c, result.text) catch { e => fail lad.core.StreamError { error: e, retry: true } }
+    result
+}
+
+priv fn too_late(c: Controller, cause: lad.core.AppError) -> Failure {
+    if cause.no_text.is_some() { return failure(cause) }
+    failure(lad.core.AppError {
+        code: .ModelTranscribeFailed
+        message: "${c.options.backend.label()} did not return the text in time. Record again, or switch the model."
+    })
+}
+
+/// Copies and pastes the text, then files the recording and stores the result.
+priv fn deliver(c: Controller, move result: lad.core.TranscriptionResult, mut outcome: Outcome) needs {
+    Desktop, std.sys.Clock, std.sys.Stdio
+} {
+    let (abandoned, shutdown) = c.state.with { mut s =>
+        s.delivering = !s.abandoned
+        (s.abandoned, s.shutdown)
+    }
+    if abandoned {
+        if !shutdown { log(c, "Dropped a transcript that finished after the stop timed out") }
+        return
+    }
+    if copy(c, result.text) && Desktop.paste() {
+        c.state.with { mut s => s.paste_dispatched_at = .Some(seconds(std.sys.Clock.wall())) }
+    }
+    let metadata = result.metadata.clone()
+    if metadata.contains("truncated") { metadata.insert("warning", .Str(CUT_SHORT)) }
+    let warning: Option<str> = match metadata.get_view("warning") {
+        .Some(value) => .Some(value.as_str() ?? "$value")
+        .None => .None
+    }
+    outcome = if metadata.contains("silence_filtered") {
+        Outcome { name: "silence_filtered", group: .None }
+    } else if warning.is_some() {
+        Outcome { name: "incomplete_text" }
+    } else {
+        Outcome { name: "text", group: .Some(.Delivered) }
+    }
+    close_recording(c, outcome.name.clone(), outcome.group)
+    // Clients show the warning with the text.
+    if warning is .Some(text) {
+        metadata.insert("warning", .Str(with_notice(c, text)))
+    } else if outcome.group.is_some() && !recording_saved(c) && recording_notice(c) is .Some(notice) {
+        metadata.insert("warning", .Str(notice))
+    }
+    let delivered = lad.core.TranscriptionResult { metadata, ..result }
+    c.state.with { mut s => complete(c, mut s, delivered) }
+}
+
+priv fn copy(c: Controller, text: str) -> bool needs { Desktop, std.sys.Clock, std.sys.Stdio } {
+    if !c.options.clipboard || text.trim().is_empty() { return false }
+    if (try Desktop.copy(text)) is .Err(e) {
+        log(c, "Clipboard warning: $e")
+        return false
+    }
+    c.state.with { mut s => s.clipboard_copied_at = .Some(seconds(std.sys.Clock.wall())) }
+    true
+}
+
+priv fn run_e2e(c: Controller, e2e: E2e) needs { std.sys.Clock, std.sys.Stdio } {
+    if wait_until(c, e2e.start_delay_ms * MS, .StopRequested) || !recording_started(c) {
+        c.state.with { mut s => cancelled_before_recording(c, mut s) }
+        return
+    }
+    while !wait_until(c, std.u64.MAX, .StopRequested) {}
+    if is_shutting_down(c) || !enter(c, .Transcribing) { return }
+    log(c, "🤖 Generating...")
+    if wait_until(c, e2e.stop_delay_ms * MS, .ShutDown) { return }
+    c.state.with { mut s =>
+        // Tests of the apps around the bridge expect it, though nothing is copied.
+        if c.options.clipboard && !s.abandoned { s.clipboard_copied_at = .Some(seconds(std.sys.Clock.wall())) }
+        let metadata: Map<str, std.json.Value> = Map.new()
+        metadata.insert("e2e_mode", .Bool(true))
+        complete(c, mut s, lad.core.TranscriptionResult { text: e2e.transcript.clone(), device: .Some("e2e"), metadata })
+    }
+}
+
+/// Enters a state, unless the session is abandoned.
+priv fn enter(c: Controller, state: Phase) -> bool {
+    c.state.with { mut s =>
+        if s.abandoned { return false }
+        s.state = state
+        announce(c, mut s)
+        true
+    }
+}
+
+/// The first audio is there. False when the stop press came first: whichever wins under the lock
+/// decides whether the recording may be delivered.
+priv fn recording_started(c: Controller) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let started = c.state.with { mut s =>
+        if s.stop_requested || s.abandoned { return false }
+        let _ = add_diagnostic(mut s, RECORDING_STARTED)
+        s.state = .Recording
+        s.recording_started_at = .Some(seconds(std.sys.Clock.wall()))
+        announce(c, mut s)
+        true
+    }
+    if started { print_line(RECORDING_STARTED) }
+    started
+}

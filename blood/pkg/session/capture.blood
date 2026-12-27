@@ -1,0 +1,76 @@
+// One recording from the microphone: when it starts, what belongs to it and when it ends.
+namespace lad.session
+
+/// What the user asked of a running recording.
+@derive(Copy)
+pub enum Press {
+    None
+    /// End it, but keep the rest of a word that is being spoken. With a `VoiceStop` it ends at once.
+    Finish
+    /// End it at once.
+    Now
+}
+
+/// Ends a recording by itself, once enough speech is followed by enough silence.
+pub struct VoiceStop {
+    priv detector: lad.vad.Detector
+    priv auto_stop: lad.vad.AutoStop
+}
+
+/// For one recording. Negative times count as 0.
+pub fn VoiceStop.new(vad_mode: i64, min_speech_ms: i64, max_silence_ms: i64) -> VoiceStop fails { lad.vad.Error } {
+    VoiceStop {
+        detector: lad.vad.Detector.new(vad_mode, SAMPLE_RATE)?
+        auto_stop: lad.vad.AutoStop.new(std.num.max(min_speech_ms, 0).to_u64(), std.num.max(max_silence_ms, 0).to_u64())
+    }
+}
+
+/// Records into `audio`, which starts empty, until a press or `voice_stop` ends the recording or the
+/// microphone does. When it fails, `audio` holds what came before.
+///
+/// It asks for `press` before each read of 10 ms, or 30 ms with a `voice_stop`, and gives each new
+/// piece to `heard`. When `heard` returns false, the recording ends and `audio` is emptied. A read
+/// waits for as long as the microphone gives nothing: `Microphone.stop` from another task ends it.
+pub fn capture(
+    device: Option<lad.core.InputDevice>,
+    move voice_stop: Option<VoiceStop>,
+    mut audio: Vec<i16>,
+    press: () -> Press,
+    heard: ([i16]) -> bool,
+) needs { Microphone, std.sys.Clock } fails { lad.mic.Error } {
+    Microphone.start(device, SAMPLE_RATE)?
+    defer Microphone.close()
+
+    let frame = if voice_stop.is_some() { lad.vad.FRAME_SAMPLES } else { FRAME_SAMPLES }
+    let tail = Option<CaptureTail>.None
+    while true {
+        match press() {
+            .None => {}
+            .Now => return
+            .Finish => {
+                if voice_stop.is_some() { return }
+                let now = std.sys.Clock.now()
+                let current = tail ?? new_tail(now, audio.len())
+                if tail_is_over(mut current, now, audio) { return }
+                tail = .Some(current)
+            }
+        }
+        // The microphone writes straight into the recording.
+        let start = audio.len()
+        for _ in 0..frame { audio.push(0) }
+        let read = try Microphone.read(mut audio.items.slice_mut(start, start + frame))
+        let count = match read { .Ok(n) => n, .Err(_) => 0 }
+        audio.truncate(start + count)
+        if read? == 0 { return }
+        if !heard(audio.view_of()[start..]) {
+            audio.clear()
+            return
+        }
+        if count < frame { return }
+        if voice_stop is .Some(v) {
+            let current = v
+            if current.auto_stop.push(current.detector.is_speech(audio.view_of()[start..])) { return }
+            voice_stop = .Some(current)
+        }
+    }
+}

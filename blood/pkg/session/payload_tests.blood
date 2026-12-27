@@ -1,0 +1,115 @@
+// The JSON of the payloads against the real Python controller. The clients read it.
+namespace lad.session
+
+/// Where `actual` differs from `expected`; empty when it doesn't. `T` stands for any time.
+priv fn difference(expected: std.json.Value, actual: std.json.Value, directory: str) -> str {
+    match (expected, actual) {
+        (.Object { keys, values }, .Object { keys: actual_keys, .. }) => {
+            for i in 0..actual_keys.len() {
+                if expected.get_view(actual_keys[i]).is_none() { return "/${actual_keys[i]} is extra" }
+            }
+            for i in 0..keys.len() {
+                let .Some(value) = actual.get_view(keys[i]) else { return "/${keys[i]} is missing" }
+                let inner = difference(values[i], value, directory)
+                if !inner.is_empty() { return "/${keys[i]}$inner" }
+            }
+            ""
+        }
+        (.List { items }, .List { items: actual_items }) => {
+            if items.len() != actual_items.len() { return ": $actual, not $expected" }
+            for i in 0..items.len() {
+                let inner = difference(items[i], actual_items[i], directory)
+                if !inner.is_empty() { return "/$i$inner" }
+            }
+            ""
+        }
+        (.Str(wanted), .Str(text)) => if masked(text, directory) == wanted { "" } else { ": $text, not $wanted" }
+        (.Str(wanted), .Number(_)) if wanted == "T" => ""
+        _ => if expected == actual { "" } else { ": $actual, not $expected" }
+    }
+}
+
+/// `text` with the parts masked that change with each run.
+priv fn masked(text: str, directory: str) -> str {
+    if text.starts_with("tx-") { return "tx-T" }
+    let out = text.replace(directory, "DIR")
+    if (try out.find("time=")) is .Ok(at) { out = "${out[..at]}time=T${out[out.find_from(" ", at) ?? out.len()..]}" }
+    if (try out.find("/dictation-")) is .Ok(at) { out = "${out[..at]}/FILE${out[(out.find_from(".wav", at) ?? out.len()) + 4..]}" }
+    out
+}
+
+/// Runs the script of the Python program and compares each payload.
+priv fn differences(c: Controller, python: [str]) -> Vec<str> needs {
+    lad.core.Engine, Microphone, MicControl, std.sys.Clock, std.sys.Stdio
+} {
+    let given: Vec<str> = [std.json.encode(c.health_payload())]
+    MicControl.change({ mut s => s.mute = true })
+    MicControl.hear(speech(3))
+    if (try c.start()).ok() is .Some(started) { given.push(std.json.encode(started)) }
+    assert await_state(c, .Recording)
+    assert eventually() { c.options.e2e.is_some() || MicControl.look().delivered.len() == 3 * TENTH }
+    given.push(std.json.encode(c.session_payload()))
+    if (try c.stop()).ok() is .Some(stopped) { given.push(std.json.encode(stopped)) }
+    c.shutdown()
+    given.push(std.json.encode(c.health_payload()))
+    let found: Vec<str> = []
+    assert given.len() == python.len()
+    for i in 0..python.len() {
+        let expected = std.json.Value.parse(python[i]) ?? .Null
+        assert !expected.is_null()
+        let inner = difference(expected, std.json.Value.parse(given[i]) ?? .Null, c.options.recordings_dir)
+        if !inner.is_empty() { found.push("$i$inner") }
+    }
+    found
+}
+
+test "the payloads of a delivered dictation equal Python's" {
+    provide { Machine } {
+        with_controller(test_options(.Tstt)) { c => assert differences(c, PYTHON_BATCH) == [] }?
+    }
+}
+
+test "the payloads of a text that was cut off equal Python's" {
+    provide { Machine } {
+        EngineControl.setup({ mut s =>
+            let metadata: Map<str, std.json.Value> = Map.new()
+            metadata.insert("truncated", .Str("token limit"))
+            s.answers = [.Result(lad.core.TranscriptionResult { text: "the start", device: .Some("dgpu"), metadata })]
+        })
+        with_controller(test_options(.Cohere)) { c => assert differences(c, PYTHON_CUT_SHORT) == [] }?
+    }
+}
+
+test "the payloads of a failed transcription equal Python's" {
+    provide { Machine } {
+        EngineControl.setup({ mut s => s.answers = [.Fails(stream_error("out of memory", false))] })
+        let options = Options {
+            input_device: .Some(.Index(3)), vad_mode: 1, debug: true, cpu: true, ..test_options(.Parakeet)
+        }
+        with_controller(move options) { c => assert differences(c, PYTHON_FAILURE) == [] }?
+    }
+}
+
+test "the payloads of a streamed text with a warning equal Python's" {
+    provide { Machine } {
+        EngineControl.setup({ mut s =>
+            s.streams = true
+            s.replay_ns = .Some(1)
+            s.log = ["paste:5"]
+            let metadata: Map<str, std.json.Value> = Map.new()
+            metadata.insert("warning", .Str("Willow sent a part that could not be read, so text may be missing."))
+            s.answers = [.Result(lad.core.TranscriptionResult { text: "héllo \"you\"", device: .Some("cloud"), metadata })]
+        })
+        let options = Options { input_device: .Some(.Name("Desk mic")), clipboard: false, ..test_options(.Willow) }
+        with_controller(move options) { c => assert differences(c, PYTHON_STREAM) == [] }?
+    }
+}
+
+test "the payloads of the E2E mode equal Python's" {
+    provide { Machine } {
+        let options = Options { e2e: .Some(E2e {}), ..test_options(.Whisper) }
+        with_controller(move options) { c => assert differences(c, PYTHON_E2E) == [] }?
+        assert MicControl.look().recordings == 0
+        assert EngineControl.look().loads == 0
+    }
+}

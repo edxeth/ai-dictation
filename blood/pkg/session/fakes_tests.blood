@@ -1,0 +1,434 @@
+// A microphone, an engine and a desktop that tests steer, and a controller that runs on them.
+namespace lad.session
+
+const TENTH: u64 = 1600
+const PATIENCE_NS: u64 = 10 * SECOND
+
+/// `tenths` times 0.1 s of a 200 Hz square wave at half of full scale (-6 dBFS). The voice detection
+/// takes it for speech.
+priv fn speech(tenths: u64) -> Vec<i16> { [if (i / 40) % 2 == 0 { 0x4000 } else { -0x4000 } for i in 0..tenths * TENTH] }
+
+priv fn silence(tenths: u64) -> Vec<i16> { Vec.filled(tenths * TENTH, 0) }
+
+struct MicScript {
+    /// What the microphone hears next. When that is used up it hears silence.
+    priv coming: Vec<i16>
+    /// Heard at the start of each recording, before `coming`.
+    priv greeting: Vec<i16>
+    /// All that `read` returned in each closed recording.
+    priv takes: Vec<Vec<i16>>
+    /// The same for the current recording.
+    priv delivered: Vec<i16>
+    priv open: bool
+    priv stopped: bool
+    /// No audio after `coming`, as from a device that hangs or still opens.
+    priv mute: bool
+    /// Does not notice `stop`.
+    priv deaf: bool
+    /// Fails `start` or, once `coming` is used up, `read`.
+    priv start_error: Option<lad.mic.Error>
+    priv read_error: Option<lad.mic.Error>
+    priv recordings: u64
+}
+
+shareable service MicControl {
+    fn change(f: fn(mut MicScript));
+    fn hear(samples: [i16]);
+    fn look() -> MicScript;
+}
+
+layer FakeMic: Microphone, MicControl needs { std.sys.Clock } {
+    let script: std.sync.Mutex<MicScript> = new_mic_script()
+    let news: std.sync.Semaphore = std.sync.Semaphore.new(0)
+
+    fn start(device: Option<lad.core.InputDevice>, sample_rate: u32) fails { lad.mic.Error } {
+        script.with { mut s =>
+            if s.start_error is .Some(e) { fail e.clone() }
+            s.open = true
+            s.stopped = false
+            s.recordings += 1
+            s.delivered.clear()
+            if !s.greeting.is_empty() { s.coming = s.greeting.clone() }
+        }
+    }
+    fn read(mut frame: [i16]) -> u64 fails { lad.mic.Error } {
+        while true {
+            let step = script.with { mut s => next_audio(mut s, frame.len()) }
+            match step {
+                .Audio(samples) => {
+                    for i in 0..samples.len() { frame[i] = samples[i] }
+                    // Ten times as fast as a real microphone, but never without a pause.
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    return samples.len()
+                }
+                .Failed(e) => fail e
+                .Nothing => { let _ = news.acquire_timeout(1, std.time.millis(50)) }
+            }
+        }
+        0
+    }
+    fn stop() {
+        script.with { mut s => s.stopped = true }
+        news.release(1)
+    }
+    fn close() {
+        script.with { mut s =>
+            if s.open { s.takes.push(s.delivered.clone()) }
+            s.open = false
+        }
+    }
+    fn change(f: fn(mut MicScript)) {
+        script.with { mut s => f(mut s) }
+        news.release(1)
+    }
+    fn hear(samples: [i16]) {
+        script.with { mut s => for x in samples { s.coming.push(x) } }
+        news.release(1)
+    }
+    fn look() -> MicScript { script.with { mut s => s.clone() } }
+}
+
+enum MicStep {
+    Audio(Vec<i16>)
+    Failed(lad.mic.Error)
+    Nothing
+}
+
+priv fn new_mic_script() -> std.sync.Mutex<MicScript> {
+    std.sync.Mutex.new(MicScript {
+        coming: [], greeting: [], takes: [], delivered: [], open: false, stopped: false, mute: false, deaf: false, start_error: .None, read_error: .None, recordings: 0,
+    })
+}
+
+priv fn next_audio(mut s: MicScript, want: u64) -> MicStep {
+    if s.stopped && !s.deaf { return .Audio([]) }
+    if s.mute && s.coming.is_empty() { return .Nothing }
+    let samples: Vec<i16> = []
+    if s.coming.is_empty() {
+        if s.read_error is .Some(e) { return .Failed(e.clone()) }
+        samples = Vec.filled(want, 0)
+    } else {
+        let count = std.num.min(want, s.coming.len())
+        samples = s.coming.slice(0, count)
+        s.coming.drop_front(count)
+        while samples.len() < want { samples.push(0) }
+    }
+    s.delivered.append_copy(samples)
+    .Audio(samples)
+}
+
+/// What the engine does with a recording.
+enum Answer {
+    Text(str)
+    Result(lad.core.TranscriptionResult)
+    Fails(lad.core.StreamError)
+    /// The stream never gets ready, for this reason.
+    NotReady(lad.core.StreamError)
+    /// Waits for `EngineControl.release`, then gives this text. A cancelled stream or its time limit
+    /// ends the wait of a stream.
+    Held(str)
+    /// Like `Held`, but nothing but the release ends it, as with an inference in this process.
+    Stuck(str)
+}
+
+struct EngineScript {
+    priv load_error: Option<lad.core.AppError>
+    /// `load` waits for `release`.
+    priv load_held: bool
+    priv warm_up_held: bool
+    priv streams: bool
+    priv replay_ns: Option<u64>
+    /// One for each transcription or stream; the last one repeats.
+    priv answers: Vec<Answer>
+    /// The first stream ends by itself after this many samples.
+    priv lost_after: Option<u64>
+    /// Then it refuses audio instead of telling that it ended.
+    priv refuses: bool
+
+    /// What `stream_log` gives.
+    priv log: Vec<str>
+
+    priv loads: u64
+    priv warm_ups: u64
+    priv aborted: bool
+    /// The audio of each stream and each `transcribe`.
+    priv heard: Vec<Vec<i16>>
+    priv open: bool
+    priv cancelled: bool
+    priv cancels: u64
+    /// Calls that wait for `release`.
+    priv holding: u64
+}
+
+shareable service EngineControl {
+    fn setup(f: fn(mut EngineScript));
+    fn plan(answers: Vec<Answer>, streams: bool, replay_ns: Option<u64>);
+    fn release();
+    fn look() -> EngineScript;
+}
+
+layer FakeEngine: lad.core.Engine, EngineControl needs { std.sys.Clock } {
+    let script: std.sync.Mutex<EngineScript> = new_engine_script()
+    let gate: std.sync.Semaphore = std.sync.Semaphore.new(0)
+
+    fn load() fails { lad.core.AppError } {
+        let held = script.with { mut s =>
+            s.loads += 1
+            s.load_held
+        }
+        if held { hold(script, gate) }
+        script.with { mut s => if s.load_error is .Some(e) { fail e.clone() } }
+    }
+    fn warm_up() fails { lad.core.AppError } {
+        let held = script.with { mut s =>
+            s.warm_ups += 1
+            s.warm_up_held
+        }
+        if held { hold(script, gate) }
+    }
+    fn transcribe(samples: [i16], sample_rate: u32) -> lad.core.TranscriptionResult fails { lad.core.AppError } {
+        let answer = script.with { mut s =>
+            s.heard.push([x for x in samples])
+            answer_for(s, s.heard.len() - 1)
+        }
+        match answer {
+            .Text(text) => lad.core.TranscriptionResult { text, device: .Some("cpu") }
+            .Result(result) => result
+            .Fails(e) | .NotReady(e) => fail e.error
+            .Held(text) | .Stuck(text) => {
+                hold(script, gate)
+                lad.core.TranscriptionResult { text, device: .Some("cpu") }
+            }
+        }
+    }
+    fn start_stream() -> bool fails { lad.core.AppError } {
+        script.with { mut s =>
+            if s.streams {
+                assert !s.open
+                s.open = true
+                s.cancelled = false
+                s.heard.push([])
+            }
+            s.streams
+        }
+    }
+    fn send_audio(samples: [i16]) fails { lad.core.StreamError } {
+        script.with { mut s =>
+            assert s.open
+            let current = s.heard.len() - 1
+            if is_lost(s) {
+                if s.refuses { fail stream_error("Timed out queueing audio", true) }
+                return
+            }
+            for x in samples { s.heard[current].push(x) }
+        }
+    }
+    fn stream_lost() -> bool { script.with { mut s => is_lost(s) && !s.refuses } }
+    fn wait_ready(until: Option<u64>) fails { lad.core.StreamError } {
+        if script.with({ mut s => answer_for(s, s.heard.len() - 1) }) is .NotReady(e) { fail e.clone() }
+    }
+    fn finish_stream(until: Option<u64>) -> lad.core.TranscriptionResult fails { lad.core.StreamError } {
+        match script.with({ mut s => answer_for(s, s.heard.len() - 1) }) {
+            .Text(text) => lad.core.TranscriptionResult { text, device: .Some("cuda") }
+            .Result(result) => result
+            .Fails(e) | .NotReady(e) => fail e
+            .Stuck(text) => {
+                hold(script, gate)
+                lad.core.TranscriptionResult { text, device: .Some("cuda") }
+            }
+            .Held(text) => {
+                script.with { mut s => s.holding += 1 }
+                while !gate.acquire_timeout(1, std.time.millis(5)) {
+                    if script.with({ mut s => s.cancelled }) { fail stream_error("cancelled", true) }
+                    if until is .Some(limit) && std.sys.Clock.now() >= limit { fail stream_error("Timed out waiting", true) }
+                }
+                lad.core.TranscriptionResult { text, device: .Some("cuda") }
+            }
+        }
+    }
+    fn cancel_stream() {
+        script.with { mut s =>
+            s.cancelled = true
+            s.cancels += 1
+        }
+    }
+    fn end_stream() {
+        script.with { mut s =>
+            assert s.open
+            s.open = false
+        }
+    }
+    fn replay_ns(samples: u64) -> Option<u64> { script.with { mut s => s.replay_ns } }
+    fn stream_log() -> Vec<str> { script.with { mut s => s.log.clone() } }
+    fn abort() { script.with { mut s => s.aborted = true } }
+
+    fn plan(answers: Vec<Answer>, streams: bool, replay_ns: Option<u64>) {
+        script.with { mut s =>
+            s.answers = answers.clone()
+            s.streams = streams
+            s.replay_ns = replay_ns
+        }
+    }
+    fn setup(f: fn(mut EngineScript)) { script.with { mut s => f(mut s) } }
+    fn release() { gate.release(1) }
+    fn look() -> EngineScript { script.with { mut s => s.clone() } }
+}
+
+priv fn new_engine_script() -> std.sync.Mutex<EngineScript> {
+    std.sync.Mutex.new(EngineScript {
+        load_error: .None, load_held: false, warm_up_held: false, streams: false, replay_ns: .None,
+        answers: [.Text("fake transcript")], lost_after: .None, refuses: false, log: [],
+        loads: 0, warm_ups: 0, aborted: false, heard: [], open: false, cancelled: false, cancels: 0, holding: 0,
+    })
+}
+
+priv fn hold(script: std.sync.Mutex<EngineScript>, gate: std.sync.Semaphore) {
+    script.with { mut s => s.holding += 1 }
+    gate.acquire(1)
+}
+
+priv fn answer_for(s: EngineScript, index: u64) -> Answer { s.answers[std.num.min(index, s.answers.len() - 1)].clone() }
+
+/// Only the first stream can be lost.
+priv fn is_lost(s: EngineScript) -> bool {
+    if s.lost_after is .Some(limit) { s.heard.len() == 1 && s.heard[0].len() >= limit } else { false }
+}
+
+priv fn app_error(message: str) -> lad.core.AppError {
+    lad.core.AppError { code: .ModelTranscribeFailed, message: message.clone() }
+}
+
+priv fn stream_error(message: str, retry: bool) -> lad.core.StreamError {
+    lad.core.StreamError { error: app_error(message), retry }
+}
+
+struct Screen {
+    priv clipboard: str
+    /// The clipboard at each paste.
+    priv pastes: Vec<str>
+    priv copy_fails: bool
+    priv status_changes: u64
+}
+
+shareable service DesktopControl {
+    fn break_clipboard();
+    fn look() -> Screen;
+}
+
+layer FakeDesktop: Desktop, DesktopControl {
+    let screen: std.sync.Mutex<Screen> = new_screen()
+
+    fn copy(text: str) fails { lad.output.ClipboardError } {
+        screen.with { mut s =>
+            if s.copy_fails { fail lad.output.ClipboardError { message: "clipboard backend unavailable" } }
+            s.clipboard = text.clone()
+        }
+    }
+    fn paste() -> bool {
+        screen.with { mut s => s.pastes.push(s.clipboard.clone()) }
+        true
+    }
+    fn status_changed() { screen.with { mut s => s.status_changes += 1 } }
+    fn break_clipboard() { screen.with { mut s => s.copy_fails = true } }
+    fn look() -> Screen { screen.with { mut s => s.clone() } }
+}
+
+priv fn new_screen() -> std.sync.Mutex<Screen> {
+    std.sync.Mutex.new(Screen { clipboard: "copied before", pastes: [], copy_fails: false, status_changes: 0 })
+}
+
+/// Everything around a controller, all fake but the disk, the clock and the threads.
+bundle Machine = { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, FakeMic, FakeEngine, FakeDesktop }
+
+/// Short waits before retries, so that tests stay fast.
+priv fn test_limits() -> Limits { Limits { retry_delays_ns: [0, 0], ..Limits {} } }
+
+priv fn test_options(backend: lad.core.Backend) -> Options {
+    Options { backend, recordings_dir: "", diagnostics_dir: "", limits: test_limits() }
+}
+
+/// Runs `body` with a controller whose folders are in a temporary one, and shuts it down.
+@inline
+priv fn with_controller(move options: Options, body: (Controller) -> ()) needs {
+    lad.core.Engine, Microphone, Desktop, std.sys.Threads, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("lad-session")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    options.recordings_dir = temp.join("recordings")?
+    options.diagnostics_dir = temp.join("diagnostics")?
+    provide { std.sys.Stdio.Null } {
+        let c = Controller.new(move options)
+        scope {
+            let running = fork { c.run() }
+            body(c)
+            c.shutdown()
+            std.tasks.Task.join_ok(move running)
+        }
+        c.release()
+    }
+}
+
+/// Waits until the session has the given state.
+priv fn await_state(c: Controller, state: Phase) -> bool needs { std.sys.Clock } {
+    eventually() { c.session_payload().state == state }
+}
+
+/// Waits until the worker is done with the session.
+priv fn await_end(c: Controller) -> bool needs { std.sys.Clock } {
+    wait_until(c, PATIENCE_NS, .SessionOver(c.state.with { mut s => s.session }))
+}
+
+/// Waits until `ready` holds for the fakes.
+priv fn eventually(ready: () -> bool) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + PATIENCE_NS
+    while !ready() {
+        if std.sys.Clock.now() > deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}
+
+/// Starts a session, and returns when the microphone delivered `audio`.
+priv fn record_speech(c: Controller, audio: [i16]) -> bool needs { MicControl, std.sys.Clock } {
+    MicControl.hear(audio)
+    if (try c.start()).is_err() { return false }
+    await_state(c, .Recording) && eventually() { MicControl.look().coming.is_empty() }
+}
+
+/// A whole session with 0.3 s of speech, and the state that the stop returns.
+priv fn dictate_speech(c: Controller) -> Payload needs {
+    lad.core.Engine, Microphone, MicControl, std.sys.Clock, std.sys.Stdio
+} {
+    assert record_speech(c, speech(3))
+    c.stop() ?? c.session_payload()
+}
+
+/// The recordings in a group, sorted by name.
+priv fn kept(c: Controller, group: str) -> Vec<str> needs { std.sys.Fs } {
+    let folder = std.path.join(c.options.recordings_dir, group)
+    [std.path.join(folder, entry.name) for entry in std.sys.Fs.list(folder) ?? [] if entry.kind is .File]
+}
+
+/// Every recording, in all groups.
+priv fn all_kept(c: Controller) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for group in ["", "blank", "delivered"] { all.append_move(kept(c, group)) }
+    all
+}
+
+priv fn samples_of(path: str) -> Vec<i16> needs { std.sys.Fs } {
+    if (try lad.recordings.read(path)).ok() is .Some(audio) { audio.samples.clone() } else { [] }
+}
+
+priv fn metadata_of(p: Payload, key: str) -> Option<str> {
+    let .Some(transcript) = p.last_transcript else { return .None }
+    let .Some(metadata) = transcript.get_view("metadata") else { return .None }
+    let .Some(value) = metadata.get_view(key) else { return .None }
+    .Some(value.as_str() ?? "$value")
+}
+
+priv fn text_of(p: Payload) -> Option<str> {
+    let .Some(transcript) = p.last_transcript else { return .None }
+    let .Some(text) = transcript.get_view("transcript") else { return .None }
+    text.as_str()
+}

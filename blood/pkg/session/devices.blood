@@ -1,0 +1,133 @@
+// What a session needs from the machine: the microphone and the desktop.
+namespace lad.session
+
+/// Records from one microphone, one recording at a time.
+///
+/// One task calls `start`, `read` and `close`. `stop` comes from another one, also while `read` waits.
+pub shareable service Microphone {
+    /// Starts recording mono PCM16; `.None` is the system's default microphone.
+    fn start(device: Option<lad.core.InputDevice>, sample_rate: u32) fails { lad.mic.Error };
+    /// Blocks until `frame` is full and returns its length. A smaller number, or 0, means that the
+    /// recording has ended and that these are its last samples.
+    fn read(mut frame: [i16]) -> u64 fails { lad.mic.Error };
+    /// Ends the recording: `read` returns what was captured until now, then 0. Without a recording
+    /// it does nothing. It returns at once, because the caller holds a lock.
+    fn stop();
+    /// Ends the recording and drops what was not read.
+    fn close();
+}
+
+/// The real microphone. It stays connected to PipeWire for as long as the layer lives, so that
+/// recordings start soon.
+pub layer Microphone.Live: Microphone needs { lad.mic.Native } {
+    let mic: std.sync.Mutex<lad.mic.Mic> = open_mic()
+    defer close_mic(move mic)
+    let capture: std.sync.Mutex<Option<lad.mic.Capture>> = std.sync.Mutex.new(Option<lad.mic.Capture>.None)
+    defer close_capture(move capture)
+    let stopper: std.sync.Mutex<Option<lad.mic.Stopper>> = std.sync.Mutex.new(Option<lad.mic.Stopper>.None)
+
+    fn start(device: Option<lad.core.InputDevice>, sample_rate: u32) fails { lad.mic.Error } {
+        let source = match device {
+            .None => lad.mic.Source.Default
+            .Some(.Index(index)) => lad.mic.Source.Id(index.to_i32())
+            .Some(.Name(name)) => lad.mic.Source.Name(name.clone())
+        }
+        let started = mic.with { mut m => m.record(source, sample_rate)? }
+        let stop = started.stopper()
+        capture.with { mut current => replace_capture(mut current, .Some(move started)) }
+        stopper.with { mut current => current = .Some(stop) }
+    }
+
+    fn read(mut frame: [i16]) -> u64 fails { lad.mic.Error } {
+        // Taken out for the wait, because a lock cannot lend `frame`. Only this task uses it.
+        let running = match move capture.with({ mut current => std.mem.replace(mut current, .None) }) {
+            .Some(running) => running
+            .None => return 0
+        }
+        let result = try running.read(mut frame)
+        capture.with { mut current => replace_capture(mut current, .Some(move running)) }
+        result?
+    }
+
+    fn stop() {
+        // Not through `capture`, which a waiting `read` has locked.
+        if stopper.with({ mut current => current }) is .Some(running) { running.stop() }
+    }
+
+    fn close() {
+        capture.with { mut current => replace_capture(mut current, .None) }
+    }
+}
+
+priv fn open_mic() -> std.sync.Mutex<lad.mic.Mic> needs { lad.mic.Native } { std.sync.Mutex.new(lad.mic.Mic.open()) }
+
+priv fn close_mic(move mic: std.sync.Mutex<lad.mic.Mic>) needs { lad.mic.Native } {
+    std.sync.Mutex.into_inner(move mic).close()
+}
+
+priv fn replace_capture(mut current: Option<lad.mic.Capture>, move next: Option<lad.mic.Capture>) needs { lad.mic.Native } {
+    if move std.mem.replace(mut current, move next) is .Some(old) { old.close() }
+}
+
+priv fn close_capture(move capture: std.sync.Mutex<Option<lad.mic.Capture>>) needs { lad.mic.Native } {
+    if move std.sync.Mutex.into_inner(move capture) is .Some(old) { old.close() }
+}
+
+/// No microphone, for the E2E mode, which records nothing and leaves the audio devices alone.
+pub layer Microphone.Absent: Microphone {
+    fn start(device: Option<lad.core.InputDevice>, sample_rate: u32) fails { lad.mic.Error } {
+        fail .Unavailable("this mode has no microphone")
+    }
+    fn read(mut frame: [i16]) -> u64 { 0 }
+    fn stop() {}
+    fn close() {}
+}
+
+/// Where a transcript goes, and who hears of a new state.
+pub shareable service Desktop {
+    fn copy(text: str) fails { lad.output.ClipboardError };
+    /// Pastes the clipboard into the active window; false when nothing was pasted.
+    fn paste() -> bool;
+    /// The state of the session or the model changed. Called for each change, in a task of its own.
+    fn status_changed();
+}
+
+/// The user's desktop. `environment` is `std.sys.Env.snapshot()`. Without a `paster` it pastes nothing.
+pub layer Desktop.Live(
+    move environment: std.sys.EnvMap,
+    move paster: Option<lad.output.Paster>,
+    move status_bar: Option<StatusBar>,
+): Desktop needs { std.sys.Fs, std.sys.Process } {
+    fn copy(text: str) fails { lad.output.ClipboardError } {
+        // Tasks cannot share `std.sys.Env`, so the layer has a copy of it.
+        provide { std.sys.Env.Fixed(environment.clone()) } { lad.output.copy_to_clipboard(text)? }
+    }
+    fn paste() -> bool { if paster is .Some(p) { p.paste() } else { false } }
+    fn status_changed() { if status_bar is .Some(bar) { bar.refresh() } }
+}
+
+/// A status bar such as Waybar, which updates its dictation module at a real-time signal.
+pub struct StatusBar {
+    priv signal: str
+    priv process: str
+}
+
+/// `.None` unless `LOCAL_AI_DICTATION_WAYBAR_SIGNAL` is a number.
+pub fn StatusBar.from_env() -> Option<StatusBar> needs { std.sys.Env } {
+    let signal = (std.sys.Env.var("LOCAL_AI_DICTATION_WAYBAR_SIGNAL") ?? "").trim()
+    if signal.is_empty() { return .None }
+    for byte in std.bytes.of_str(signal) {
+        if byte < '0' || byte > '9' { return .None }
+    }
+    let process = (std.sys.Env.var("LOCAL_AI_DICTATION_WAYBAR_PROCESS") ?? "").trim()
+    if process.is_empty() { process = "waybar" }
+    .Some(StatusBar { signal, process })
+}
+
+/// Without `pkill` or the bar there is nobody to tell.
+priv fn StatusBar.refresh(b: StatusBar) needs { std.sys.Process } {
+    let command = std.sys.command("pkill")
+    std.sys.arg(mut command, "-RTMIN+${b.signal}")
+    std.sys.arg(mut command, b.process)
+    if (try std.sys.Process.run_status(command)) is .Err(_) { return }
+}

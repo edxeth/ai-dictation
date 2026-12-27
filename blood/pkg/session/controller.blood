@@ -1,0 +1,381 @@
+// The dictation session controller: what the HTTP bridge calls, and the state behind it.
+//
+// One task calls `Controller.run`, which does all the work. Requests come from any other task: they
+// change the state under its lock, hand the worker a job, or wait for it.
+namespace lad.session
+
+/// How long a cancelled session gets before `stop` abandons it.
+const CANCEL_WAIT_NS: u64 = SECOND
+/// How long `stop` waits for a delivery that has begun.
+const DELIVERY_WAIT_NS: u64 = 5 * SECOND
+/// A microphone that delivers nothing cannot end the recording itself. The slack keeps the capture's
+/// own limit first.
+const CAPTURE_END_WAIT_NS: u64 = MAX_TAIL_NS + 50 * MS
+
+/// Why a request was refused.
+@derive(Eq, Show)
+pub enum Error {
+    /// The request does not fit the current state.
+    InvalidState(str)
+    /// The session did not end in time and was abandoned. Its recording is kept.
+    TimedOut(str)
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidState(text) => text.clone()
+        .TimedOut(text) => text.clone()
+    }
+}
+
+/// Controls one dictation session at a time.
+//
+// Not `linear struct`, because tasks cannot share one. Its locks still make the compiler refuse a
+// controller that nobody releases.
+pub struct Controller {
+    priv options: Options
+    priv state: std.sync.Mutex<State>
+    priv audio: std.sync.Mutex<Audio>
+    priv jobs: std.sync.Channel<Job>
+    /// One item for each change of state, for `Desktop.status_changed`.
+    priv changes: std.sync.Channel<()>
+    /// Messages of `lad.recordings`.
+    priv reports: std.sync.Channel<str>
+}
+
+/// Does nothing until `run`.
+pub fn Controller.new(move options: Options) -> Controller needs { std.sys.Stdio } {
+    let e2e = options.e2e.is_some()
+    let c = Controller {
+        options
+        state: std.sync.Mutex.new(new_state(e2e))
+        audio: std.sync.Mutex.new(no_audio())
+        jobs: std.sync.Channel.unbounded<Job>()
+        changes: std.sync.Channel.unbounded<()>()
+        reports: std.sync.Channel.unbounded<str>()
+    }
+    if e2e { log(c, "Deterministic E2E bridge mode enabled") }
+    c
+}
+
+/// Frees the controller after `run` returned. It waits for a disk that still saves a recording.
+pub fn Controller.release(move c: Controller) {
+    let Controller { state, audio, jobs, changes, reports, .. } = move c
+    release_state(std.sync.Mutex.into_inner(move state))
+    release_audio(std.sync.Mutex.into_inner(move audio))
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move changes)
+    std.sync.Channel.release(move reports)
+}
+
+priv fn release_state(move s: State) {
+    let State { changed, .. } = move s
+    release_signal(move changed)
+}
+
+/// Loads the model, transcribes the sessions and tells the desktop about changes, until `shutdown`.
+/// An inference or a load that hangs also holds this up: after `shutdown`, `main` ends the process
+/// instead of waiting for it.
+pub fn Controller.run(c: Controller) needs {
+    lad.core.Engine, Microphone, Desktop, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} {
+    scope {
+        let telling = fork { tell_desktop(c) }
+        while (try c.jobs.recv()).ok() is .Some(job) {
+            match job {
+                .WarmUp => warm_up(c)
+                .Session => run_session(c)
+            }
+        }
+        c.changes.close()
+        std.tasks.Task.join_ok(move telling)
+    }
+}
+
+priv fn tell_desktop(c: Controller) needs { Desktop } {
+    while (try c.changes.recv()).ok().is_some() { Desktop.status_changed() }
+}
+
+/// Has the worker load the model and run it once. Does nothing when it is loaded or loading.
+pub fn Controller.start_model_warmup(c: Controller) {
+    c.state.with { mut s =>
+        if s.model_loaded || s.model_loading { return }
+        s.model_loading = true
+        s.last_error = .None
+        s.last_error_code = .None
+        announce(c, mut s)
+        let _ = c.jobs.try_send(.WarmUp)
+    }
+}
+
+/// Starts a session. The state is "recording" once the microphone delivers audio.
+pub fn Controller.start(c: Controller) -> Payload needs { std.sys.Clock } fails { Error } {
+    c.state.with { mut s =>
+        if is_active(s.state) { fail .InvalidState("Cannot start while session is ${s.state.id()}") }
+        if s.model_loading { fail .InvalidState("Model is still loading or warming") }
+        if s.running { fail .InvalidState("Cannot start while the previous session is still winding down") }
+        if s.shutdown { fail .InvalidState("Cannot start while the bridge shuts down") }
+        s.session += 1
+        s.running = true
+        s.stop_requested = false
+        s.captured = false
+        s.abandoned = false
+        s.delivering = false
+        s.error_unseen = false
+        s.state = .Starting
+        s.started_at = .Some(seconds(std.sys.Clock.wall()))
+        s.recording_started_at = .None
+        s.clipboard_copied_at = .None
+        s.paste_dispatched_at = .None
+        s.last_error = .None
+        s.last_error_code = .None
+        announce(c, mut s)
+        let _ = c.jobs.try_send(.Session)
+        session_payload(c.options, s)
+    }
+}
+
+enum Stop {
+    /// The answer needs no wait.
+    Answered(Payload)
+    /// The worker ends this session.
+    Asked(u64)
+}
+
+/// Stops the recording and waits for the text. A session that failed before is reported instead.
+pub fn Controller.stop(c: Controller) -> Payload needs {
+    lad.core.Engine, Microphone, std.sys.Clock, std.sys.Stdio
+} fails { Error } {
+    let step = c.state.with { mut s => ask_to_stop(c, mut s)? }
+    let session = match move step {
+        .Answered(payload) => return payload
+        .Asked(session) => session
+    }
+    let limits = c.options.limits
+    let deadline = std.sys.Clock.now() + limits.stop_wait_ns
+    let capture_limit = std.num.min(limits.stop_wait_ns, CAPTURE_END_WAIT_NS)
+    if !wait_until(c, capture_limit, .CaptureOver(session)) {
+        c.state.with { mut s => if !s.captured && !is_over(s, session) { Microphone.stop() } }
+    }
+    let ended = wait_until(c, deadline.saturating_sub(std.sys.Clock.now()), .SessionOver(session))
+    if !ended {
+        let more = c.state.with { mut s => s.transcription_wait_ns }
+        ended = wait_until(c, more, .SessionOver(session))
+    }
+    if !ended {
+        c.state.with { mut s => if s.streaming && !is_over(s, session) { lad.core.Engine.cancel_stream() } }
+        ended = wait_until(c, CANCEL_WAIT_NS, .SessionOver(session))
+    }
+    if !ended {
+        let abandoned = c.state.with { mut s =>
+            if is_over(s, session) || s.delivering {
+                false
+            } else {
+                s.abandoned = true
+                true
+            }
+        }
+        if abandoned {
+            close_recording(c, "stop_timeout", .Some(.Unresolved))
+            let message = with_notice(c, "Timed out waiting for session to stop")
+            c.state.with { mut s =>
+                s.state = .Error
+                s.last_error = .Some(message.clone())
+                s.last_error_code = .None
+                announce(c, mut s)
+            }
+            fail .TimedOut(message)
+        }
+        let _ = wait_until(c, DELIVERY_WAIT_NS, .SessionOver(session))
+    }
+    c.session_payload()
+}
+
+/// Decides under the lock what a stop press means.
+priv fn ask_to_stop(c: Controller, mut s: State) -> Stop needs {
+    lad.core.Engine, Microphone, std.sys.Clock
+} fails { Error } {
+    if s.error_unseen {
+        s.error_unseen = false
+        return .Answered(session_payload(c.options, s))
+    }
+    if !(s.state is .Starting | .Recording) {
+        fail .InvalidState("Cannot stop while session is ${s.state.id()}")
+    }
+    s.stop_requested = true
+    wake(mut s)
+    if s.state == Phase.Starting {
+        if !s.model_loaded {
+            // The load goes on without a session that waits for it.
+            cancelled_before_recording(c, mut s)
+            return .Answered(session_payload(c.options, s))
+        }
+        // Audio that comes now is not delivered, so nothing has to finish.
+        if s.streaming { lad.core.Engine.cancel_stream() }
+        Microphone.stop()
+    }
+    .Asked(s.session)
+}
+
+/// Stops a session that records, starts one otherwise. A failure that nobody has seen is shown first.
+pub fn Controller.toggle(c: Controller) -> Payload needs {
+    lad.core.Engine, Microphone, std.sys.Clock, std.sys.Stdio
+} fails { Error } {
+    let (state, error_unseen) = c.state.with { mut s => (s.state, s.error_unseen) }
+    if state is .Starting | .Recording || error_unseen { return c.stop()? }
+    if state == Phase.Transcribing { fail .InvalidState("Session is still transcribing") }
+    c.start()?
+}
+
+pub fn Controller.clear_history(c: Controller) -> Payload {
+    c.state.with { mut s =>
+        s.history.clear()
+        s.last_transcript = .None
+        s.last_completed_at = .None
+        announce(c, mut s)
+        session_payload(c.options, s)
+    }
+}
+
+/// Ends the running session and `run`. It waits `Limits.shutdown_wait_ns` at most. The result is
+/// dropped unless its delivery had begun; the recording is kept.
+pub fn Controller.shutdown(c: Controller) needs {
+    lad.core.Engine, Microphone, std.sys.Clock, std.sys.Stdio
+} {
+    let (running, session) = c.state.with { mut s =>
+        s.abandoned = true
+        s.shutdown = true
+        s.stop_requested = true
+        wake(mut s)
+        if s.streaming { lad.core.Engine.cancel_stream() }
+        Microphone.stop()
+        (s.running, s.session)
+    }
+    lad.core.Engine.abort()
+    if running {
+        let _ = wait_until(c, c.options.limits.shutdown_wait_ns, .SessionOver(session))
+        // Does nothing when the worker closed it in time.
+        close_recording(c, "shutdown", .Some(.Unresolved))
+    }
+    c.state.with { mut s =>
+        s.state = .Stopped
+        s.started_at = .None
+        announce(c, mut s)
+    }
+    // Last, because `run` tells the desktop nothing more once it ends.
+    c.jobs.close()
+}
+
+pub fn Controller.session_payload(c: Controller) -> Payload {
+    c.state.with { mut s => session_payload(c.options, s) }
+}
+
+pub fn Controller.health_payload(c: Controller) -> HealthPayload {
+    c.state.with { mut s => health_payload(c.options, s) }
+}
+
+/// Waits for a change after the version `after`, and gives the new version with the payload. The
+/// payload is `.None` at the timeout and once the bridge shuts down. Without `after` it gives the
+/// current state at once.
+pub fn Controller.wait_for_update(c: Controller, after: Option<u64>, timeout_ns: u64) -> (u64, Option<HealthPayload>) needs {
+    std.sys.Clock
+} {
+    let changed = true
+    if after is .Some(seen) { changed = wait_until(c, timeout_ns, .ChangedSince(seen)) }
+    c.state.with { mut s =>
+        if changed && !(after.is_some() && s.shutdown) {
+            (s.version, Option<HealthPayload>.Some(health_payload(c.options, s)))
+        } else {
+            (s.version, .None)
+        }
+    }
+}
+
+/// Blocks until `event` has happened, at most `timeout_ns`; false at the timeout.
+priv fn wait_until(c: Controller, timeout_ns: u64, event: Event) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    while true {
+        let pending = c.state.with { mut s =>
+            if has_happened(s, event) {
+                Option<std.sync.Shared<std.sync.WaitFlag>>.None
+            } else {
+                Option<std.sync.Shared<std.sync.WaitFlag>>.Some(s.changed.share())
+            }
+        }
+        let .Some(change) = move pending else { return true }
+        let left = deadline.saturating_sub(std.sys.Clock.now())
+        let changed = left > 0 && change.with { flag => flag.wait_timeout(left) }
+        release_signal(move change)
+        if !changed { return false }
+    }
+    false
+}
+
+priv fn stop_requested(c: Controller) -> bool { c.state.with { mut s => s.stop_requested } }
+
+priv fn is_shutting_down(c: Controller) -> bool { c.state.with { mut s => s.shutdown } }
+
+/// Tells the clients and the desktop about a change made under the lock.
+priv fn announce(c: Controller, mut s: State) {
+    s.version += 1
+    wake(mut s)
+    // Closed after the shutdown, when nobody listens any more.
+    let _ = c.changes.try_send(())
+}
+
+/// Adds a line to the diagnostics and prints it.
+priv fn log(c: Controller, text: str) needs { std.sys.Stdio } {
+    if c.state.with({ mut s => add_diagnostic(mut s, text) }) { print_line(text) }
+}
+
+/// A closed standard output does not stop the dictation.
+priv fn print_line(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+/// The state after a session without audio. Several in a row leave one entry in the history.
+priv fn cancelled_before_recording(c: Controller, mut s: State) needs { std.sys.Clock } {
+    if s.abandoned { return }
+    let repeated = false
+    if s.last_transcript is .Some(last) {
+        if last.get_view("metadata") is .Some(metadata) {
+            repeated = metadata.get_view("cancelled_before_recording").is_some()
+        }
+    }
+    if repeated {
+        s.state = .Idle
+        s.started_at = .None
+        s.last_error = .None
+        s.last_error_code = .None
+        announce(c, mut s)
+        return
+    }
+    let metadata: Map<str, std.json.Value> = Map.new()
+    metadata.insert("cancelled_before_recording", .Bool(true))
+    complete(c, mut s, lad.core.TranscriptionResult { text: "", metadata })
+}
+
+/// Stores a result, unless the session is abandoned.
+priv fn complete(c: Controller, mut s: State, result: lad.core.TranscriptionResult) needs { std.sys.Clock } {
+    if s.abandoned { return }
+    let payload = transcript_payload(result)
+    let completed = std.sys.Clock.wall()
+    s.last_transcript = .Some(payload.clone())
+    s.last_completed_at = .Some(seconds(completed))
+    s.last_error = .None
+    s.last_error_code = .None
+    s.state = .Idle
+    s.started_at = .None
+    s.history.push(HistoryItem { id: "tx-${completed.ns / 1_000_000}", completed_at: seconds(completed), payload })
+    announce(c, mut s)
+}
+
+priv fn transcript_payload(result: lad.core.TranscriptionResult) -> std.json.Value {
+    let metadata = std.json.object()
+    result.metadata.for_each { key, value => metadata.push(key, value) }
+    let rendered = lad.output.render(lad.output.Transcript {
+        text: result.text.clone()
+        normalized_text: result.normalized_text.clone()
+        device: result.device.clone()
+        metadata: metadata.finish()
+    }, .Json)
+    std.json.Value.parse(rendered) ?? .Null
+}

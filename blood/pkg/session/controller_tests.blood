@@ -1,0 +1,766 @@
+// The controller behavior of tests/test_bridge.py and tests/test_recording_recovery.py. The expected
+// values come from there.
+namespace lad.session
+
+const WILLOW_REPLAY_NS: u64 = 40 * MS
+
+/// An engine like Willow: it streams, and a new stream can replace a lost one.
+priv fn like_willow(mut s: EngineScript) {
+    s.streams = true
+    s.replay_ns = .Some(WILLOW_REPLAY_NS)
+}
+
+priv fn detail(r: Result<Payload, Error>) -> str { if r is .Err(e) { e.message() } else { "accepted" } }
+
+priv fn message_of(p: Payload) -> str { p.last_error.clone() ?? "" }
+
+priv fn has_line(p: Payload, part: str) -> bool { p.stderr_tail.any { line => line.contains(part) } }
+
+priv fn await_model(c: Controller) -> bool needs { std.sys.Clock } { eventually() { !c.session_payload().model_loading } }
+
+/// Waits until the file of the running recording holds this many samples.
+priv fn await_saved(c: Controller, count: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    eventually() { kept(c, "").len() == 1 && samples_of(kept(c, "")[0]).len() >= count }
+}
+
+/// Stops while the engine holds its answer back for `ms`.
+priv fn stop_slow_engine(c: Controller, ms: i64) -> Payload needs {
+    lad.core.Engine, EngineControl, Microphone, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} {
+    scope {
+        let stopping = fork { try c.stop() }
+        let _ = eventually() { EngineControl.look().holding == 1 }
+        std.sys.Clock.sleep(std.time.millis(ms))
+        EngineControl.release()
+        match std.tasks.Task.join_ok(move stopping) { .Ok(payload) => payload, .Err(_) => c.session_payload() }
+    }
+}
+
+/// Stops a session whose microphone delivers its first audio only after the press.
+priv fn stop_before_audio(c: Controller) -> Payload needs {
+    lad.core.Engine, Microphone, MicControl, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} {
+    scope {
+        let stopping = fork { try c.stop() }
+        let _ = wait_until(c, PATIENCE_NS, .StopRequested)
+        MicControl.hear(speech(2))
+        match std.tasks.Task.join_ok(move stopping) { .Ok(payload) => payload, .Err(_) => c.session_payload() }
+    }
+}
+
+/// How long the shutdown takes while the engine holds its answer back until after it.
+priv fn shutdown_while_transcribing(c: Controller) -> u64 needs {
+    lad.core.Engine, EngineControl, Microphone, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} {
+    scope {
+        let stopping = fork { try c.stop() }
+        let _ = eventually() { EngineControl.look().holding == 1 }
+        let began = std.sys.Clock.now()
+        c.shutdown()
+        let took = std.sys.Clock.now() - began
+        EngineControl.release()
+        let _ = std.tasks.Task.join_ok(move stopping)
+        took
+    }
+}
+
+/// What a toggle answers while the engine holds its answer back.
+priv fn toggle_while_transcribing(c: Controller) -> str needs {
+    lad.core.Engine, EngineControl, Microphone, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} {
+    scope {
+        let stopping = fork { try c.stop() }
+        let _ = await_state(c, .Transcribing)
+        let answer = detail(try c.toggle())
+        EngineControl.release()
+        let _ = std.tasks.Task.join_ok(move stopping)
+        answer
+    }
+}
+
+test "a second start is refused while the model loads" {
+    provide { Machine } {
+        EngineControl.setup({ mut s => s.load_held = true })
+        with_controller(test_options(.Tstt)) { c =>
+            assert (try c.start()).is_ok()
+            assert detail(try c.start()) == "Cannot start while session is starting"
+            EngineControl.release()
+        }?
+    }
+}
+
+test "the state is starting until the microphone delivers audio, also in the second session" {
+    provide { Machine } {
+        with_controller(test_options(.Tstt)) { c =>
+            for _ in 0..2 {
+                MicControl.change({ mut s => s.mute = true })
+                let _ = try c.start()
+                assert eventually() { MicControl.look().open }
+                let opening = c.session_payload()
+                assert opening.state == .Starting && opening.recording_started_at.is_none()
+                MicControl.change({ mut s => s.mute = false })
+                assert await_state(c, .Recording)
+                let _ = try c.stop()
+            }
+        }?
+    }
+}
+
+test "a stop while the model loads cancels at once" {
+    provide { Machine } {
+        EngineControl.setup({ mut s => s.load_held = true })
+        with_controller(test_options(.Tstt)) { c =>
+            let _ = try c.start()
+            assert eventually() { EngineControl.look().holding == 1 }
+            let stopped = c.stop() ?? c.health_payload().session
+            assert stopped.state == .Idle
+            assert text_of(stopped) == .Some("")
+            assert metadata_of(stopped, "cancelled_before_recording") == .Some("true")
+            assert detail(try c.start()) == "Cannot start while the previous session is still winding down"
+            EngineControl.release()
+            assert await_end(c)
+            assert c.session_payload().history.len() == 1
+            assert MicControl.look().recordings == 0
+        }?
+    }
+}
+
+// Also the quick start and stop while Willow's handshake is pending.
+test "a stop before the microphone is ready cancels the stream and delivers nothing" {
+    provide { Machine } {
+        EngineControl.setup({ mut s => like_willow(mut s) })
+        MicControl.change({ mut s =>
+            s.mute = true
+            s.deaf = true
+        })
+        with_controller(test_options(.Willow)) { c =>
+            let _ = try c.start()
+            assert eventually() { MicControl.look().open }
+            let stopped = stop_before_audio(c)
+            assert stopped.state == .Idle && stopped.recording_started_at.is_none()
+            assert metadata_of(stopped, "cancelled_before_recording") == .Some("true")
+            let engine = EngineControl.look()
+            assert engine.cancels > 0 && !engine.open
+            assert engine.heard == [[]]
+            assert all_kept(c) == []
+        }?
+    }
+}
+
+test "a stream that never gets ready is an error with its code, and the recording is kept" {
+    provide { Machine } {
+        EngineControl.setup({ mut s =>
+            like_willow(mut s)
+            s.answers = [.NotReady(stream_error("Willow handshake failed", false))]
+        })
+        with_controller(test_options(.Willow)) { c =>
+            let failed = dictate_speech(c)
+            let recordings = kept(c, "")
+            assert failed.state == .Error
+            assert message_of(failed) == "MODEL_TRANSCRIBE_FAILED: Willow handshake failed. Recording kept: ${recordings[0]}"
+            assert failed.last_error_code == .Some("MODEL_TRANSCRIBE_FAILED")
+            assert !failed.auth_required && failed.last_transcript.is_none() && failed.history.is_empty()
+            assert !EngineControl.look().open
+        }?
+    }
+}
+
+test "an expired login while transcribing asks for a sign-in" {
+    provide { Machine } {
+        EngineControl.setup({ mut s =>
+            like_willow(mut s)
+            let error = lad.core.AppError { code: .WillowAuthRequired, message: "Willow session expired" }
+            s.answers = [.NotReady(lad.core.StreamError { error })]
+        })
+        with_controller(test_options(.Willow)) { c =>
+            let failed = dictate_speech(c)
+            assert failed.state == .Error && failed.auth_required
+            assert failed.last_error_code == .Some("WILLOW_AUTH_REQUIRED")
+        }?
+    }
+}
+
+// Bug of 2026-12-09 in the Python app: the message named its code twice.
+test "a failed load at the warm-up shows its own code once and leaves the session stopped" {
+    provide { Machine } {
+        EngineControl.setup({ mut s =>
+            s.load_error = .Some(lad.core.AppError { code: .WillowAuthRequired, message: "Willow session required" })
+        })
+        with_controller(test_options(.Willow)) { c =>
+            c.start_model_warmup()
+            assert await_model(c)
+            let payload = c.session_payload()
+            assert payload.state == .Stopped && payload.auth_required && !payload.model_loaded
+            assert message_of(payload) == "WILLOW_AUTH_REQUIRED: Willow session required"
+        }?
+    }
+}
+
+test "the model is warmed once, and recordings wait for it" {
+    provide { Machine } {
+        EngineControl.setup({ mut s => s.warm_up_held = true })
+        with_controller(test_options(.Whisper)) { c =>
+            c.start_model_warmup()
+            c.start_model_warmup()
+            assert eventually() { EngineControl.look().holding == 1 }
+            assert detail(try c.start()) == "Model is still loading or warming"
+            EngineControl.release()
+            assert await_model(c)
+            assert dictate_speech(c).state == .Idle
+            let engine = EngineControl.look()
+            assert engine.loads == 1 && engine.warm_ups == 1
+        }?
+    }
+}
+
+test "the loaded model serves the next session, and the history can be cleared" {
+    provide { Machine } {
+        with_controller(test_options(.Tstt)) { c =>
+            assert text_of(dictate_speech(c)) == .Some("fake transcript")
+            let second = dictate_speech(c)
+            assert second.model_loaded && second.history.len() == 2
+            assert EngineControl.look().loads == 1
+            let cleared = c.clear_history()
+            assert cleared.history.is_empty() && cleared.last_transcript.is_none() && cleared.last_completed_at.is_none()
+        }?
+    }
+}
+
+test "audio reaches the stream while the recording runs" {
+    provide { Machine } {
+        EngineControl.setup({ mut s => like_willow(mut s) })
+        with_controller(test_options(.Willow)) { c =>
+            assert record_speech(c, speech(3))
+            assert eventually() { EngineControl.look().heard[0].len() >= 3 * TENTH }
+            assert c.session_payload().state == .Recording
+            let done = c.stop() ?? c.health_payload().session
+            assert text_of(done) == .Some("fake transcript")
+            assert metadata_of(done, "backend") == .Some("willow")
+            assert EngineControl.look().heard == [MicControl.look().delivered]
+        }?
+    }
+}
+
+test "a local stream has no finalize deadline" {
+    provide { Machine } {
+        EngineControl.setup({ mut s =>
+            s.streams = true
+            s.answers = [.Held("local transcript")]
+        })
+        let options = test_options(.Whisper)
+        options.limits.finalize_ns = 20 * MS
+        with_controller(move options) { c =>
+            assert record_speech(c, speech(3))
+            assert text_of(stop_slow_engine(c, 200)) == .Some("local transcript")
+        }?
+    }
+}
+
+test "a stream that hangs is given up at the finalize deadline, and the next recording can start" {
+    provide { Machine } {
+        EngineControl.setup({ mut s =>
+            like_willow(mut s)
+            s.answers = [.Held("never")]
+        })
+        let options = test_options(.Willow)
+        options.limits.finalize_ns = 100 * MS
+        with_controller(move options) { c =>
+            let failed = dictate_speech(c)
+            assert failed.state == .Error
+            assert message_of(failed).contains("Willow did not return the text in time. Record again, or switch the model.")
+            assert (try c.start()).is_ok()
+        }?
+    }
+}
+
+test "a passing failure sends the whole recording again, twice at most" {
+    provide { Machine } {
+        EngineControl.setup({ mut s =>
+            like_willow(mut s)
+            s.answers = [
+                .NotReady(stream_error("The handshake operation timed out", true)),
+                .Fails(stream_error("no close frame received or sent", true)),
+                .Text("kept the words"),
+            ]
+        })
+        with_controller(test_options(.Willow)) { c =>
+            let done = dictate_speech(c)
+            assert text_of(done) == .Some("kept the words") && done.last_error.is_none()
+            assert has_line(done, "The handshake operation timed out; retrying transcription (1/2)")
+            let audio = MicControl.look().delivered
+            assert EngineControl.look().heard == [audio.clone(), audio.clone(), audio]
+            assert DesktopControl.look().pastes == ["kept the words"]
+        }?
+    }
+}
+
+test "a blank answer is retried, then kept apart as an error that copies nothing" {
+    provide { Machine } {
+        EngineControl.setup({ mut s =>
+            like_willow(mut s)
+            s.answers = [.Text(""), .Text(" "), .Text("")]
+        })
+        with_controller(test_options(.Willow)) { c =>
+            let failed = dictate_speech(c)
+            let recordings = kept(c, "blank")
+            assert message_of(failed) == "MODEL_TRANSCRIBE_FAILED: Willow returned no text. Recording kept: ${recordings[0]}"
+            assert failed.history.is_empty()
+            assert has_line(failed, "outcome=empty_result attempts=3")
+            assert EngineControl.look().heard.len() == 3
+            let screen = DesktopControl.look()
+            assert screen.clipboard == "copied before" && screen.pastes == []
+        }?
+    }
+}
+
+test "no retry starts when its replay does not fit" {
+    provide { Machine } {
+        EngineControl.setup({ mut s =>
+            like_willow(mut s)
+            s.answers = [.Text("")]
+        })
+        let options = test_options(.Willow)
+        // Less is left than a replay and the margin need.
+        options.limits.finalize_ns = 5 * SECOND
+        options.limits.replay_margin_ns = 6 * SECOND
+        with_controller(move options) { c =>
+            assert message_of(dictate_speech(c)).contains("Willow returned no text")
+            assert EngineControl.look().heard.len() == 1
+        }?
+    }
+}
+
+test "the recording goes on after a lost stream, and only the whole text is delivered" {
+    provide { Machine } {
+        for refuses in [false, true] {
+            provide { FakeMic, FakeEngine, FakeDesktop } {
+                EngineControl.setup({ mut s =>
+                    like_willow(mut s)
+                    s.lost_after = .Some(TENTH)
+                    s.answers = [.Text("partial"), .Text("the whole text")]
+                })
+                if refuses { EngineControl.setup({ mut s => s.refuses = true }) }
+                with_controller(test_options(.Willow)) { c =>
+                    assert record_speech(c, speech(5))
+                    assert c.session_payload().state == .Recording
+                    let done = c.stop() ?? c.health_payload().session
+                    assert done.state == .Idle && done.history.len() == 1
+                    assert DesktopControl.look().pastes == ["the whole text"]
+                    let heard = EngineControl.look().heard
+                    assert heard[0].len() == TENTH && heard[1] == MicControl.look().delivered
+                }?
+            }
+        }
+    }
+}
+
+// Python's local stream cannot break. The one of the helper process can, and must not lose the text.
+test "a lost local stream gives the whole recording to the engine" {
+    provide { Machine } {
+        EngineControl.setup({ mut s =>
+            s.streams = true
+            s.lost_after = .Some(TENTH)
+            s.refuses = true
+        })
+        with_controller(test_options(.Whisper)) { c =>
+            assert text_of(dictate_speech(c)) == .Some("fake transcript")
+            let engine = EngineControl.look()
+            assert !engine.open && engine.heard[1] == MicControl.look().delivered
+        }?
+    }
+}
+
+test "a stop that times out cancels the stream, keeps the recording and drops the late text" {
+    provide { Machine } {
+        EngineControl.setup({ mut s =>
+            s.streams = true
+            s.answers = [.Stuck("late transcript")]
+        })
+        let options = test_options(.Whisper)
+        options.limits.stop_wait_ns = 700 * MS
+        options.limits.local_wait_per_audio_second_ns = 0
+        with_controller(move options) { c =>
+            assert record_speech(c, speech(3))
+            let refused = detail(try c.stop())
+            let recordings = kept(c, "")
+            assert refused == "Timed out waiting for session to stop. Recording kept: ${recordings[0]}"
+            assert EngineControl.look().cancels > 0
+            assert detail(try c.start()) == "Cannot start while the previous session is still winding down"
+            EngineControl.release()
+            assert await_end(c)
+            let after = c.session_payload()
+            assert after.state == .Error && message_of(after) == refused && after.last_error_code.is_none()
+            assert after.history.is_empty() && DesktopControl.look().clipboard == "copied before"
+            assert has_line(after, "Dropped a transcript that finished after the stop timed out")
+        }?
+    }
+}
+
+test "a microphone that returns after the stop timed out starts no transcription" {
+    provide { Machine } {
+        MicControl.change({ mut s =>
+            s.mute = true
+            s.deaf = true
+        })
+        let options = test_options(.Tstt)
+        options.limits.stop_wait_ns = 100 * MS
+        with_controller(move options) { c =>
+            assert record_speech(c, speech(3))
+            let refused = detail(try c.stop())
+            assert refused.starts_with("Timed out waiting for session to stop")
+            MicControl.change({ mut s => s.deaf = false })
+            assert await_end(c)
+            let after = c.session_payload()
+            assert after.state == .Error && message_of(after) == refused
+            assert EngineControl.look().heard == []
+            assert (try c.start()).is_ok()
+        }?
+    }
+}
+
+test "a microphone that hangs does not hold up the stop" {
+    provide { Machine } {
+        MicControl.change({ mut s => s.mute = true })
+        with_controller(test_options(.Tstt)) { c =>
+            assert record_speech(c, speech(3))
+            let pressed = std.sys.Clock.now()
+            assert text_of(c.stop() ?? c.health_payload().session) == .Some("fake transcript")
+            assert std.sys.Clock.now() - pressed < 5 * SECOND
+        }?
+    }
+}
+
+test "the stop waits longer for a longer recording" {
+    provide { Machine } {
+        for streams in [false, true] {
+            provide { FakeMic, FakeEngine, FakeDesktop } {
+                EngineControl.setup({ mut s => s.answers = [.Stuck("the whole text")] })
+                // A replay that takes a second allows three more.
+                if streams {
+                    EngineControl.setup({ mut s =>
+                        s.streams = true
+                        s.replay_ns = .Some(SECOND)
+                    })
+                }
+                let options = test_options(.Tstt)
+                options.limits.stop_wait_ns = 700 * MS
+                options.limits.local_wait_per_audio_second_ns = 10 * SECOND
+                with_controller(move options) { c =>
+                    assert record_speech(c, speech(3))
+                    assert text_of(stop_slow_engine(c, 2000)) == .Some("the whole text")
+                }?
+            }
+        }
+    }
+}
+
+test "the default waits: two retries, 20 s to finalize, and both end within the stop wait" {
+    let limits = Limits {}
+    assert limits.retry_delays_ns == [SECOND, 2 * SECOND]
+    assert limits.finalize_ns == 20 * SECOND
+    // 10 s are left for the end of the capture.
+    assert limits.finalize_ns + 10 * SECOND <= limits.stop_wait_ns
+    // The hotkey script gives up after 70 s; cancelling and a delivery can add 8 s.
+    assert limits.stop_wait_ns + 8 * SECOND < 70 * SECOND
+}
+
+test "audio is retained only when asked, in private files" {
+    provide { Machine } {
+        with_controller(test_options(.Tstt)) { c =>
+            let _ = dictate_speech(c)
+            assert !(std.sys.Fs.exists(c.options.diagnostics_dir) ?? true)
+        }?
+        with_controller(Options { retain_audio: true, ..test_options(.Tstt) }) { c =>
+            let _ = dictate_speech(c)
+            for name in ["last-capture-raw.wav", "last-capture-16k.wav"] {
+                let path = std.path.join(c.options.diagnostics_dir, name)
+                assert samples_of(path) == MicControl.look().delivered
+                assert mode_of(path) == 0o600
+            }
+            assert mode_of(c.options.diagnostics_dir) == 0o700
+        }?
+    }
+}
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)).ok() is .Some(found) { found.mode & 0x1ff } else { 0 }
+}
+
+test "the copy, the paste and the end are timed in this order" {
+    provide { Machine } {
+        with_controller(test_options(.Tstt)) { c =>
+            assert record_speech(c, speech(3))
+            let during = c.session_payload()
+            assert during.recording_started_at.is_some()
+            assert during.clipboard_copied_at.is_none() && during.paste_dispatched_at.is_none()
+            let done = c.stop() ?? c.health_payload().session
+            let copied = done.clipboard_copied_at ?? 0.0
+            let pasted = done.paste_dispatched_at ?? 0.0
+            assert (during.started_at ?? 0.0) > 0.0 && copied > 0.0
+            assert copied <= pasted && pasted <= (done.last_completed_at ?? 0.0)
+        }?
+    }
+}
+
+test "a failed copy is told, pastes nothing and still delivers to the history" {
+    provide { Machine } {
+        DesktopControl.break_clipboard()
+        with_controller(test_options(.Tstt)) { c =>
+            let done = dictate_speech(c)
+            assert text_of(done) == .Some("fake transcript")
+            assert done.clipboard_copied_at.is_none() && done.paste_dispatched_at.is_none()
+            assert has_line(done, "Clipboard warning: CLIPBOARD_UNAVAILABLE: clipboard backend unavailable")
+            assert DesktopControl.look().pastes == []
+        }?
+    }
+}
+
+test "clients and the status bar hear of each state, and a shutdown ends the wait" {
+    provide { Machine } {
+        with_controller(test_options(.Tstt)) { c =>
+            MicControl.change({ mut s => s.mute = true })
+            let before = c.wait_for_update(.None, 0).0
+            let _ = try c.start()
+            assert follow(c, before, .Starting)
+            assert eventually() { MicControl.look().open }
+            let opening = c.wait_for_update(.None, 0).0
+            MicControl.change({ mut s => s.mute = false })
+            assert follow(c, opening, .Recording)
+            let recording = c.wait_for_update(.None, 0).0
+            let _ = try c.stop()
+            assert follow(c, recording, .Idle)
+            let version = c.wait_for_update(.None, 0).0
+            c.shutdown()
+            let asked = std.sys.Clock.now()
+            assert c.wait_for_update(.Some(version), PATIENCE_NS).1.is_none()
+            assert std.sys.Clock.now() - asked < PATIENCE_NS
+            // Starting, model loaded, recording, transcribing, idle and stopped.
+            assert eventually() { DesktopControl.look().status_changes == 6 }
+        }?
+    }
+}
+
+/// Follows the changes after `version` until the session has the given state.
+priv fn follow(c: Controller, version: u64, state: Phase) -> bool needs { std.sys.Clock } {
+    let seen = version
+    while true {
+        let (next, payload) = c.wait_for_update(.Some(seen), PATIENCE_NS)
+        let .Some(health) = payload else { return false }
+        if next == seen { return false }
+        if health.session.state == state { return true }
+        seen = next
+    }
+    false
+}
+
+test "a client whose wait ends without a change gets no payload" {
+    provide { Machine } {
+        with_controller(test_options(.Tstt)) { c =>
+            let (version, now) = c.wait_for_update(.None, 0)
+            assert now.is_some()
+            let (same, nothing) = c.wait_for_update(.Some(version), 10 * MS)
+            assert same == version && nothing.is_none()
+        }?
+    }
+}
+
+// An engine that stops a child process does it in `abort`; an inference in this process goes on.
+test "a shutdown does not wait for an inference, drops its text and keeps the recording" {
+    provide { Machine } {
+        EngineControl.setup({ mut s => s.answers = [.Stuck("finished")] })
+        let options = test_options(.Parakeet)
+        options.limits.shutdown_wait_ns = 200 * MS
+        with_controller(move options) { c =>
+            assert record_speech(c, speech(3))
+            assert shutdown_while_transcribing(c) < 2 * SECOND
+            assert EngineControl.look().aborted
+            assert await_end(c)
+            let after = c.session_payload()
+            assert after.state == .Stopped && after.history.is_empty()
+            assert DesktopControl.look().clipboard == "copied before"
+            assert kept(c, "").len() == 1 && all_kept(c).len() == 1
+        }?
+    }
+}
+
+test "a shutdown while recording keeps the audio" {
+    provide { Machine } {
+        EngineControl.setup({ mut s => like_willow(mut s) })
+        with_controller(test_options(.Willow)) { c =>
+            assert record_speech(c, speech(3))
+            c.shutdown()
+            assert samples_of(kept(c, "")[0]) == MicControl.look().delivered
+            assert has_line(c.session_payload(), "outcome=shutdown")
+        }?
+    }
+}
+
+test "a dictation is filed as delivered, and its audio is on the disk while it is recorded" {
+    provide { Machine } {
+        with_controller(test_options(.Tstt)) { c =>
+            assert record_speech(c, speech(3))
+            assert await_saved(c, 3 * TENTH)
+            let _ = try c.stop()
+            assert samples_of(kept(c, "delivered")[0]) == MicControl.look().delivered
+            assert all_kept(c).len() == 1
+        }?
+    }
+}
+
+test "a silent recording is deleted without asking the engine" {
+    provide { Machine } {
+        with_controller(test_options(.Tstt)) { c =>
+            assert record_speech(c, silence(3))
+            let done = c.stop() ?? c.health_payload().session
+            assert done.state == .Idle && text_of(done) == .Some("")
+            assert metadata_of(done, "silence_filtered") == .Some("true") && metadata_of(done, "warning").is_none()
+            assert all_kept(c) == [] && EngineControl.look().heard == []
+            assert DesktopControl.look().clipboard == "copied before"
+            assert has_line(done, "outcome=silence_filtered attempts=0")
+        }?
+    }
+}
+
+test "a failed transcription keeps the recording, which can be read again, and the next press records" {
+    provide { Machine } {
+        EngineControl.setup({ mut s => s.answers = [.Fails(stream_error("out of memory", false))] })
+        with_controller(test_options(.Tstt)) { c =>
+            assert dictate_speech(c).state == .Error
+            let recovered = samples_of(kept(c, "")[0])
+            assert recovered == MicControl.look().delivered
+            assert (c.toggle() ?? c.session_payload()).state == .Starting
+        }?
+    }
+}
+
+// The press that was meant to stop a dictation whose capture had died once started a new recording and
+// cleared the error, so nobody learned of the failure.
+test "the press after a capture failure shows it with the kept audio, and the next one records" {
+    provide { Machine } {
+        MicControl.change({ mut s => s.read_error = .Some(.Interrupted("the device was removed")) })
+        with_controller(test_options(.Tstt)) { c =>
+            MicControl.hear(speech(4))
+            let _ = try c.start()
+            assert await_state(c, .Error) && await_end(c)
+            let recordings = kept(c, "")
+            assert samples_of(recordings[0]) == speech(4)
+            let shown = c.toggle() ?? c.health_payload().session
+            assert shown.state == .Error
+            assert message_of(shown) == "The microphone stopped during the recording: the device was removed. Recording kept: ${recordings[0]}"
+            assert (c.toggle() ?? c.session_payload()).state == .Starting
+        }?
+    }
+}
+
+test "a microphone that cannot start is logged and leaves the bridge ready" {
+    provide { Machine } {
+        MicControl.change({ mut s => s.start_error = .Some(.NoSuchDevice("Desk mic")) })
+        with_controller(test_options(.Tstt)) { c =>
+            let _ = try c.start()
+            assert await_end(c)
+            let after = c.session_payload()
+            assert after.state == .Idle
+            assert has_line(after, "❌ Audio error: AUDIO_BACKEND_UNREACHABLE: No input device named 'Desk mic'")
+        }?
+    }
+}
+
+test "an unusable recordings folder does not stop the dictation, and the user learns it" {
+    provide { Machine } {
+        EngineControl.setup({ mut s => s.answers = [.Text("words"), .Fails(stream_error("out of memory", false))] })
+        with_controller(test_options(.Tstt)) { c =>
+            let _ = try std.sys.Fs.write(c.options.recordings_dir, b"a file where the folder belongs")
+            let done = dictate_speech(c)
+            assert text_of(done) == .Some("words")
+            assert metadata_of(done, "warning") == .Some("Recording not saved: File exists")
+            assert has_line(done, "Could not save the recording in")
+            assert message_of(dictate_speech(c)) == "MODEL_TRANSCRIBE_FAILED: out of memory. Recording not saved: File exists"
+        }?
+    }
+}
+
+test "hands-free recording ends by itself after the silence" {
+    provide { Machine } {
+        with_controller(Options { vad: true, max_silence_ms: 300, ..test_options(.Tstt) }) { c =>
+            MicControl.hear(speech(5))
+            let _ = try c.start()
+            assert await_state(c, .Idle)
+            assert text_of(c.session_payload()) == .Some("fake transcript")
+        }?
+    }
+}
+
+test "a stop in the start delay of the E2E mode cancels" {
+    provide { Machine } {
+        with_controller(Options { e2e: .Some(E2e { start_delay_ms: 60_000 }), ..test_options(.Whisper) }) { c =>
+            let _ = try c.start()
+            let stopped = c.stop() ?? c.health_payload().session
+            assert stopped.state == .Idle
+            assert metadata_of(stopped, "cancelled_before_recording") == .Some("true")
+        }?
+    }
+}
+
+test "requests that do not fit the state are refused" {
+    provide { Machine } {
+        EngineControl.setup({ mut s => s.answers = [.Stuck("text")] })
+        with_controller(test_options(.Tstt)) { c =>
+            assert detail(try c.stop()) == "Cannot stop while session is stopped"
+            assert record_speech(c, speech(3))
+            assert toggle_while_transcribing(c) == "Session is still transcribing"
+        }?
+    }
+}
+
+test "after a stop press a finishing word is kept, a pause ends the recording and noise ends it at 0.6 s" {
+    // Silence before the press, then speech until 0.3 s after it.
+    let audio = silence(5)
+    let tail = new_tail(0, audio.len())
+    audio.append_copy(speech(3))
+    assert !tail_is_over(mut tail, 149 * MS, audio)
+    assert !tail_is_over(mut tail, 300 * MS, audio)
+    audio.append_copy(silence(2))
+    assert !tail_is_over(mut tail, 359 * MS, audio)
+    assert tail_is_over(mut tail, 500 * MS, audio)
+    // Speech before the press does not count.
+    let finished = speech(5)
+    let quiet = new_tail(0, finished.len())
+    finished.append_copy(silence(2))
+    assert tail_is_over(mut quiet, 150 * MS, finished)
+    let noisy = new_tail(0, 0)
+    assert !tail_is_over(mut noisy, 599 * MS, speech(6))
+    assert tail_is_over(mut noisy, 600 * MS, speech(6))
+}
+
+test "the environment turns on the E2E mode and the retained audio" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.Fs.write("/proc/self/status", b"Uid:\t1000\t1000\t1000\t1000\n")?
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        let config = lad.core.resolve_config(lad.core.Overrides {})?
+        let plain = Options.from_env(config)?
+        assert plain.e2e.is_none() && !plain.retain_audio
+        assert plain.recordings_dir == "/tmp/local-ai-dictation-1000"
+        assert plain.diagnostics_dir == "/state/local-ai-dictation/diagnostic-audio"
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_E2E_MODE", "1")
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_E2E_TRANSCRIPT", "custom transcript")
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_E2E_START_DELAY_MS", "15")
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_E2E_STOP_DELAY_MS", "-25")
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_RETAIN_AUDIO", "yes")
+        let set = Options.from_env(config)?
+        assert set.retain_audio
+        let .Some(e2e) = set.e2e else { fail std.NotFound {} }
+        assert e2e.transcript == "custom transcript" && e2e.start_delay_ms == 15 && e2e.stop_delay_ms == 0
+    }
+}
+
+test "the status bar is told only when its signal is a number" {
+    provide { std.sys.Env.Test } {
+        assert StatusBar.from_env().is_none()
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_WAYBAR_SIGNAL", "x9")
+        assert StatusBar.from_env().is_none()
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_WAYBAR_SIGNAL", " 9 ")
+        let .Some(bar) = StatusBar.from_env() else { fail std.NotFound {} }
+        assert bar.signal == "9" && bar.process == "waybar"
+    }
+}
