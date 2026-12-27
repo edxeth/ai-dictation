@@ -130,11 +130,13 @@ priv fn log_reel(s: State, m: Metrics, mut v: ui.View<Msg>) -> (f32, Reel) {
         room -= BAR_STRIP
         content = 30.0 + 20.15 * s.glyphs.lines(mut v, text, STATUS, room).len().to_f32()
     }
-    (room, Reel { at: s.places.log, view, content, bar_x: m.inner - 1.0 - BAR_STRIP })
+    (room, Reel { part: .Log, at: s.places.log, view, content, bar_x: m.inner - 1.0 - BAR_STRIP, held: s.held })
 }
 
 /// The controls that the keyboard focus moves to when the question about the history opens and closes.
 fn keep_history_id() -> ui.Id { ui.key("window").child("veil").child("panel").child("actions").child("cancel") }
+fn confirm_clear_id() -> ui.Id { ui.key("window").child("veil").child("panel").child("actions").child("clear") }
+fn cancel_start_id() -> ui.Id { ui.key("window").child("veil").child("panel").child("cancel") }
 fn clear_history_id() -> ui.Id { page_id().child("logbook").child("top").child("clear") }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
@@ -143,9 +145,11 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let ground = v.style(ui.Style { bg: .Some(ink(0x090705)) })
     v.stack("window", ui.Box { style: ground, h: .Fill }) { mut v =>
         v.key(.Char { ch: 0x72 }, ui.Mods { ctrl: true, opt: true }, .ToggleRecording)
+        step_keys(s, mut v)
+        scroll_keys(mut v)
         frame(s, m, w, h, mut v)
         if s.confirming {
-            confirm_panel(w, h, mut v)
+            confirm_panel(s, w, h, mut v)
         } else if s.overlay() is .Some(panel) {
             busy_panel(s, panel.0, panel.1, w, h, mut v)
         }
@@ -173,7 +177,7 @@ priv fn frame(s: State, m: Metrics, w: f32, h: f32, mut v: ui.View<Msg>) {
                 let shell_w = w - 2.0 * FRAME
                 let cards_right = m.left + m.inner + m.pad()
                 let r = Reel {
-                    at: s.places.page, view: m.room + 2.0, content: first + second + third + fourth + fifth + 4.0 * m.gap() + 2.0,
+                    part: .Page, held: s.held, at: s.places.page, view: m.room + 2.0, content: first + second + third + fourth + fifth + 4.0 * m.gap() + 2.0,
                     bar_x: cards_right + 2.0,
                 }
                 reel(mut v, "cards", r, fade, ui.Box { gap: m.gap(), pad: ui.Insets { left: m.left, right: shell_w - cards_right } }) { mut v =>
@@ -208,8 +212,16 @@ priv fn card(m: Metrics, key: str, h: f32, mut v: ui.View<Msg>, body: |mut ui.Vi
 }
 
 /// The dark surface inside a card.
-priv fn well(mut v: ui.View<Msg>) -> ui.StyleId {
-    v.style(ui.Style { radius: 18.0, bg: .Some(shade(0x090705, 0.6)), border_w: 1.0, border: .Some(tint(ACCENT, 0.14)), clip_children: true })
+priv fn well(mut v: ui.View<Msg>) -> ui.StyleId { v.style(well_look()) }
+
+priv fn well_look() -> ui.Style {
+    ui.Style { radius: 18.0, bg: .Some(shade(0x090705, 0.6)), border_w: 1.0, border: .Some(tint(ACCENT, 0.14)), clip_children: true }
+}
+
+/// Lets the keyboard focus the scrolling part just drawn, although nothing in it can be pressed.
+priv fn reachable(mut v: ui.View<Msg>, name: str) {
+    v.on_click(.Rest)
+    v.describe_click_label(name)
 }
 
 priv fn label(mut v: ui.View<Msg>, key: str, text: str) {
@@ -254,7 +266,7 @@ priv fn pill(mut v: ui.View<Msg>, key: str, text: str, look: Look, enabled: bool
     }
     let h = std.num.max<f32>(39.0, min_h)
     // The ring of the keyboard focus follows this radius.
-    let ring = v.style(ui.Style { radius: h / 2.0 })
+    let ring = v.style(ui.Style { radius: h / 2.0, focus_for: v.scope_id().child(key) })
     v.stack(key, ui.Box { style: ring, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
         let hot = enabled && v.hover_within(v.scope_id())
         if !(look is .Secondary) && enabled {
@@ -458,13 +470,15 @@ priv fn logbook(s: State, m: Metrics, h: f32, mut v: ui.View<Msg>) {
             room -= BAR_STRIP
             content = entries_height(s, m, room, mut v)
         }
-        let r = Reel { at: s.places.logbook, view, content, bar_x: m.inner - BAR_STRIP }
-        reel(mut v, "list", r, ui.StyleId.none(), ui.Box { gap: 12.0, pad: ui.Insets { right: m.inner - room } }) { mut v =>
+        let r = Reel { part: .Logbook, at: s.places.logbook, view, content, bar_x: m.inner - BAR_STRIP, held: s.held }
+        let ring = v.style(ui.Style { radius: 18.0, bg: .Some(ui.Color.clear()), focus_for: reel_id(.Logbook) })
+        reel(mut v, "list", r, ring, ui.Box { gap: 12.0, pad: ui.Insets { right: m.inner - room } }) { mut v =>
             if count == 0 { empty_logbook(m, room, mut v) }
             for i in 0..std.num.min(count, s.shown) {
                 item_card(s, s.session.history[count - 1 - i], m, room, mut v)
             }
         }
+        if r.overflows() && !s.has_copies() { reachable(mut v, "Transcription history") }
         if count > s.shown {
             v.spacer("c", .Fill, .Fixed { pt: 14.0 })
             pill(mut v, "more", "Show 10 more", .Secondary, true, if m.narrow { .Fixed { pt: m.inner } } else { .Hug }, 0.0, 39.0, .ShowMore)
@@ -514,7 +528,7 @@ priv fn empty_logbook(m: Metrics, room: f32, mut v: ui.View<Msg>) {
 }
 
 priv fn time_font() -> ui.Font { font(12.0, FACE_MONO, 1.5) }
-priv fn body_font() -> ui.Font { font(14.0, FACE_SANS, 1.65) }
+fn body_font() -> ui.Font { font(14.0, FACE_SANS, 1.65) }
 priv fn note_font() -> ui.Font { font(14.0, FACE_SANS_ITALIC, 1.65) }
 priv fn note(item: Item) -> str { if item.cancelled { "Cancelled before recording started." } else { "No transcript text was returned." } }
 const FLAG_H: f32 = 23.0
@@ -557,7 +571,7 @@ priv fn flag(text: str, mut v: ui.View<Msg>) {
 }
 
 priv fn copy_button(item: Item, copied: bool, mut v: ui.View<Msg>) {
-    let ring = v.style(ui.Style { radius: 12.0 })
+    let ring = v.style(ui.Style { radius: 12.0, focus_for: v.scope_id().child("copy") })
     v.stack("copy", ui.Box { style: ring, w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 } }) { mut v =>
         let hot = v.hover_within(v.scope_id())
         let (fill, line, color) = if copied {
@@ -603,7 +617,8 @@ priv fn sheets(mut c: ui.canvas.Ctx, pen: ui.canvas.StrokeStyle) {
 
 /// The always visible line of a card that opens and closes.
 priv fn summary(m: Metrics, name: str, title: str, hint: str, open: bool, move msg: Msg, mut v: ui.View<Msg>) {
-    v.row("summary", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+    let ring = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), focus_for: v.scope_id().child("summary") })
+    v.row("summary", ui.Box { style: ring, justify: .SpaceBetween, align: .Center }) { mut v =>
         v.col("head", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
             label(mut v, "label", name)
             heading(mut v, "title", title, 17.6, 1.1, 0.0)
@@ -641,11 +656,12 @@ priv fn diagnostics(s: State, m: Metrics, h: f32, mut v: ui.View<Msg>) {
         summary(m, "Diagnostics", "Bridge logs", if open { "Hide logs" } else { "Show logs" }, open, .FlipLogs, mut v)
         if open {
             v.spacer("a", .Fill, .Fixed { pt: 14.0 })
-            let style = well(mut v)
             let (room, r) = log_reel(s, m, mut v)
+            let style = v.style(ui.Style { focus_for: reel_id(.Log), ..well_look() })
             reel(mut v, "log", r, style, ui.Box { pad: ui.Insets { left: 15.0, top: 15.0, right: 15.0, bottom: 15.0 } }) { mut v =>
                 speech(mut v, s.glyphs, "text", s.log_text(), STATUS, room, ink(MUTED))
             }
+            if r.overflows() { reachable(mut v, "Bridge logs") }
         }
     }
 }
@@ -677,6 +693,7 @@ priv fn busy_panel(s: State, title: str, message: str, w: f32, h: f32, mut v: ui
     over(w, h, 178.0, title, message, mut v, { mut v => spinner(mut v) }, { mut v =>
         // The recording button lies under the veil, so its "Cancel loading" needs a place here.
         if s.session.phase is .Starting {
+            step_keys(s, mut v)
             pill(mut v, "cancel", s.toggle_label(), .Secondary, s.can_toggle(), .Hug, 0.0, 39.0, .ToggleRecording)
         }
     })
@@ -691,10 +708,10 @@ priv fn spinner(mut v: ui.View<Msg>) {
     }
 }
 
-priv fn confirm_panel(w: f32, h: f32, mut v: ui.View<Msg>) {
+priv fn confirm_panel(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     over(w, h, 190.0, "Clear history?", "Clear all transcription history for this bridge session? This cannot be undone.", mut v, { mut _v => {} }, { mut v =>
-        // The veil keeps keys from what lies under it, so this one belongs to the panel.
-        v.key(.Escape, ui.Mods {}, .CancelClear)
+        // The veil keeps keys from what lies under it, so these belong to the panel.
+        step_keys(s, mut v)
         v.row("actions", ui.Box { gap: 10.0, justify: .Center, pad: ui.Insets { top: 6.0 } }) { mut v =>
             pill(mut v, "cancel", "Cancel", .Secondary, true, .Hug, 0.0, 39.0, .CancelClear)
             pill(mut v, "clear", "Clear", .Danger, true, .Hug, 0.0, 39.0, .ConfirmClear)

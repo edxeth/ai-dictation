@@ -48,6 +48,12 @@ pub enum Msg {
     CopyExpired { serial: u64 }
     FlipDetails
     FlipLogs
+    /// Scrolls, or moves the keyboard focus.
+    Move { motion: Motion }
+    /// The user took hold of the bar of a part, which goes to `to`.
+    Grab { part: Part, to: f32 }
+    /// A press that changes nothing.
+    Rest
 }
 
 const PAGE: u64 = 10
@@ -69,6 +75,16 @@ pub struct State {
     /// The failure of the last action, until the bridge reports a new state.
     pub failure: Option<str> = .None
     pub places: Places = Places {}
+    /// What `follow_scrolling` still has to carry out.
+    pub motions: Vec<Motion> = []
+    /// The control that had the keyboard focus last.
+    pub stop: ui.Id = ui.Id.none()
+    /// Where a part stood when the user took hold of its bar.
+    pub held: f32 = 0.0
+    /// The window must come to the front.
+    pub raise: bool = false
+    /// The window is hidden for a moment on its way to the front.
+    pub away: bool = false
     /// The log must show its newest line.
     pub log_grew: bool = false
     pub glyphs: Glyphs = Glyphs {}
@@ -111,6 +127,13 @@ pub fn State.can_toggle(s: State) -> bool {
 pub fn State.can_switch(s: State) -> bool { s.known && s.pending.is_none() && !locked(s) }
 
 pub fn State.can_clear(s: State) -> bool { !s.session.history.is_empty() && s.pending.is_none() && !locked(s) }
+
+/// Whether an entry on show has a button that copies it.
+fn State.has_copies(s: State) -> bool {
+    let count = s.session.history.len()
+    for i in 0..std.num.min(count, s.shown) { if !s.session.history[count - 1 - i].text.is_empty() { return true } }
+    false
+}
 
 pub fn State.is_copied(s: State, id: str) -> bool {
     for c in s.copied { if c.id == id { return true } }
@@ -183,11 +206,17 @@ pub fn State.command(s: State) -> str {
 /// Looks up the fonts for new text. Returns whether the window must draw again.
 fn State.prepare_text(mut s: State, mut w: ui.Window) -> bool needs { ui.WindowHost, Native } {
     s.new_text = false
-    let news = s.glyphs.prepare(mut w, s.log_text())
+    let log = s.log_text()
+    let news = s.glyphs.prepare(mut w, log)
+    let shown: Set<str> = Set.new()
+    let _ = shown.insert(move log)
     for item in s.session.history {
+        let _ = shown.insert(item.caption.clone())
+        let _ = shown.insert(item.text.clone())
         if s.glyphs.prepare(mut w, item.caption) { news = true }
         if s.glyphs.prepare(mut w, item.text) { news = true }
     }
+    s.glyphs.keep_orders(shown)
     news
 }
 
@@ -231,7 +260,12 @@ pub fn State.act(mut s: State, move msg: Msg, run: (move Job) -> ()) {
             s.logs_open = !s.logs_open
             s.log_grew = true
         }
-        .Wake => {}
+        .Move { motion } => s.motions.push(motion)
+        .Grab { part, to } => {
+            s.held = to
+            s.motions.push(.Place { part, to })
+        }
+        .Wake | .Rest => {}
     }
 }
 
@@ -290,7 +324,11 @@ pub fn State.observe(mut s: State, move event: Event) -> Option<u64> {
                 return .Some(s.copies)
             }
         }
-        .Show => s.visible = true
+        .Show => {
+            // A window that was hidden comes to the front by itself.
+            s.raise = s.visible
+            s.visible = true
+        }
         .Hide => s.visible = false
         .Toggle | .Quit => {}
     }

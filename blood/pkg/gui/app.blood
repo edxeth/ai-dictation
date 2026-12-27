@@ -14,6 +14,8 @@ pub shareable extern service Native {
     priv fn cue_tone(hertz: f64, peak: f64, mut out: [f32]) = "lad_gui_cue_tone";
     priv fn face_for(base: [u8], c: u32, lang: u32, mut name: [u8]) -> u32 = "lad_gui_face_for";
     priv fn emoji(text: [u8], edge: u32, mut rgba: [u8]) -> u32 = "lad_gui_emoji";
+    priv fn bidi(text: [u8], mut levels: [u8]) -> u32 = "lad_gui_bidi";
+    priv fn mirror(c: u32) -> u32 = "lad_gui_mirror";
 }
 
 /// The time between two tries to reach a lost bridge, as in the Electrobun app.
@@ -161,13 +163,22 @@ fn Settings.from_env() -> Settings needs { std.sys.Env } {
     }
 }
 
+/// Brings the window to the front. Blood UI cannot ask the desktop for that, but a desktop puts a window that
+/// appears in front, so a window that another one covers goes away for one turn of the loop.
+priv fn follow_raise(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } {
+    let was_away = s.away
+    s.away = s.raise && runner.window(ui.app.MAIN) is .Some(info) && !info.focused
+    s.raise = false
+    if s.away != was_away { runner.wake_now() }
+}
+
 /// The window as the runner should have it now. It stays hidden until its fonts are there.
 fn window(ready: bool, s: State) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.app.Size.new(540.0, 1080.0),
             initial_origin: .Some(ui.app.Point.new(220.0, 120.0)),
-            visible: ready && s.visible,
+            visible: ready && s.visible && !s.away,
         },
         capacity: 1024,
     }
@@ -193,6 +204,7 @@ priv fn run_window(move settings: Settings, jobs: std.sync.Channel<Job>, events:
         // Without a window the loop would spin for ever, because only a window waits for events.
         if runner.has_open_error(ui.app.MAIN) { return false }
         if !alive { return true }
+        follow_raise(mut runner, mut state)
         icon.follow(state, remotes)
         follow_scrolling(mut runner, mut state)
         if !ready {

@@ -1,5 +1,8 @@
 namespace lad.gui
 
+/// The Shift key in the modifiers of a posted key.
+const SHIFT: u32 = 2
+
 // These run the real drawing and the real event loop in a window without a display. Input arrives
 // as posted events, the way the desktop sends it.
 
@@ -10,10 +13,11 @@ priv linear struct Desk {
     jobs: std.sync.Channel<Job>
     events: std.sync.Channel<Event>
     bell: Bell
+    height: f32 = 1080.0
 }
 
 /// Opens a window that shows `n` transcripts.
-priv fn Desk.open(n: u64) -> Desk needs { ui.WindowHost, Native } {
+priv fn Desk.open(n: u64, height: f32 = 1080.0) -> Desk needs { ui.WindowHost, Native } {
     let desk = Desk {
         runner: ui.app.Runner.open_headless<ui.app.Main, Msg>()
         state: State.new(Settings { bridge_url: "http://127.0.0.1:9001", hotkey: "Control+Alt+R" })
@@ -21,6 +25,7 @@ priv fn Desk.open(n: u64) -> Desk needs { ui.WindowHost, Native } {
         jobs: std.sync.Channel.new<Job>(0)
         events: std.sync.Channel.new<Event>(0)
         bell: Bell.open() ?? Bell { heard: -1, rung: -1 }
+        height
     }
     let history: Vec<Item> = []
     for i in 0..n { history.push(Item { id: "tx-$i", caption: "4:00:00 PM", text: "Transcript $i" }) }
@@ -33,7 +38,7 @@ priv fn Desk.open(n: u64) -> Desk needs { ui.WindowHost, Native } {
 }
 
 priv fn Desk.close(move d: Desk) needs { ui.WindowHost, Native } {
-    let Desk { runner, state: _, sent: _, jobs, events, bell } = d
+    let Desk { runner, state: _, sent: _, jobs, events, bell, height: _ } = d
     runner.close()
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move events)
@@ -43,12 +48,16 @@ priv fn Desk.close(move d: Desk) needs { ui.WindowHost, Native } {
 /// Lets the window handle what was posted and draw.
 priv fn Desk.run(mut d: Desk) needs { ui.WindowHost, Native } {
     let bell = d.bell
+    let height = d.height
     for _ in 0..4 {
         d.runner.wake_now()
         let _ = d.runner.next(
             mut d.state,
             { s, mut shell =>
-                shell.window_with(ui.app.MAIN, "AI Dictation", window(true, s))
+                let spec = window(true, s)
+                shell.window_with(ui.app.MAIN, "AI Dictation", ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.app.Size.new(540.0, height), initial_origin: .None, visible: s.visible && !s.away }, ..spec
+                })
                 shell.fd(bell.heard, .Wake)
             },
             { _, s, mut v => draw(s, mut v) },
@@ -85,6 +94,38 @@ priv fn Desk.click_on(mut d: Desk, id: ui.Id) needs { ui.WindowHost, Native } {
     if found is .Some(at) { d.click((at.x + at.w / 2.0).to_i32(), (at.y + at.h / 2.0).to_i32()) }
 }
 
+priv fn Desk.key(mut d: Desk, key: i32) needs { ui.WindowHost, Native } { d.input(ui.engine.EV_KEY, key, 0) }
+
+/// Shift+Tab.
+priv fn Desk.back(mut d: Desk) needs { ui.WindowHost, Native } {
+    let _ = d.runner.with_window(ui.app.MAIN) { mut w => let _ = w.post_event(ui.engine.EV_KEY, SHIFT, ui.engine.HOST_KEY_TAB, 0) }
+    d.run()
+}
+
+/// The control with the keyboard focus.
+priv fn Desk.focused(mut d: Desk) -> ui.Id {
+    let .Some(slot) = d.runner.take_slot(0) else { return ui.Id.none() }
+    let id = slot.session.scene.focused()
+    d.runner.restore_slot(0, move slot)
+    id
+}
+
+priv fn Desk.rect(mut d: Desk, id: ui.Id) -> ui.Rect {
+    let .Some(slot) = d.runner.take_slot(0) else { return ui.Rect.zero() }
+    let found = slot.session.scene.rect_of(id)
+    d.runner.restore_slot(0, move slot)
+    found ?? ui.Rect.zero()
+}
+
+/// Whether all of a control, with its ring, lies inside the parts that scroll it.
+priv fn Desk.in_sight(mut d: Desk, id: ui.Id, in_logbook: bool) -> bool {
+    let r = d.rect(id)
+    let page = d.rect(page_id())
+    let list = d.rect(logbook_id())
+    let within: fn(ui.Rect, ui.Rect) -> bool = { r, f => r.h > 0.0 && r.y >= f.y + 3.4 && r.y + r.h <= f.y + f.h - 3.4 }
+    within(r, page) && (!in_logbook || within(r, list))
+}
+
 priv fn Desk.picture(mut d: Desk) -> Vec<u8> needs { ui.WindowHost, Native } {
     let pixels: Vec<u8> = []
     let _ = d.runner.with_window(ui.app.MAIN) { mut w =>
@@ -95,19 +136,29 @@ priv fn Desk.picture(mut d: Desk) -> Vec<u8> needs { ui.WindowHost, Native } {
     pixels
 }
 
-test "the history question takes the keyboard focus to Cancel, and gives it back when it closes" {
+test "the history question takes the keyboard focus to Cancel, keeps it inside, and gives it back when it closes" {
     provide { ui.WindowHost, Native } {
-        let d = Desk.open(3)
+        let d = Desk.open(3, 740.0)
         defer Desk.close(move d)
         for _ in 0..3 { d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0) }
         d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_SPACE, 0)
         assert d.state.confirming
+        assert d.focused() == keep_history_id()
+        // As in the Electrobun window, Escape does not answer the question.
         d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE, 0)
-        assert !d.state.confirming
+        assert d.state.confirming && d.focused() == keep_history_id()
+        for id in [confirm_clear_id(), keep_history_id(), confirm_clear_id()] {
+            d.key(ui.engine.HOST_KEY_TAB)
+            assert d.focused() == id
+        }
+        d.back()
+        assert d.focused() == keep_history_id()
+        // Nothing under the veil scrolls.
+        let places = d.state.places
+        for key in [ui.engine.HOST_KEY_PAGE_DOWN, ui.engine.HOST_KEY_DOWN, ui.engine.HOST_KEY_END] { d.key(key) }
+        assert d.state.places == places
         d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_SPACE, 0)
-        assert d.state.confirming
-        d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_SPACE, 0)
-        assert !d.state.confirming && d.sent.is_empty()
+        assert !d.state.confirming && d.sent.is_empty() && d.focused() == clear_history_id()
         // One Tab further than Cancel is Clear.
         d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_SPACE, 0)
         d.input(ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0)
@@ -281,5 +332,251 @@ test "a hidden window stays open, follows the bridge, and answers again when it 
         // The line that opens the bridge logs is at the foot of the window.
         d.click(100, 1030)
         assert d.state.logs_open
+    }
+}
+
+test "Tab and Shift+Tab reach every control in reading order and scroll it into view" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(12, 740.0)
+        defer Desk.close(move d)
+        d.log(20)
+        d.state.logs_open = true
+        d.runner.invalidate_all()
+        d.run()
+        let actions = page_id().child("capture").child("controls").child("actions")
+        let order: Vec<(ui.Id, bool)> = [(actions.child("switch"), false), (actions.child("toggle"), false), (clear_history_id(), false)]
+        for i in 0..10u64 { order.push((logbook_id().child("tx-${11 - i}").child("head").child("copy"), true)) }
+        order.push((page_id().child("logbook").child("more"), false))
+        order.push((page_id().child("details").child("summary"), false))
+        order.push((page_id().child("diagnostics").child("summary"), false))
+        order.push((reel_id(.Log), false))
+        assert !d.in_sight(order[order.len() - 1].0, false)
+        // Forwards, over the end to the first control, and backwards again over it.
+        for i in 0..=order.len() {
+            let before = d.picture()
+            d.key(ui.engine.HOST_KEY_TAB)
+            let (id, inside) = order[i % order.len()]
+            assert d.focused() == id
+            assert d.in_sight(id, inside)
+            assert d.picture() != before
+        }
+        for i in 0..order.len() {
+            d.back()
+            let (id, inside) = order[order.len() - 1 - i]
+            assert d.focused() == id
+            assert d.in_sight(id, inside)
+        }
+    }
+}
+
+test "the keyboard focus shows as a ring around the control, and a click shows none" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(3)
+        defer Desk.close(move d)
+        let plain = d.picture()
+        d.key(ui.engine.HOST_KEY_TAB)
+        let ringed = d.picture()
+        let r = d.rect(d.focused())
+        let middle = (r.x + r.w / 2.0).to_u64()
+        // The ring lies around the edge of the control and not in its middle column's rows away from it.
+        assert changed_in(plain, ringed, 540, middle, (r.y - 5.0).to_u64(), (r.y + 1.0).to_u64()) >= 2
+        assert changed_in(plain, ringed, 540, middle, (r.y + r.h + 8.0).to_u64(), 1080) == 0
+        // Opens the connection details and closes them again.
+        let details = page_id().child("details").child("summary")
+        for _ in 0..2 { d.click_on(details) }
+        assert !d.state.details_open && d.focused() == details
+        d.input(ui.engine.EV_MOVE, 2 * 16, 2 * 16)
+        assert changed_in(plain, d.picture(), 540, 270, 0, 1080) == 0
+    }
+}
+
+test "Enter and Space press the focused control" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(12, 740.0)
+        defer Desk.close(move d)
+        d.key(ui.engine.HOST_KEY_TAB)
+        d.key(ui.engine.HOST_KEY_ENTER)
+        assert d.sent == [Job.SwitchModel]
+        post_event(d.events, d.bell, .Done { job: .SwitchModel, error: .None })
+        d.run()
+        for _ in 0..3 { d.key(ui.engine.HOST_KEY_TAB) }
+        d.key(ui.engine.HOST_KEY_SPACE)
+        assert d.sent == [Job.SwitchModel, Job.Copy { id: "tx-11", text: "Transcript 11" }]
+        d.key(ui.engine.HOST_KEY_ENTER)
+        assert d.sent.len() == 3 && d.sent[2] == d.sent[1]
+        // Backwards over the first control to the last one, which opens the log.
+        for _ in 0..4 { d.back() }
+        d.key(ui.engine.HOST_KEY_SPACE)
+        assert d.state.logs_open
+        d.key(ui.engine.HOST_KEY_ENTER)
+        assert !d.state.logs_open
+    }
+}
+
+test "a key pressed right after Tab does not press the control before" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(3)
+        defer Desk.close(move d)
+        d.key(ui.engine.HOST_KEY_TAB)
+        let _ = d.runner.with_window(ui.app.MAIN) { mut w =>
+            let _ = w.post_event(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_TAB, 0)
+            let _ = w.post_event(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_TAB, 0)
+            let _ = w.post_event(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_SPACE, 0)
+        }
+        d.run()
+        assert !d.sent.contains(Job.SwitchModel) && !d.sent.contains(Job.Start)
+        assert d.focused() == clear_history_id()
+    }
+}
+
+test "the arrow keys, Page Up, Page Down, Home and End scroll the page, and the logbook and the log while they hold the focus" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(12, 740.0)
+        defer Desk.close(move d)
+        d.log(20)
+        d.state.logs_open = true
+        d.runner.invalidate_all()
+        d.run()
+        let page_most = d.overflow(12.0, 370.0)
+        let screen = 0.875 * d.rect(page_id()).h
+        d.key(ui.engine.HOST_KEY_DOWN)
+        assert d.state.places.page == 40.0
+        d.key(ui.engine.HOST_KEY_UP)
+        assert d.state.places.page == 0.0
+        d.key(ui.engine.HOST_KEY_PAGE_DOWN)
+        assert d.state.places.page == std.num.min<f32>(screen, page_most)
+        d.key(ui.engine.HOST_KEY_END)
+        assert (d.state.places.page - page_most).abs() < 0.6
+        d.key(ui.engine.HOST_KEY_PAGE_UP)
+        assert (d.state.places.page - std.num.max<f32>(page_most - screen, 0.0)).abs() < 0.6
+        d.key(ui.engine.HOST_KEY_HOME)
+        assert d.state.places.page == 0.0
+        // The first copy button.
+        for _ in 0..4 { d.key(ui.engine.HOST_KEY_TAB) }
+        let page = d.state.places.page
+        d.key(ui.engine.HOST_KEY_DOWN)
+        assert d.state.places.logbook == 40.0 && d.state.places.page == page
+        d.key(ui.engine.HOST_KEY_END)
+        let list = d.rect(logbook_id())
+        assert d.state.places.logbook > 200.0 && (d.state.places.logbook - d.overflow(list.x + 2.0, list.y + list.h / 2.0)).abs() < 0.6
+        // At the end of the logbook the page goes on.
+        d.key(ui.engine.HOST_KEY_DOWN)
+        assert d.state.places.page == page + 40.0
+        d.key(ui.engine.HOST_KEY_HOME)
+        assert d.state.places.logbook == 0.0
+        // The log is the last stop, and stands at its newest line.
+        d.click(4, 4)
+        while d.focused() != reel_id(.Log) { d.key(ui.engine.HOST_KEY_TAB) }
+        let newest = d.state.places.log
+        assert newest > 100.0
+        d.key(ui.engine.HOST_KEY_UP)
+        assert (d.state.places.log - (newest - 40.0)).abs() < 0.1
+        d.key(ui.engine.HOST_KEY_HOME)
+        assert d.state.places.log == 0.0
+        d.key(ui.engine.HOST_KEY_PAGE_DOWN)
+        assert (d.state.places.log - std.num.min<f32>(0.875 * 220.0, newest)).abs() < 0.6
+        d.key(ui.engine.HOST_KEY_END)
+        assert (d.state.places.log - newest).abs() < 0.6
+    }
+}
+
+/// Moves the pressed pointer from one point of the window to another and lets go.
+priv fn Desk.drag(mut d: Desk, x: i32, from: i32, to: i32) needs { ui.WindowHost, Native } {
+    d.input(ui.engine.EV_MOVE, x * 16, from * 16)
+    d.input(ui.engine.EV_DOWN, x * 16, from * 16)
+    d.input(ui.engine.EV_MOVE, x * 16, (from + to) / 2 * 16)
+    d.input(ui.engine.EV_MOVE, x * 16, to * 16)
+    d.input(ui.engine.EV_UP, x * 16, to * 16)
+}
+
+test "the bars of the page, the logbook and the log can be dragged, and a press beside the thumb goes a screen on" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(12, 740.0)
+        defer Desk.close(move d)
+        d.log(20)
+        d.state.logs_open = true
+        d.runner.invalidate_all()
+        d.run()
+        let bar = d.rect(reel_id(.Page).child("bar").child("strip"))
+        let x = (bar.x + 5.0).to_i32()
+        let top = bar.y.to_i32()
+        let most = d.overflow(12.0, 370.0)
+        d.drag(x, top + 20, top + 60)
+        let thumb = std.num.max<f32>(bar.h * bar.h / (bar.h + most), 28.0)
+        assert (d.state.places.page - 40.0 * most / (bar.h - thumb)).abs() < 1.0
+        d.drag(x, top + 70, top + 2000)
+        assert (d.state.places.page - most).abs() < 0.6
+        // The log stands at the foot of the page now.
+        let log = d.rect(reel_id(.Log).child("bar").child("strip"))
+        d.drag((log.x + 5.0).to_i32(), (log.y + log.h - 20.0).to_i32(), log.y.to_i32() - 500)
+        assert d.state.places.log == 0.0
+        d.click(x, top + 5)
+        assert (d.state.places.page - std.num.max<f32>(most - 0.875 * bar.h, 0.0)).abs() < 0.6
+        d.drag(x, top + (most * 0.0).to_i32() + 60, top - 2000)
+        let list = d.rect(reel_id(.Logbook).child("bar").child("strip"))
+        d.drag((list.x + 5.0).to_i32(), (list.y + 10.0).to_i32(), (list.y + 30.0).to_i32())
+        assert d.state.places.logbook > 20.0
+    }
+}
+
+test "the tray's Open puts a window without the focus in front by showing it anew, and leaves a focused one" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(1)
+        defer Desk.close(move d)
+        d.input(ui.engine.EV_FOCUS, 0, 0)
+        show(d.events, d.bell)
+        d.run()
+        follow_raise(mut d.runner, mut d.state)
+        assert !d.state.away
+        d.input(ui.engine.EV_BLUR, 0, 0)
+        show(d.events, d.bell)
+        d.run()
+        follow_raise(mut d.runner, mut d.state)
+        assert d.state.away && !d.state.raise
+        d.run()
+        assert d.runner.is_open(ui.app.MAIN)
+        follow_raise(mut d.runner, mut d.state)
+        assert !d.state.away && d.state.visible
+    }
+}
+
+/// The order in which a browser shows `text` when the base direction is from left to right: each run with its level.
+priv fn drawn_order(text: str) -> str needs { Native } {
+    let g = Glyphs {}
+    let _ = g.prepare_order(text)
+    let levels = g.line_levels(text, [text.clone()])
+    let runs = if levels.is_empty() { g.runs(text, 0, []) } else { g.runs(text, 0, levels[0]) }
+    reorder(mut runs)
+    let out = ""
+    for run in runs {
+        if !out.is_empty() { out.push("|") }
+        out.push(g.spelled(text[run.from..run.to].clone(), run.level))
+    }
+    out
+}
+
+test "mixed text is drawn in the order of the bidirectional algorithm" {
+    provide { Native } {
+        assert drawn_order("plain (text) 42.") == "plain (text) 42."
+        // A number stands left of the Hebrew before it, with the space between them on its right.
+        assert drawn_order("שלום 42 עולם.") == " עולם|42|שלום |."
+        assert drawn_order("abc אבג, דהו def") == "abc |אבג, דהו| def"
+        // The brackets belong to the Hebrew inside them when Hebrew comes before.
+        assert drawn_order("אבג (דהו) abc") == "אבג (דהו)| abc"
+        assert drawn_order("אבג 15:30") == "15:30|אבג "
+        assert drawn_order("אבג ١٢٫٣") == "١|٢|٫|٣|אבג "
+    }
+}
+
+test "a number that starts a line takes its direction from the letters before the break" {
+    provide { Native } {
+        let g = Glyphs {}
+        let text = "אבג דהו  42 אבג"
+        assert g.prepare_order(text)
+        let levels = g.line_levels(text, ["אבג דהו", "42 אבג"])
+        let runs = g.runs("42 אבג", 0, levels[1])
+        reorder(mut runs)
+        // The number is right of the letters that follow it.
+        assert runs.len() == 2 && runs[0].level == 1 && runs[1].level == 2 && runs[1].from == 0
     }
 }

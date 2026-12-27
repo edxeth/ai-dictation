@@ -20,11 +20,15 @@ pub struct Glyphs {
     /// `.None` for an emoji to draw as text.
     priv emoji: Map<str, Option<ui.ImageId>> = Map.new()
     priv registered: Set<u8> = Set.new()
+    /// For each text with parts from right to left, the embedding level of each byte.
+    priv levels: Map<str, Vec<u8>> = Map.new()
+    /// The mirrored forms of the brackets and signs in such texts.
+    priv mirrors: Map<u32, u32> = Map.new()
 }
 
 /// A part of a line that is drawn in one go.
 @derive(Copy, Eq, Show)
-priv enum Pen {
+enum Pen {
     Face { face: u8 }
     Picture { image: ui.ImageId }
     /// Not looked up yet: left blank for the one frame until it is.
@@ -32,7 +36,13 @@ priv enum Pen {
 }
 
 @derive(Copy)
-priv struct Run { from: u64, to: u64, pen: Pen }
+struct Run {
+    from: u64
+    to: u64
+    pen: Pen
+    /// The embedding level: an odd one runs from right to left.
+    level: u8
+}
 
 priv fn is_plain(text: str) -> bool {
     for i in 0..text.len() { if text.byte(i) >= 0x80 { return false } }
@@ -80,7 +90,7 @@ priv fn is_emoji(cluster: str) -> bool {
 /// Looks up what `text` needs. Returns whether anything new was found.
 fn Glyphs.prepare(mut g: Glyphs, mut w: ui.Window, text: str) -> bool needs { ui.WindowHost, Native } {
     if is_plain(text) { return false }
-    let news = false
+    let news = g.prepare_order(text)
     let lang = language(text)
     let at: u64 = 0
     while at < text.len() {
@@ -109,6 +119,37 @@ fn Glyphs.prepare(mut g: Glyphs, mut w: ui.Window, text: str) -> bool needs { ui
     news
 }
 
+/// Finds the reading order of `text`, once. Returns whether it is new.
+fn Glyphs.prepare_order(mut g: Glyphs, text: str) -> bool needs { Native } {
+    if g.levels.contains(text) || !has_right_to_left(text) { return false }
+    let levels: Vec<u8> = Vec.filled(text.len(), 0)
+    if Native.bidi(std.bytes.of_str(text), mut levels) == 0 { return false }
+    for c in text.chars() {
+        let sign: u32 = c
+        let other = Native.mirror(sign)
+        if other != sign { g.mirrors.insert(sign, other) }
+    }
+    g.levels.insert(text.clone(), move levels)
+    true
+}
+
+/// Whether the reading order of `text` needs a look: Hebrew, Arabic and their neighbours, their
+/// presentation forms, the marks that set a direction, and the scripts of plane 1.
+priv fn has_right_to_left(text: str) -> bool {
+    for c in text.chars() {
+        if (c >= 0x590 && c <= 0x8ff) || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return true }
+        if (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefc) || (c >= 0x10800 && c <= 0x10fff) || (c >= 0x1e800 && c <= 0x1efff) { return true }
+    }
+    false
+}
+
+/// Forgets the reading order of texts that are no longer shown.
+fn Glyphs.keep_orders(mut g: Glyphs, shown: Set<str>) {
+    let gone: Vec<str> = []
+    for text in g.levels.keys_view() { if !shown.contains(text) { gone.push(text.clone()) } }
+    for text in gone { let _ = g.levels.remove(text) }
+}
+
 priv fn Glyphs.find_face(mut g: Glyphs, mut w: ui.Window, c: u32, lang: u32) -> u8 needs { ui.WindowHost, Native } {
     let name: [u8; 256] = [0; 256]
     let number = Native.face_for(g.base, c, lang, mut name)
@@ -121,9 +162,10 @@ priv fn Glyphs.find_face(mut g: Glyphs, mut w: ui.Window, c: u32, lang: u32) -> 
     face
 }
 
-/// Splits a line at each change of font.
-priv fn Glyphs.runs(g: Glyphs, text: str, lang: u32) -> Vec<Run> {
+/// Splits a line at each change of font or direction. `levels` is empty for a line from left to right.
+fn Glyphs.runs(g: Glyphs, text: str, lang: u32, levels: [u8]) -> Vec<Run> {
     let runs: Vec<Run> = []
+    let after_alone = false
     let missing = if g.base.is_empty() { Pen.Face { face: 0 } } else { Pen.Blank }
     let at: u64 = 0
     while at < text.len() {
@@ -139,15 +181,83 @@ priv fn Glyphs.runs(g: Glyphs, text: str, lang: u32) -> Vec<Run> {
             let c = std.text.decode_char(text, at).c
             if c < 0x80 { Pen.Face { face: 0 } } else if g.faces.lookup(glyph_key(c, lang)) is .Some(face) { Pen.Face { face } } else { missing }
         }
+        let level: u8 = if levels.is_empty() { 0 } else { levels[at] }
+        // The renderer turns a run round that has Arabic digits or signs, but a number runs from left to
+        // right. Drawn one by one, its characters stay in their order.
+        let alone = !levels.is_empty() && level & 1 == 0 && has_right_to_left(cluster)
         let last = runs.len()
-        if last > 0 && (runs[last - 1].pen is .Face { .. }) && (runs[last - 1].pen == pen || joins(std.text.decode_char(text, at).c)) {
+        if last > 0 && !alone && !after_alone && runs[last - 1].level == level && (runs[last - 1].pen is .Face { .. }) && (runs[last - 1].pen == pen || joins(std.text.decode_char(text, at).c)) {
             runs[last - 1].to = end
         } else {
-            runs.push(Run { from: at, to: end, pen })
+            runs.push(Run { from: at, to: end, pen, level })
         }
+        after_alone = alone
         at = end
     }
     runs
+}
+
+/// Puts the runs of a line in the order in which they stand from left to right (rule L2 of the
+/// bidirectional algorithm).
+fn reorder(mut runs: Vec<Run>) {
+    let level: u8 = 0
+    for run in runs { level = std.num.max(level, run.level) }
+    while level > 0 {
+        let from: u64 = 0
+        while from < runs.len() {
+            let to = from
+            while to < runs.len() && runs[to].level >= level { to += 1 }
+            for i in 0..(to - from) / 2 {
+                let left = runs[from + i]
+                runs[from + i] = runs[to - 1 - i]
+                runs[to - 1 - i] = left
+            }
+            from = to + 1
+        }
+        level -= 1
+    }
+}
+
+/// The text of a run as the renderer has to get it. The renderer finds the direction of a run by its
+/// letters, so a part from right to left without letters is turned round and mirrored here.
+fn Glyphs.spelled(g: Glyphs, part: str, level: u8) -> str {
+    if level & 1 == 0 || has_right_to_left(part) { return part.clone() }
+    let clusters: Vec<str> = []
+    let at: u64 = 0
+    while at < part.len() {
+        let end = std.text.cluster_at(part, at).end
+        clusters.push(part[at..end].clone())
+        at = end
+    }
+    let out = ""
+    for i in 0..clusters.len() {
+        let cluster = clusters[clusters.len() - 1 - i]
+        for c in cluster.chars() { std.text.push_char(mut out, std.text.Char(g.mirrors.lookup(c) ?? c)) }
+    }
+    out
+}
+
+/// The levels of each line that `Glyphs.lines` made of `text`. Empty when all of it runs from left to
+/// right. The levels belong to the whole paragraph, because a number at the start of a line takes its
+/// direction from the letters before the break.
+fn Glyphs.line_levels(g: Glyphs, text: str, lines: Vec<str>) -> Vec<Vec<u8>> {
+    let .Some(levels) = g.levels.get_view(text) else { return [] }
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for line in lines {
+        // Only the spaces and the line end around a break are missing in the lines.
+        while at < text.len() && !line.is_empty() && (text.byte(at) == 0x20 || text.byte(at) == 0x0a) { at += 1 }
+        let own = levels.slice(at, at + line.len())
+        // Spaces at the end of a line stay at its end (rule L1).
+        let end = line.len()
+        while end > 0 && line.byte(end - 1) == 0x20 {
+            end -= 1
+            own[end] = 0
+        }
+        out.push(move own)
+        at += line.len()
+    }
+    out
 }
 
 priv fn pen_width<Msg>(mut v: ui.View<Msg>, text: str, pen: Pen, f: ui.Font) -> f32 {
@@ -161,7 +271,7 @@ priv fn pen_width<Msg>(mut v: ui.View<Msg>, text: str, pen: Pen, f: ui.Font) -> 
 fn Glyphs.measure<Msg>(g: Glyphs, mut v: ui.View<Msg>, text: str, lang: u32, f: ui.Font) -> f32 {
     if is_plain(text) { return v.measure_text(text, f) }
     let width: f32 = 0.0
-    for run in g.runs(text, lang) { width += pen_width(mut v, text[run.from..run.to], run.pen, f) }
+    for run in g.runs(text, lang, []) { width += pen_width(mut v, text[run.from..run.to], run.pen, f) }
     width
 }
 
@@ -205,6 +315,7 @@ fn speech<Msg>(mut v: ui.View<Msg>, g: Glyphs, key: str, text: str, f: ui.Font, 
     }
     let lang = language(text)
     let lines = g.lines(mut v, text, f, width)
+    let levels = g.line_levels(text, lines)
     let pitch = f.line_height
     let edge = 1.2 * f.size_pt
     v.stack(key, ui.Box.fixed(width, pitch * lines.len().to_f32())) { mut v =>
@@ -213,8 +324,10 @@ fn speech<Msg>(mut v: ui.View<Msg>, g: Glyphs, key: str, text: str, f: ui.Font, 
         for i in 0..lines.len() {
             let y = pitch * i.to_f32()
             let x: f32 = 0.0
-            for run in g.runs(lines[i], lang) {
-                let part = lines[i][run.from..run.to]
+            let runs = if i < levels.len() { g.runs(lines[i], lang, levels[i]) } else { g.runs(lines[i], lang, []) }
+            reorder(mut runs)
+            for run in runs {
+                let part = g.spelled(lines[i][run.from..run.to].clone(), run.level)
                 let w = pen_width(mut v, part, run.pen, f)
                 match run.pen {
                     .Face { face } => {

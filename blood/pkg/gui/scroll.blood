@@ -1,4 +1,4 @@
-/// The parts of the window that scroll, and their bars. Blood UI scrolls a group by itself but draws
+/// The parts of the window that scroll, their bars, and the way of the keyboard focus through them. Blood UI scrolls a group by itself but draws
 /// no bar, so the window reads after each turn where its groups stand and draws the bars from that.
 namespace lad.gui
 
@@ -17,14 +17,214 @@ fn page_id() -> ui.Id { ui.key("window").child("frame").child("shell").child("in
 fn logbook_id() -> ui.Id { page_id().child("logbook").child("list").child("view") }
 fn log_id() -> ui.Id { page_id().child("diagnostics").child("log").child("view") }
 
-/// Call after each turn of `runner`. Moves the log to its newest line when it changed, and draws
-/// again when something scrolled, so that the bars follow.
-fn follow_scrolling(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) {
+/// The parts that scroll.
+@derive(Copy, Eq, Show)
+pub enum Part { Page, Logbook, Log }
+
+fn Part.id(p: Part) -> ui.Id {
+    match p {
+        .Page => page_id()
+        .Logbook => logbook_id()
+        .Log => log_id()
+    }
+}
+
+fn Places.of(p: Places, part: Part) -> f32 {
+    match part {
+        .Page => p.page
+        .Logbook => p.logbook
+        .Log => p.log
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Roll { LineUp, LineDown, PageUp, PageDown, Top, Foot }
+
+/// What the user asked of the keyboard focus and of the parts that scroll. Only the scene knows where
+/// everything stands, so `follow_scrolling` carries it out after the turn.
+@derive(Copy, Eq, Show)
+pub enum Motion {
+    /// The keyboard focus goes to the next control, or with `back` to the one before.
+    Step { back: bool }
+    /// A key scrolls the part that holds the focus.
+    Roll { how: Roll }
+    /// The bar was dragged or its strip pressed.
+    Place { part: Part, to: f32 }
+}
+
+/// The keys that scroll, as in a browser.
+const ROLLS: [(ui.KeyIn, Roll); 6] = [
+    (.Up, .LineUp), (.Down, .LineDown), (.PageUp, .PageUp), (.PageDown, .PageDown), (.Home, .Top), (.End, .Foot),
+]
+
+/// Takes the Tab key from Blood UI, which steps only over controls inside the visible part. While a step
+/// waits, the keys that press a button do nothing, or they would press the control before.
+fn step_keys(s: State, mut v: ui.View<Msg>) {
+    v.key(.Tab, ui.Mods {}, .Move { motion: .Step { back: false } })
+    v.key(.Tab, ui.Mods { shift: true }, .Move { motion: .Step { back: true } })
+    for motion in s.motions {
+        if motion is .Step { .. } {
+            v.key(.Enter, ui.Mods {}, .Rest)
+            v.key(.Space, ui.Mods {}, .Rest)
+            return
+        }
+    }
+}
+
+fn scroll_keys(mut v: ui.View<Msg>) {
+    for pair in ROLLS { v.key(pair.0, ui.Mods {}, .Move { motion: .Roll { how: pair.1 } }) }
+}
+
+/// A control in the order of the Tab key, and the part that it lies in.
+@derive(Copy)
+struct Stop { id: ui.Id, part: Part }
+
+/// The controls that the keyboard can reach now, in reading order.
+priv fn stops(s: State, scene: ui.Scene<Msg>) -> Vec<Stop> {
+    let out: Vec<Stop> = []
+    if s.confirming {
+        out.push(Stop { id: keep_history_id(), part: .Page })
+        out.push(Stop { id: confirm_clear_id(), part: .Page })
+        return out
+    }
+    if s.overlay().is_some() {
+        if s.session.phase is .Starting && s.can_toggle() { out.push(Stop { id: cancel_start_id(), part: .Page }) }
+        return out
+    }
+    let actions = page_id().child("capture").child("controls").child("actions")
+    if s.can_switch() { out.push(Stop { id: actions.child("switch"), part: .Page }) }
+    if s.can_toggle() { out.push(Stop { id: actions.child("toggle"), part: .Page }) }
+    if s.can_clear() { out.push(Stop { id: clear_history_id(), part: .Page }) }
+    // A part that scrolls and holds no control is a stop itself, so that the keys can scroll it.
+    if !s.has_copies() && scrolls(scene, .Logbook) { out.push(Stop { id: reel_id(.Logbook), part: .Logbook }) }
+    let count = s.session.history.len()
+    for i in 0..std.num.min(count, s.shown) {
+        let item = s.session.history[count - 1 - i]
+        if !item.text.is_empty() { out.push(Stop { id: logbook_id().child(item.id).child("head").child("copy"), part: .Logbook }) }
+    }
+    if count > s.shown { out.push(Stop { id: page_id().child("logbook").child("more"), part: .Page }) }
+    out.push(Stop { id: page_id().child("details").child("summary"), part: .Page })
+    out.push(Stop { id: page_id().child("diagnostics").child("summary"), part: .Page })
+    if scrolls(scene, .Log) { out.push(Stop { id: reel_id(.Log), part: .Log }) }
+    out
+}
+
+/// The box around a part and its bar.
+fn reel_id(p: Part) -> ui.Id {
+    match p {
+        .Page => ui.key("window").child("frame").child("shell").child("inset").child("cards")
+        .Logbook => page_id().child("logbook").child("list")
+        .Log => page_id().child("diagnostics").child("log")
+    }
+}
+
+priv fn scrolls(scene: ui.Scene<Msg>, p: Part) -> bool { scene.rect_of(reel_id(p).child("bar")).is_some() }
+
+/// The visible part of the window in which a control of `part` can be seen, as it was last drawn.
+priv fn frame_of(scene: ui.Scene<Msg>, part: Part) -> ui.Rect { scene.rect_of(part.id()) ?? ui.Rect.zero() }
+
+/// Scrolls `part` by `by` points. The next layout keeps it inside its content.
+priv fn roll(mut scene: ui.Scene<Msg>, part: Part, by: f32) {
+    let _ = scene.eph.scroll_by(part.id(), by, PAST_END, scene.now_ns)
+}
+
+/// Free room between a control that was scrolled into view and the edge, for its ring.
+const MARGIN: f32 = 12.0
+
+/// How far to scroll so that a box from `y`, `h` points high, lies inside `frame`.
+priv fn nudge(y: f32, h: f32, frame: ui.Rect) -> f32 {
+    let margin = std.num.max<f32>(std.num.min<f32>(MARGIN, (frame.h - h) / 2.0), 0.0)
+    if y < frame.y + margin || h > frame.h { return y - frame.y - margin }
+    std.num.max<f32>(y + h + margin - frame.y - frame.h, 0.0)
+}
+
+/// Scrolls until a control can be seen. `drawn` holds the places at which the scene was drawn, because
+/// an earlier motion of the same turn may have scrolled since.
+priv fn reveal(mut scene: ui.Scene<Msg>, drawn: Places, stop: Stop) {
+    let .Some(r) = scene.rect_of(stop.id) else { return }
+    let y = r.y - (scene.scroll_of(page_id()) - drawn.page)
+    let page = frame_of(scene, .Page)
+    // The logbook and the log are stops themselves only as a whole.
+    if stop.part is .Logbook && stop.id != reel_id(.Logbook) {
+        let frame = frame_of(scene, .Logbook)
+        frame.y -= scene.scroll_of(page_id()) - drawn.page
+        y -= scene.scroll_of(logbook_id()) - drawn.logbook
+        let before = scene.scroll_of(logbook_id())
+        roll(mut scene, .Logbook, nudge(y, r.h, frame))
+        y -= scene.scroll_of(logbook_id()) - before
+    }
+    roll(mut scene, .Page, nudge(y, r.h, page))
+}
+
+/// How far a part can scroll, or 0 where it is out of sight. Measured at its left edge, where nothing
+/// smaller that scrolls lies over it.
+priv fn reach(scene: ui.Scene<Msg>, part: Part) -> f32 {
+    let r = frame_of(scene, part)
+    let page = frame_of(scene, .Page)
+    let top = std.num.max<f32>(r.y, page.y)
+    let foot = std.num.min<f32>(r.y + r.h, page.y + page.h)
+    if foot <= top { return 0.0 }
+    match scene.scroll_range(r.x + 1.0, (top + foot) / 2.0) {
+        .Some(range) => range.most
+        .None => 0.0
+    }
+}
+
+/// Scrolls the part that holds the focus. At its end the page goes on, as in a browser.
+priv fn turn(mut scene: ui.Scene<Msg>, part: Part, how: Roll) {
+    let at = scene.scroll_of(part.id())
+    let most = reach(scene, part)
+    // A browser goes a screen on but leaves an eighth of it.
+    let screen = 0.875 * frame_of(scene, part).h
+    let to = std.num.max<f32>(std.num.min<f32>(match how {
+        .LineUp => at - 40.0
+        .LineDown => at + 40.0
+        .PageUp => at - screen
+        .PageDown => at + screen
+        .Top => 0.0
+        .Foot => most
+    }, most), 0.0)
+    if (to - at).abs() < 0.5 && !(part is .Page) {
+        turn(mut scene, .Page, how)
+        return
+    }
+    roll(mut scene, part, to - at)
+}
+
+/// Carries out what the user asked. Returns the control that gets the keyboard focus.
+priv fn carry_out(mut scene: ui.Scene<Msg>, mut s: State) -> Option<ui.Id> {
+    if !scene.focused().is_none() { s.stop = scene.focused() }
+    let goal: Option<ui.Id> = .None
+    for motion in std.mem.take(mut s.motions) {
+        let all = stops(s, scene)
+        let here: Option<u64> = .None
+        for i in 0..all.len() { if all[i].id == s.stop { here = .Some(i) } }
+        match motion {
+            .Step { back } => {
+                if all.is_empty() { continue }
+                let n = all.len()
+                let next = if here is .Some(i) { (i + (if back { n - 1 } else { 1 })) % n } else if back { n - 1 } else { 0 }
+                // A panel over the window stands still.
+                if !s.confirming && s.overlay().is_none() { reveal(mut scene, s.places, all[next]) }
+                s.stop = all[next].id
+                goal = .Some(s.stop)
+            }
+            .Roll { how } => turn(mut scene, if here is .Some(i) { all[i].part } else { .Page }, how)
+            .Place { part, to } => roll(mut scene, part, to - scene.scroll_of(part.id()))
+        }
+    }
+    goal
+}
+
+/// Call after each turn of `runner`. Carries out the motions that the user asked for, moves the log to
+/// its newest line when it changed, and draws again when something scrolled, so that the bars follow.
+fn follow_scrolling(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } {
     let .Some(ix) = runner.find_slot(ui.app.MAIN) else { return }
     let .Some(slot) = runner.take_slot(ix) else { return }
+    let goal = if s.motions.is_empty() { Option<ui.Id>.None } else { carry_out(mut slot.session.scene, mut s) }
     if s.log_grew {
         s.log_grew = false
-        let _ = slot.session.scene.eph.scroll_by(log_id(), PAST_END, PAST_END, slot.session.scene.now_ns)
+        roll(mut slot.session.scene, .Log, PAST_END)
     }
     let now = Places {
         page: slot.session.scene.scroll_of(page_id())
@@ -32,7 +232,11 @@ fn follow_scrolling(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) {
         log: slot.session.scene.scroll_of(log_id())
     }
     runner.restore_slot(ix, move slot)
-    if now == s.places { return }
+    if goal is .Some(id) {
+        let _ = runner.send(mut s, ui.app.MAIN, .Rest, { mut _s, move _msg, mut cmds => cmds.focus(id) })
+    } else if now == s.places {
+        return
+    }
     s.places = now
     runner.invalidate(ui.app.MAIN)
     runner.wake_now()
@@ -44,6 +248,7 @@ const BAR_STRIP: f32 = 10.0
 /// A part that scrolls, as it is drawn now.
 @derive(Copy)
 struct Reel {
+    part: Part
     /// How far it is scrolled.
     at: f32
     /// The visible height and the whole height.
@@ -51,21 +256,44 @@ struct Reel {
     content: f32
     /// The left edge of the bar's strip.
     bar_x: f32
+    /// Where the part stood when the user took hold of its bar.
+    held: f32
 }
+
+// Half a point of overflow is a rounding error and not hidden content.
+fn Reel.overflows(r: Reel) -> bool { r.content - r.view > 0.5 }
 
 /// A column that is `r.view` points high and scrolls when `body` is higher, with a bar in that case.
 fn reel(mut v: ui.View<Msg>, key: str, r: Reel, style: ui.StyleId, inside: ui.Box, body: |mut ui.View<Msg>| -> ()) {
     v.stack(key, ui.Box { style, h: .Fixed { pt: r.view } }) { mut v =>
         v.scroll("view", ui.Box { h: .Fixed { pt: r.view }, ..inside }) { mut v => body(mut v) }
-        let most = r.content - r.view
-        // Half a point of overflow is a rounding error and not hidden content.
-        if most > 0.5 {
-            let h = std.num.min<f32>(std.num.max<f32>(r.view * r.view / r.content, 28.0), r.view)
-            let y = (r.view - h) * std.num.min<f32>(r.at / most, 1.0)
-            v.col("bar", ui.Box { w: .Hug, pad: ui.Insets { left: r.bar_x + 2.0, top: y + 2.0 } }) { mut v =>
-                let thumb = v.style(ui.Style { bg: .Some(tint(ACCENT, 0.3)), radius: 3.0 })
-                v.rect("thumb", ui.Box { style: thumb, ..ui.Box.fixed(BAR_STRIP - 4.0, h - 4.0) })
-                v.decorative()
+        if r.overflows() { bar(mut v, r) }
+    }
+}
+
+priv fn bar(mut v: ui.View<Msg>, r: Reel) {
+    let most = r.content - r.view
+    let h = std.num.min<f32>(std.num.max<f32>(r.view * r.view / r.content, 28.0), r.view)
+    let free = r.view - h
+    let y = free * std.num.min<f32>(r.at / most, 1.0)
+    v.col("bar", ui.Box { w: .Hug, pad: ui.Insets { left: r.bar_x } }) { mut v =>
+        v.col("strip", ui.Box { pad: ui.Insets { left: 2.0, top: y + 2.0 }, ..ui.Box.fixed(BAR_STRIP, r.view) }) { mut v =>
+            let thumb = v.style(ui.Style { bg: .Some(tint(ACCENT, 0.3)), radius: 3.0 })
+            v.rect("thumb", ui.Box { style: thumb, ..ui.Box.fixed(BAR_STRIP - 4.0, h - 4.0) })
+            v.decorative()
+        }
+        v.on_drag { e =>
+            match e.kind {
+                .Start => {
+                    // A press beside the thumb goes one screen towards it.
+                    let at = e.y - e.rect.y
+                    let to = if at < y { r.at - 0.875 * r.view } else if at > y + h { r.at + 0.875 * r.view } else { r.at }
+                    .Some(Msg.Grab { part: r.part, to: std.num.max<f32>(std.num.min<f32>(to, most), 0.0) })
+                }
+                .Move => if free > 0.0 {
+                    .Some(Msg.Move { motion: .Place { part: r.part, to: std.num.max<f32>(std.num.min<f32>(r.held + e.dy * most / free, most), 0.0) } })
+                } else { .None }
+                _ => .None
             }
         }
     }

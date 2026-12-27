@@ -78,6 +78,48 @@ priv fn shoot(folder: str, name: str, move state: lad.gui.State, w: f32 = 540.0,
     taken
 }
 
+/// The Arabic and Hebrew cases of the look review and a few with digits, Latin text and punctuation.
+const MIXED: [str; 8] = [
+    "في صباح يوم الخميس سنراجع المسودة الأخيرة من التقرير السنوي، ثم نرسلها إلى جميع أعضاء الفريق قبل نهاية الأسبوع. يرجى التأكد من أن الأرقام محدثة وأن الجداول واضحة قبل الساعة العاشرة صباحا.",
+    "Version 2.5 ships Friday: أرسل التقرير رقم 42 إلى الفريق قبل الساعة 15:30 please.",
+    "שלום לכולם. הפגישה נדחתה ליום חמישי בשעה 10, נא לאשר הגעה.",
+    "مرحبا بالعالم، هذا نص قصير.",
+    "אבג (דהו) abc, then עברית [2] and «טקסט».",
+    "Open settings.json ثم اضغط على Save (مرتين) 3-5 مرات.",
+    "المبلغ ١٢٣٫٥ أو 99.5% من 1,250 دولار!",
+    "שלום 🎉 עולם 123",
+]
+
+/// Writes one picture for each control that the Tab key reaches, in a window that is `h` points high.
+priv fn tour(folder: str, prefix: str, move state: lad.gui.State, h: f32, names: [str]) -> bool needs { ui.WindowHost, lad.gui.Native } {
+    let runner = ui.app.Runner.open_headless<ui.app.Main, lad.gui.Msg>()
+    defer runner.close()
+    let ok = true
+    for turn in 0..4 + 4 * names.len() {
+        runner.wake_now()
+        let _ = runner.next(
+            mut state,
+            { _, mut shell => shell.window(ui.app.MAIN, "AI Dictation", 540.0, h) },
+            { _, s, mut v => lad.gui.draw(s, mut v) },
+            { mut s, move msg, mut _cmds => s.act(move msg, { move _job => {} }) },
+        )
+        lad.gui.follow_scrolling(mut runner, mut state)
+        let _ = runner.with_window(ui.app.MAIN) { mut window =>
+            if turn == 0 {
+                lad.gui.register_fonts(mut window, mut state.glyphs)
+                let _ = state.prepare_text(mut window)
+            }
+            if turn >= 7 && turn % 4 == 3 {
+                let i = (turn - 7) / 4
+                ok = window.screenshot("$folder/$prefix-${10 + i}-${names[i]}.png") && ok
+            }
+            if turn % 4 == 3 { let _ = window.post_event(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_TAB, 0) }
+        }
+        if turn == 0 { runner.invalidate_all() }
+    }
+    ok
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, lad.gui.Native } {
         let args = std.os.args()
@@ -119,6 +161,20 @@ pub fn main() -> u8 {
         ok = shoot(to, "narrow-scrolled", seen(at(.Idle)), 400.0, 1080.0, 120.0) && ok
         ok = shoot(to, "wide", seen(at(.Idle)), 1000.0, 1080.0) && ok
         ok = shoot(to, "very-wide", seen(at(.Idle)), 1600.0, 1080.0) && ok
+        let mixed: Vec<lad.gui.Item> = []
+        for i in 0..MIXED.len() { mixed.push(item("m-${MIXED.len() - i}", "4:1${MIXED.len() - i}:00 PM · cuda", MIXED[MIXED.len() - 1 - i])) }
+        ok = shoot(to, "right-to-left", seen(lad.gui.Session { history: move mixed, ..at(.Idle) }), 540.0, 1800.0) && ok
+        let all = seen(lad.gui.Session { log: ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "newest"], ..at(.Idle) })
+        all.logs_open = true
+        let names = [
+            "switch-model", "record", "clear-history", "copy-1", "copy-2", "copy-4", "copy-5", "copy-6", "copy-7", "copy-8", "copy-9", "copy-10",
+            "show-10-more", "connection-details", "bridge-logs", "log", "switch-model-again",
+        ]
+        ok = tour(to, "focus", move all, 740.0, names) && ok
+        let asked = seen(at(.Idle))
+        asked.confirming = true
+        ok = tour(to, "focus-dialog", move asked, 740.0, ["cancel", "clear", "cancel-again"]) && ok
+        ok = tour(to, "focus-starting", seen(at(.Starting)), 740.0, ["cancel-loading"]) && ok
         if ok { 0 } else {
             std.sys.Stdio.eprintln("shots: a picture could not be written to $to")
             1

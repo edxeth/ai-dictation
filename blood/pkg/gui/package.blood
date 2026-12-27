@@ -13,7 +13,7 @@ Package {
         symbols: ["lad_gui_*"]
         common: Link { c_sources: ["native/host.c"] }
         linux: Link { 
-            c_sources: ["native/cue_linux.c", "native/text_linux.c"]
+            c_sources: ["native/cue_linux.c", "native/text_linux.c", "native/bidi_linux.c"]
             c_flags: ["-I/usr/include/pipewire-0.3", "-I/usr/include/spa-0.2", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz"]
             libs: ["fontconfig", "freetype", "harfbuzz"]
         }
