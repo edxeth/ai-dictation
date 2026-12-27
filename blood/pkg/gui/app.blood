@@ -207,6 +207,7 @@ priv fn run_window(move settings: Settings, jobs: std.sync.Channel<Job>, events:
         follow_raise(mut runner, mut state)
         icon.follow(state, remotes)
         follow_scrolling(mut runner, mut state)
+        follow_pointer(mut runner, state)
         if !ready {
             ready = runner.with_window(ui.app.MAIN) { mut w => register_fonts(mut w, mut state.glyphs) }
             state.new_text = true

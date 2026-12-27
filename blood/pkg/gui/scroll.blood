@@ -77,7 +77,12 @@ fn scroll_keys(mut v: ui.View<Msg>) {
 
 /// A control in the order of the Tab key, and the part that it lies in.
 @derive(Copy)
-struct Stop { id: ui.Id, part: Part }
+struct Stop {
+    id: ui.Id
+    part: Part
+    /// The logbook entry of a copy button, which has to be seen with it.
+    entry: ui.Id = ui.Id.none()
+}
 
 /// The controls that the keyboard can reach now, in reading order.
 priv fn stops(s: State, scene: ui.Scene<Msg>) -> Vec<Stop> {
@@ -100,7 +105,8 @@ priv fn stops(s: State, scene: ui.Scene<Msg>) -> Vec<Stop> {
     let count = s.session.history.len()
     for i in 0..std.num.min(count, s.shown) {
         let item = s.session.history[count - 1 - i]
-        if !item.text.is_empty() { out.push(Stop { id: logbook_id().child(item.id).child("head").child("copy"), part: .Logbook }) }
+        let entry = logbook_id().child(item.id)
+        if !item.text.is_empty() { out.push(Stop { id: entry.child("head").child("copy"), part: .Logbook, entry }) }
     }
     if count > s.shown { out.push(Stop { id: page_id().child("logbook").child("more"), part: .Page }) }
     out.push(Stop { id: page_id().child("details").child("summary"), part: .Page })
@@ -138,22 +144,27 @@ priv fn nudge(y: f32, h: f32, frame: ui.Rect) -> f32 {
     std.num.max<f32>(y + h + margin - frame.y - frame.h, 0.0)
 }
 
-/// Scrolls until a control can be seen. `drawn` holds the places at which the scene was drawn, because
+/// Scrolls until a control can be seen, and the logbook entry that it copies. `drawn` holds the places at which the scene was drawn, because
 /// an earlier motion of the same turn may have scrolled since.
 priv fn reveal(mut scene: ui.Scene<Msg>, drawn: Places, stop: Stop) {
     let .Some(r) = scene.rect_of(stop.id) else { return }
     let y = r.y - (scene.scroll_of(page_id()) - drawn.page)
+    let h = r.h
     let page = frame_of(scene, .Page)
-    // The logbook and the log are stops themselves only as a whole.
-    if stop.part is .Logbook && stop.id != reel_id(.Logbook) {
+    if scene.rect_of(stop.entry) is .Some(entry) {
         let frame = frame_of(scene, .Logbook)
         frame.y -= scene.scroll_of(page_id()) - drawn.page
-        y -= scene.scroll_of(logbook_id()) - drawn.logbook
-        let before = scene.scroll_of(logbook_id())
-        roll(mut scene, .Logbook, nudge(y, r.h, frame))
-        y -= scene.scroll_of(logbook_id()) - before
+        // The entry goes first. One that is higher than the logbook shows its top, and in a very low
+        // logbook that is not enough for the button.
+        for box in [entry, r] {
+            let at = box.y - (scene.scroll_of(page_id()) - drawn.page) - (scene.scroll_of(logbook_id()) - drawn.logbook)
+            roll(mut scene, .Logbook, nudge(at, box.h, frame))
+        }
+        let top = entry.y - (scene.scroll_of(page_id()) - drawn.page) - (scene.scroll_of(logbook_id()) - drawn.logbook)
+        y = std.num.max<f32>(top, frame.y)
+        h = std.num.max<f32>(std.num.min<f32>(top + entry.h, frame.y + frame.h) - y, 0.0)
     }
-    roll(mut scene, .Page, nudge(y, r.h, page))
+    roll(mut scene, .Page, nudge(y, h, page))
 }
 
 /// How far a part can scroll, or 0 where it is out of sight. Measured at its left edge, where nothing

@@ -580,3 +580,245 @@ test "a number that starts a line takes its direction from the letters before th
         assert runs.len() == 2 && runs[0].level == 1 && runs[1].level == 2 && runs[1].from == 0
     }
 }
+
+/// Whether all of a logbook entry can be seen in the logbook and on the page.
+priv fn Desk.whole_entry(mut d: Desk, id: str) -> bool {
+    let r = d.rect(logbook_id().child(id))
+    let list = d.rect(logbook_id())
+    let page = d.rect(page_id())
+    r.h > 0.0 && r.y >= std.num.max<f32>(list.y, page.y) && r.y + r.h <= std.num.min<f32>(list.y + list.h, page.y + page.h)
+}
+
+test "Tab and Shift+Tab show the whole entry whose copy button has the focus" {
+    provide { ui.WindowHost, Native } {
+        for height in [740.0f32, 1080.0] {
+            let d = Desk.open(0, height)
+            defer Desk.close(move d)
+            let history: Vec<Item> = []
+            for i in 0..10u64 {
+                // One, two and three lines.
+                let text = "Transcript $i"
+                for _ in 0..(i % 3) * 5 { text.push(" with more words") }
+                history.push(Item { id: "tx-$i", caption: "4:00:00 PM", text })
+            }
+            post_event(d.events, d.bell, .Seen { session: Session { phase: .Idle, model_loaded: true, history: move history }, saved: .Whisper })
+            d.run()
+            for _ in 0..3 { d.key(ui.engine.HOST_KEY_TAB) }
+            for i in 0..10u64 {
+                d.key(ui.engine.HOST_KEY_TAB)
+                assert d.focused() == logbook_id().child("tx-${9 - i}").child("head").child("copy")
+                assert d.whole_entry("tx-${9 - i}")
+            }
+            for i in 1..10u64 {
+                d.back()
+                assert d.focused() == logbook_id().child("tx-$i").child("head").child("copy")
+                assert d.whole_entry("tx-$i")
+            }
+        }
+    }
+}
+
+/// The key of the shortcuts, Control or Command, in the modifiers of a posted key.
+const COMMAND: u32 = 1
+
+priv fn Desk.press_copy(mut d: Desk) needs { ui.WindowHost, Native } {
+    let _ = d.runner.with_window(ui.app.MAIN) { mut w => let _ = w.post_event(ui.engine.EV_KEY, COMMAND, 0x63, 0) }
+    d.run()
+}
+
+/// Drags the pointer from one point of a control to another, given from its top left corner.
+priv fn Desk.sweep(mut d: Desk, id: ui.Id, from: (f32, f32), to: (f32, f32)) needs { ui.WindowHost, Native } {
+    let r = d.rect(id)
+    assert r.h > 0.0
+    let at: fn(f32) -> i32 = { x => (x * 16.0).to_i32() }
+    d.input(ui.engine.EV_MOVE, at(r.x + from.0), at(r.y + from.1))
+    d.input(ui.engine.EV_DOWN, at(r.x + from.0), at(r.y + from.1))
+    d.input(ui.engine.EV_MOVE, at(r.x + to.0), at(r.y + to.1))
+    d.input(ui.engine.EV_UP, at(r.x + to.0), at(r.y + to.1))
+}
+
+test "the bridge address, its command, the log and a transcript can be selected with the mouse and copied" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(2)
+        defer Desk.close(move d)
+        d.log(4)
+        d.state.details_open = true
+        d.state.logs_open = true
+        d.runner.invalidate_all()
+        d.run()
+        d.key(ui.engine.HOST_KEY_END)
+        let details = page_id().child("details")
+        let texts: Vec<(ui.Id, str)> = [
+            (details.child("url"), "http://127.0.0.1:9001"),
+            (details.child("command").child("text"), "local-ai-dictation bridge --host 127.0.0.1 --port 9001 --backend whisper"),
+            (log_id().child("text"), "line 0\nline 1\nline 2\nline 3"),
+            (logbook_id().child("tx-1").child("body"), "Transcript 1"),
+        ]
+        for i in 0..texts.len() {
+            let (id, text) = texts[i]
+            let r = d.rect(id)
+            let before = d.picture()
+            // From above the first letter to below the last one.
+            d.sweep(id, (0.5, 2.0), (r.w - 1.0, r.h - 1.0))
+            assert d.picture() != before
+            assert d.sent.len() == i
+            d.press_copy()
+            assert d.sent.len() == i + 1
+            assert d.sent[i] == Job.Copy { id: "", text: text.clone() }
+        }
+    }
+}
+
+/// The text that Ctrl+C copies now, or nothing.
+priv fn Desk.copied(mut d: Desk) -> str needs { ui.WindowHost, Native } {
+    let before = d.sent.len()
+    d.press_copy()
+    if d.sent.len() == before { return "" }
+    match d.sent[before] {
+        .Copy { text, .. } => text.clone()
+        _ => "another job"
+    }
+}
+
+test "a drag selects the letters between its ends in both directions, and a press beside the text ends the selection" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(1)
+        defer Desk.close(move d)
+        d.state.details_open = true
+        d.runner.invalidate_all()
+        d.run()
+        let id = page_id().child("details").child("command").child("text")
+        // Letters of one width: "local-ai-dictation" is 18 of them.
+        let step: f32 = 0.0
+        let _ = d.runner.with_window(ui.app.MAIN) { mut w =>
+            register_fonts(mut w, mut d.state.glyphs)
+            for family in MONO { if step == 0.0 && w.font(99, family, 0) { step = w.measure_text("0123456789", 13.0, 0, family) / 10.0 } }
+        }
+        d.runner.invalidate_all()
+        d.run()
+        let plain = d.picture()
+        for ends in [(0.0f32, 18.0f32), (18.0, 0.0)] {
+            d.sweep(id, (ends.0 * step + 0.4, 9.0), (ends.1 * step + 0.4, 9.0))
+            assert d.copied() == "local-ai-dictation"
+        }
+        assert d.picture() != plain
+        d.click(4, 300)
+        assert d.copied() == "" && d.state.picked.is_none()
+        d.input(ui.engine.EV_MOVE, 2 * 16, 2 * 16)
+        assert d.picture() == plain
+        // A press on a text without a drag selects nothing.
+        d.click_on(id)
+        assert d.copied() == ""
+    }
+}
+
+test "a selection goes on over lines that the wheel brings into view, and stays when its text scrolls away" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(1)
+        defer Desk.close(move d)
+        d.log(40)
+        d.state.logs_open = true
+        d.runner.invalidate_all()
+        d.run()
+        d.key(ui.engine.HOST_KEY_END)
+        let frame = d.rect(log_id())
+        let (x, y) = ((frame.x + 16.0).to_i32(), (frame.y + 100.0).to_i32())
+        d.wheel(x, y, -5000)
+        assert d.state.places.log == 0.0
+        let text = d.rect(log_id().child("text"))
+        d.input(ui.engine.EV_DOWN, (text.x * 16.0).to_i32() + 4, (text.y * 16.0).to_i32() + 40)
+        d.input(ui.engine.EV_SCROLL, 0, -5000 * 16)
+        d.input(ui.engine.EV_MOVE, (frame.x + frame.w - 40.0).to_i32() * 16, (frame.y + frame.h - 20.0).to_i32() * 16)
+        d.input(ui.engine.EV_UP, (frame.x + frame.w - 40.0).to_i32() * 16, (frame.y + frame.h - 20.0).to_i32() * 16)
+        assert d.state.places.log > 500.0
+        assert d.copied() == d.state.log_text()
+        d.wheel(100, 60, -5000)
+        d.wheel(x, y, -5000)
+        assert d.copied() == d.state.log_text()
+    }
+}
+
+test "text with Hebrew, emoji and broken lines is copied as it was written" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(0)
+        defer Desk.close(move d)
+        let text = "Version 2.5 👩‍💻: שלום לכולם. הפגישה נדחתה ליום חמישי בשעה 10, נא לאשר הגעה.\n\nThe  last line."
+        post_event(d.events, d.bell, .Seen { session: Session { phase: .Idle, history: [Item { id: "a", caption: "4:00:00 PM", text: text.clone() }] }, saved: .Whisper })
+        d.run()
+        let _ = d.runner.with_window(ui.app.MAIN) { mut w =>
+            register_fonts(mut w, mut d.state.glyphs)
+            let _ = d.state.prepare_text(mut w)
+        }
+        d.runner.invalidate_all()
+        d.run()
+        let id = logbook_id().child("a").child("body")
+        let r = d.rect(id)
+        d.sweep(id, (0.0, 5.0), (r.w, r.h + 5.0))
+        assert d.copied() == text
+        // From any point to any other: always a part of the text.
+        for i in 1..12u64 {
+            d.sweep(id, (33.0 * i.to_f32(), 10.0), (30.0 * (12 - i).to_f32(), 34.0))
+            assert text.contains(d.copied())
+        }
+    }
+}
+
+test "selected text reaches the clipboard program" {
+    provide { std.sys.Host, Native, ui.WindowHost, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("lad-gui")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = temp.path()
+        for name in ["wl-copy", "wl-paste"] {
+            let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/$name"), .CreateNew, 0x1ed)? // 0755
+            defer std.sys.Fs.close(move file)?
+            std.sys.Fs.write_all(file, "#!/bin/sh\n/bin/cat > \"$$0.input\"\n")?
+        }
+        let d = Desk.open(2)
+        defer Desk.close(move d)
+        d.log(3)
+        d.state.details_open = true
+        d.state.logs_open = true
+        d.runner.invalidate_all()
+        d.run()
+        d.key(ui.engine.HOST_KEY_END)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", folder)
+            std.sys.Env.Test.set("WAYLAND_DISPLAY", "none")
+            for id in [page_id().child("details").child("command").child("text"), log_id().child("text"), logbook_id().child("tx-0").child("body")] {
+                let r = d.rect(id)
+                d.sweep(id, (0.0, 2.0), (r.w - 1.0, r.h - 1.0))
+                d.press_copy()
+                let job = d.sent[d.sent.len() - 1].clone()
+                let jobs = std.sync.Channel.new<Job>(0)
+                let _ = jobs.send(job.clone())
+                std.sync.Channel.close(jobs)
+                work(Endpoint.parse(""), jobs, d.events, d.bell)
+                std.sync.Channel.release(move jobs)
+                assert job is .Copy { text, .. } && std.sys.Fs.read_text("$folder/wl-copy.input")? == text && !text.is_empty()
+            }
+            d.run()
+            assert d.state.failure.is_none()
+        }
+    }
+}
+
+/// The control under the pointer.
+priv fn Desk.hovered(mut d: Desk) -> ui.Id {
+    let .Some(slot) = d.runner.take_slot(0) else { return ui.Id.none() }
+    let id = slot.session.scene.hovered()
+    d.runner.restore_slot(0, move slot)
+    id
+}
+
+test "the pointer is a text pointer over text that can be selected, and only there" {
+    provide { ui.WindowHost, Native } {
+        let d = Desk.open(2)
+        defer Desk.close(move d)
+        let entry = logbook_id().child("tx-1")
+        for (id, over) in [(entry.child("body"), true), (entry.child("head").child("copy"), false), (entry.child("body"), true), (clear_history_id(), false)] {
+            let r = d.rect(id)
+            d.input(ui.engine.EV_MOVE, (r.x + 5.0).to_i32() * 16, (r.y + 5.0).to_i32() * 16)
+            assert is_words(d.state, d.hovered()) == over
+        }
+    }
+}

@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,7 +22,10 @@ static bool open_bidi(void) {
     if (tried) return ready;
     tried = true;
     void *lib = dlopen("libfribidi.so.0", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) return false;
+    if (!lib) {
+        fprintf(stderr, "local-ai-dictation: right-to-left text will be in the wrong order: %s\n", dlerror());
+        return false;
+    }
     bidi.types = (__typeof__(bidi.types))dlsym(lib, "fribidi_get_bidi_types");
     bidi.brackets = (__typeof__(bidi.brackets))dlsym(lib, "fribidi_get_bracket_types");
     bidi.levels = (__typeof__(bidi.levels))dlsym(lib, "fribidi_get_par_embedding_levels_ex");

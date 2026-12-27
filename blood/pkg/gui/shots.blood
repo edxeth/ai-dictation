@@ -120,6 +120,43 @@ priv fn tour(folder: str, prefix: str, move state: lad.gui.State, h: f32, names:
     ok
 }
 
+/// Drags the mouse over a text, from `from` to `to` in points from its top left corner, and writes a picture.
+priv fn select(folder: str, name: str, move state: lad.gui.State, id: ui.Id, from: (f32, f32), to: (f32, f32)) -> bool needs { ui.WindowHost, lad.gui.Native } {
+    let runner = ui.app.Runner.open_headless<ui.app.Main, lad.gui.Msg>()
+    defer runner.close()
+    let taken = false
+    for turn in 0..12 {
+        runner.wake_now()
+        let _ = runner.next(
+            mut state,
+            { _, mut shell => shell.window(ui.app.MAIN, "AI Dictation", 540.0, 1080.0) },
+            { _, s, mut v => lad.gui.draw(s, mut v) },
+            { mut s, move msg, mut _cmds => s.act(move msg, { move _job => {} }) },
+        )
+        lad.gui.follow_scrolling(mut runner, mut state)
+        let at = ui.Rect.zero()
+        if runner.find_slot(ui.app.MAIN) is .Some(ix) && runner.take_slot(ix) is .Some(slot) {
+            at = slot.session.scene.rect_of(id) ?? at
+            runner.restore_slot(ix, move slot)
+        }
+        let _ = runner.with_window(ui.app.MAIN) { mut window =>
+            if turn == 0 {
+                lad.gui.register_fonts(mut window, mut state.glyphs)
+                let _ = state.prepare_text(mut window)
+            }
+            if turn == 1 { let _ = window.post_event(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_END, 0) }
+            let steps = [(ui.engine.EV_MOVE, from), (ui.engine.EV_DOWN, from), (ui.engine.EV_MOVE, to), (ui.engine.EV_UP, to)]
+            if turn >= 5 && turn < 9 {
+                let (kind, p) = steps[turn - 5]
+                let _ = window.post_event(kind, 0, ((at.x + p.0) * 16.0).to_i32(), ((at.y + p.1) * 16.0).to_i32())
+            }
+            if turn == 11 { taken = window.screenshot("$folder/$name.png") }
+        }
+        runner.invalidate_all()
+    }
+    taken && state.picked.is_some()
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, lad.gui.Native } {
         let args = std.os.args()
@@ -171,10 +208,21 @@ pub fn main() -> u8 {
             "show-10-more", "connection-details", "bridge-logs", "log", "switch-model-again",
         ]
         ok = tour(to, "focus", move all, 740.0, names) && ok
+        // High enough for the longest entry of the logbook.
+        ok = tour(to, "focus-high", seen(at(.Idle)), 1240.0, names[0..13]) && ok
         let asked = seen(at(.Idle))
         asked.confirming = true
         ok = tour(to, "focus-dialog", move asked, 740.0, ["cancel", "clear", "cancel-again"]) && ok
         ok = tour(to, "focus-starting", seen(at(.Starting)), 740.0, ["cancel-loading"]) && ok
+        let offline_again = lad.gui.State.new(lad.gui.Settings { bridge_url: "http://127.0.0.1:8765", hotkey: "Control+Alt+R" })
+        let _ = offline_again.observe(.Lost { reason: "Cannot reach the bridge at 127.0.0.1:8765: ConnectionRefused", saved: .Whisper })
+        offline_again.details_open = true
+        ok = select(to, "selected-command", move offline_again, lad.gui.page_id().child("details").child("command").child("text"), (0.5, 5.0), (410.0, 30.0)) && ok
+        let broken = seen(lad.gui.Session { error: .Some("CUDA out of memory"), log: ["loading whisper large-v3", "RuntimeError: CUDA out of memory"], ..at(.Error) })
+        broken.logs_open = true
+        ok = select(to, "selected-log", move broken, lad.gui.log_id().child("text"), (60.0, 30.0), (250.0, 50.0)) && ok
+        ok = select(to, "selected-transcript", seen(at(.Idle)), lad.gui.logbook_id().child("tx-3").child("body"), (75.0, 10.0), (200.0, 40.0)) && ok
+        ok = select(to, "selected-hebrew", seen(lad.gui.Session { history: [item("he", "4:10:00 PM · cuda", MIXED[4])], ..at(.Idle) }), lad.gui.logbook_id().child("he").child("body"), (0.5, 10.0), (170.0, 10.0)) && ok
         if ok { 0 } else {
             std.sys.Stdio.eprintln("shots: a picture could not be written to $to")
             1

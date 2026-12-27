@@ -1,0 +1,140 @@
+/// Text that the user selects with the mouse and copies with Ctrl+C, or Command+C on a Mac. Blood UI selects only
+/// inside its text fields, which draw one font and one line height, so the window keeps its own text and marks it.
+namespace lad.gui
+
+/// A stretch of one text, from where the pointer was pressed to where it went, in points from the top left
+/// corner of the text. Only the drawing can measure letters, so it finds the letters at these points.
+@derive(Eq, Show)
+pub struct Picked {
+    id: ui.Id
+    text: str
+    /// The width of the text. Another width breaks the lines elsewhere, and the points mean other letters.
+    width: f32
+    from_x: f32
+    from_y: f32
+    to_x: f32
+    to_y: f32
+    /// How far the text was scrolled when the pointer was pressed.
+    scrolled: f32
+}
+
+/// How far a text in `part` is scrolled together with everything around it.
+priv fn Places.under(p: Places, part: Part) -> f32 { if part is .Page { p.page } else { p.page + p.of(part) } }
+
+/// A text broken into lines, with what it takes to find a letter in it.
+priv struct Sheet {
+    lines: Vec<str>
+    /// Where each line starts in the text.
+    starts: Vec<u64>
+    levels: Vec<Vec<u8>>
+    lang: u32
+}
+
+/// The runs of a line as they stand from left to right.
+priv fn Sheet.runs(p: Sheet, g: Glyphs, i: u64) -> Vec<Run> {
+    let runs = if i < p.levels.len() { g.runs(p.lines[i], p.lang, p.levels[i]) } else { g.runs(p.lines[i], p.lang, []) }
+    reorder(mut runs)
+    runs
+}
+
+/// How far the edge before byte `at` of a line stands from the left end of its run, which is `w` points wide.
+priv fn edge_in(mut v: ui.View<Msg>, g: Glyphs, line: str, run: Run, w: f32, at: u64, f: ui.Font) -> f32 {
+    let before = if at <= run.from { 0.0 } else if at >= run.to { w } else { pen_width(mut v, g.spelled(line[run.from..at].clone(), run.level), run.pen, f) }
+    if run.level & 1 == 0 { before } else { w - before }
+}
+
+/// The byte of the text whose edge is nearest to a point.
+priv fn Sheet.nearest(p: Sheet, mut v: ui.View<Msg>, g: Glyphs, text: str, f: ui.Font, x: f32, y: f32) -> u64 {
+    if y < 0.0 { return 0 }
+    let i = (y / f.line_height).to_u64()
+    if i >= p.lines.len() { return text.len() }
+    let line = p.lines[i]
+    let best: u64 = 0
+    let gap = std.f32.MAX
+    let left: f32 = 0.0
+    for run in p.runs(g, i) {
+        let w = pen_width(mut v, g.spelled(line[run.from..run.to].clone(), run.level), run.pen, f)
+        let at = run.from
+        loop {
+            let far = (left + edge_in(mut v, g, line, run, w, at, f) - x).abs()
+            if far < gap {
+                gap = far
+                best = at
+            }
+            if at >= run.to { break }
+            at = std.text.cluster_at(line, at).end
+        }
+        left += w
+    }
+    p.starts[i] + best
+}
+
+/// The boxes behind the letters from byte `low` to byte `high`.
+priv fn Sheet.marks(p: Sheet, mut v: ui.View<Msg>, g: Glyphs, f: ui.Font, low: u64, high: u64) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    for i in 0..p.lines.len() {
+        let line = p.lines[i]
+        let start = p.starts[i]
+        if start + line.len() <= low || start >= high { continue }
+        let (from, to) = (std.num.max(low, start) - start, std.num.min(high - start, line.len()))
+        let left: f32 = 0.0
+        for run in p.runs(g, i) {
+            let w = pen_width(mut v, g.spelled(line[run.from..run.to].clone(), run.level), run.pen, f)
+            if from < run.to && to > run.from {
+                let a = edge_in(mut v, g, line, run, w, from, f)
+                let b = edge_in(mut v, g, line, run, w, to, f)
+                out.push(ui.Rect.new(left + std.num.min<f32>(a, b), f.line_height * i.to_f32(), (b - a).abs(), f.line_height))
+            }
+            left += w
+        }
+    }
+    out
+}
+
+/// A paragraph in any language that the mouse can select, `width` points wide.
+fn words(s: State, part: Part, key: str, text: str, f: ui.Font, width: f32, color: ui.Color, mut v: ui.View<Msg>) {
+    let id = v.scope_id().child(key)
+    let marks: Vec<ui.Rect> = []
+    if s.picked is .Some(p) && p.id == id && p.text == text && p.width == width {
+        let lines = s.glyphs.lines(mut v, text, f, width)
+        let sheet = Sheet { starts: line_starts(text, lines), levels: s.glyphs.line_levels(text, lines), lang: language(text), lines: move lines }
+        let a = sheet.nearest(mut v, s.glyphs, text, f, p.from_x, p.from_y)
+        let b = sheet.nearest(mut v, s.glyphs, text, f, p.to_x, p.to_y)
+        let (low, high) = (std.num.min(a, b), std.num.max(a, b))
+        if low < high {
+            marks = sheet.marks(mut v, s.glyphs, f, low, high)
+            v.key(.Char { ch: 0x63 }, ui.Mods { cmd: true }, .CopyPicked { text: text[low..high].clone() })
+        }
+    }
+    speech(mut v, s.glyphs, key, text, f, width, color, marks)
+    let scrolled = s.places.under(part)
+    v.on_drag { e =>
+        let (x, y) = (e.x - e.rect.x, e.y - e.rect.y)
+        match e.kind {
+            .Start => .Some(Msg.Pick { picked: Picked { id, text: text.clone(), width, from_x: x, from_y: y, to_x: x, to_y: y, scrolled } })
+            .Move | .End => if s.picked is .Some(p) && p.id == id {
+                // The wheel can turn while the button is held.
+                .Some(Msg.Pick { picked: Picked { to_x: x, to_y: y + scrolled - p.scrolled, ..p.clone() } })
+            } else { .None }
+            .Cancel => .None
+        }
+    }
+}
+
+/// Whether a control is a text that the mouse can select.
+fn is_words(s: State, id: ui.Id) -> bool {
+    if id.is_none() { return false }
+    let details = page_id().child("details")
+    if id == details.child("url") || id == details.child("command").child("text") || id == log_id().child("text") { return true }
+    for item in s.session.history { if id == logbook_id().child(item.id).child("body") { return !item.text.is_empty() } }
+    false
+}
+
+/// Call after each turn of `runner`. Shows the text pointer over text that can be selected.
+fn follow_pointer(mut runner: ui.app.Runner<ui.app.Main, Msg>, s: State) needs { ui.WindowHost } {
+    let .Some(ix) = runner.find_slot(ui.app.MAIN) else { return }
+    let .Some(slot) = runner.take_slot(ix) else { return }
+    let over = is_words(s, slot.session.scene.hovered())
+    runner.restore_slot(ix, move slot)
+    let _ = runner.with_window(ui.app.MAIN) { mut w => let _ = w.set_cursor(if over { .Text } else { .Default }) }
+}

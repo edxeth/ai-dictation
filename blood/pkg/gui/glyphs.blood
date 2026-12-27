@@ -50,7 +50,7 @@ priv fn is_plain(text: str) -> bool {
 }
 
 /// Japanese (1) and Korean (2) write some shared characters in their own way; 0 is any other text.
-priv fn language(text: str) -> u32 {
+fn language(text: str) -> u32 {
     for c in text.chars() {
         if c >= 0x3041 && c <= 0x30ff { return 1 }
         if c >= 0xac00 && c <= 0xd7a3 { return 2 }
@@ -243,11 +243,10 @@ fn Glyphs.spelled(g: Glyphs, part: str, level: u8) -> str {
 fn Glyphs.line_levels(g: Glyphs, text: str, lines: Vec<str>) -> Vec<Vec<u8>> {
     let .Some(levels) = g.levels.get_view(text) else { return [] }
     let out: Vec<Vec<u8>> = []
-    let at: u64 = 0
-    for line in lines {
-        // Only the spaces and the line end around a break are missing in the lines.
-        while at < text.len() && !line.is_empty() && (text.byte(at) == 0x20 || text.byte(at) == 0x0a) { at += 1 }
-        let own = levels.slice(at, at + line.len())
+    let starts = line_starts(text, lines)
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let own = levels.slice(starts[i], starts[i] + line.len())
         // Spaces at the end of a line stay at its end (rule L1).
         let end = line.len()
         while end > 0 && line.byte(end - 1) == 0x20 {
@@ -255,12 +254,24 @@ fn Glyphs.line_levels(g: Glyphs, text: str, lines: Vec<str>) -> Vec<Vec<u8>> {
             own[end] = 0
         }
         out.push(move own)
+    }
+    out
+}
+
+/// Where each line that `Glyphs.lines` made of `text` starts in it.
+fn line_starts(text: str, lines: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    for line in lines {
+        // Only the spaces and the line end around a break are missing in the lines.
+        while at < text.len() && !line.is_empty() && (text.byte(at) == 0x20 || text.byte(at) == 0x0a) { at += 1 }
+        out.push(at)
         at += line.len()
     }
     out
 }
 
-priv fn pen_width<Msg>(mut v: ui.View<Msg>, text: str, pen: Pen, f: ui.Font) -> f32 {
+fn pen_width<Msg>(mut v: ui.View<Msg>, text: str, pen: Pen, f: ui.Font) -> f32 {
     match pen {
         .Face { face } => v.measure_text(text, if face == 0 { f } else { ui.Font { face, ..f } })
         .Picture { .. } | .Blank => 1.3 * f.size_pt
@@ -307,10 +318,10 @@ priv fn pieces(word: str) -> Vec<str> {
     out
 }
 
-/// A paragraph in any language, `width` points wide.
-fn speech<Msg>(mut v: ui.View<Msg>, g: Glyphs, key: str, text: str, f: ui.Font, width: f32, color: ui.Color) {
+/// A paragraph in any language, `width` points wide. `marks` are the boxes behind its selected letters.
+fn speech<Msg>(mut v: ui.View<Msg>, g: Glyphs, key: str, text: str, f: ui.Font, width: f32, color: ui.Color, marks: [ui.Rect] = []) {
     if is_plain(text) {
-        prose(mut v, key, text, f, width, color)
+        prose(mut v, key, text, f, width, color, marks)
         return
     }
     let lang = language(text)
@@ -319,6 +330,7 @@ fn speech<Msg>(mut v: ui.View<Msg>, g: Glyphs, key: str, text: str, f: ui.Font, 
     let pitch = f.line_height
     let edge = 1.2 * f.size_pt
     v.stack(key, ui.Box.fixed(width, pitch * lines.len().to_f32())) { mut v =>
+        paint_marks(mut v, marks)
         // A group takes no more painted text once it has a child, so the pictures come last.
         let pictures: Vec<(ui.ImageId, f32, f32)> = []
         for i in 0..lines.len() {

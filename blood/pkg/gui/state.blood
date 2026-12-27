@@ -18,6 +18,7 @@ pub enum Job {
     Toggle
     Clear
     SwitchModel
+    /// `id` is the entry whose button was pressed, or empty for selected text.
     Copy { id: str, text: str }
 }
 
@@ -46,6 +47,11 @@ pub enum Msg {
     ShowMore
     Copy { id: str }
     CopyExpired { serial: u64 }
+    /// The mouse selects text.
+    Pick { picked: Picked }
+    /// A press beside all text ends the selection.
+    Unpick
+    CopyPicked { text: str }
     FlipDetails
     FlipLogs
     /// Scrolls, or moves the keyboard focus.
@@ -79,6 +85,7 @@ pub struct State {
     pub motions: Vec<Motion> = []
     /// The control that had the keyboard focus last.
     pub stop: ui.Id = ui.Id.none()
+    pub picked: Option<Picked> = .None
     /// Where a part stood when the user took hold of its bar.
     pub held: f32 = 0.0
     /// The window must come to the front.
@@ -255,6 +262,9 @@ pub fn State.act(mut s: State, move msg: Msg, run: (move Job) -> ()) {
             }
         }
         .CopyExpired { serial } => s.copied.retain { c => c.serial != serial }
+        .Pick { picked } => s.picked = .Some(move picked)
+        .Unpick => s.picked = .None
+        .CopyPicked { text } => run(.Copy { id: "", text })
         .FlipDetails => s.details_open = !s.details_open
         .FlipLogs => {
             s.logs_open = !s.logs_open
@@ -317,7 +327,7 @@ pub fn State.observe(mut s: State, move event: Event) -> Option<u64> {
                     s.new_text = true
                     s.log_grew = true
                 }
-            } else if job is .Copy { id, .. } {
+            } else if job is .Copy { id, .. } && !id.is_empty() {
                 s.copies += 1
                 s.copied.retain { c => c.id != id }
                 s.copied.push(Copied { id: id.clone(), serial: s.copies })

@@ -154,6 +154,8 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             busy_panel(s, panel.0, panel.1, w, h, mut v)
         }
     }
+    // Always there, because a part that starts to take the pointer during a press ends that press.
+    v.on_drag { e => if s.picked.is_some() && e.kind is .Start { .Some(Msg.Unpick) } else { .None } }
 }
 
 priv fn frame(s: State, m: Metrics, w: f32, h: f32, mut v: ui.View<Msg>) {
@@ -162,9 +164,9 @@ priv fn frame(s: State, m: Metrics, w: f32, h: f32, mut v: ui.View<Msg>) {
     v.col("frame", place) { mut v =>
         v.stack("shell", ui.Box { style: shell, h: .Fill }) { mut v =>
             backdrop(mut v, w - 2.0 * FRAME, h - 2.0 * FRAME)
-            let locked = s.overlay().is_some()
+            let covered = s.confirming || s.overlay().is_some()
             // Without the blur of a browser, more of the page has to fade, or its words collide with the panel.
-            let fade = v.style(ui.Style { opacity: if locked { even_alpha(TEXT, 0.15) } else { 1.0 }, group_opacity: true })
+            let fade = v.style(ui.Style { opacity: if covered { even_alpha(TEXT, 0.15) } else { 1.0 }, group_opacity: true })
             let controls = Controls.of(s, m, mut v)
             let first = hero_height(s, m, mut v)
             let second = capture_height(s, m, controls, mut v)
@@ -557,7 +559,7 @@ priv fn item_card(s: State, item: Item, m: Metrics, outer: f32, mut v: ui.View<M
         if item.text.is_empty() {
             prose(mut v, "body", note(item), note_font(), room, ink(MUTED))
         } else {
-            speech(mut v, s.glyphs, "body", item.text, body_font(), room, ink(TEXT))
+            words(s, .Logbook, "body", item.text, body_font(), room, ink(TEXT), mut v)
         }
     }
 }
@@ -638,13 +640,13 @@ priv fn details(s: State, m: Metrics, h: f32, mut v: ui.View<Msg>) {
             v.spacer("a", .Fill, .Fixed { pt: 14.0 })
             label(mut v, "url_label", "Bridge URL")
             v.spacer("b", .Fill, .Fixed { pt: 8.0 })
-            prose(mut v, "url", s.settings.bridge_url, font(16.0, FACE_MONO, 1.2), m.inner, ink(TEXT))
+            words(s, .Page, "url", s.settings.bridge_url, font(16.0, FACE_MONO, 1.2), m.inner, ink(TEXT), mut v)
             v.spacer("c", .Fill, .Fixed { pt: 14.0 })
             label(mut v, "command_label", "Run this bridge command")
             v.spacer("d", .Fill, .Fixed { pt: 8.0 })
             let style = well(mut v)
             v.col("command", ui.Box { style, pad: ui.Insets { left: 15.0, top: 15.0, right: 15.0, bottom: 15.0 } }) { mut v =>
-                prose(mut v, "text", s.command(), font(13.0, FACE_MONO, 1.4), m.inner - 30.0, ink(TEXT))
+                words(s, .Page, "text", s.command(), font(13.0, FACE_MONO, 1.4), m.inner - 30.0, ink(TEXT), mut v)
             }
         }
     }
@@ -659,7 +661,7 @@ priv fn diagnostics(s: State, m: Metrics, h: f32, mut v: ui.View<Msg>) {
             let (room, r) = log_reel(s, m, mut v)
             let style = v.style(ui.Style { focus_for: reel_id(.Log), ..well_look() })
             reel(mut v, "log", r, style, ui.Box { pad: ui.Insets { left: 15.0, top: 15.0, right: 15.0, bottom: 15.0 } }) { mut v =>
-                speech(mut v, s.glyphs, "text", s.log_text(), STATUS, room, ink(MUTED))
+                words(s, .Log, "text", s.log_text(), STATUS, room, ink(MUTED), mut v)
             }
             if r.overflows() { reachable(mut v, "Bridge logs") }
         }

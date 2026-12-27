@@ -234,11 +234,17 @@ fn Glyphs.lines<Msg>(g: Glyphs, mut v: ui.View<Msg>, text: str, f: ui.Font, widt
     out
 }
 
-/// A paragraph, `width` points wide.
-fn prose<Msg>(mut v: ui.View<Msg>, key: str, text: str, f: ui.Font, width: f32, color: ui.Color) {
+/// The ground behind selected letters.
+fn paint_marks<Msg>(mut v: ui.View<Msg>, marks: [ui.Rect]) {
+    for at in marks { let _ = v.paint_rect(ui.PaintRect { at, fill: tint(ACCENT, 0.32) }) }
+}
+
+/// A paragraph, `width` points wide. `marks` are the boxes behind its selected letters.
+fn prose<Msg>(mut v: ui.View<Msg>, key: str, text: str, f: ui.Font, width: f32, color: ui.Color, marks: [ui.Rect] = []) {
     let lines = lines_of(mut v, text, f, width)
     let pitch = f.line_height
     v.stack(key, ui.Box.fixed(width, pitch * lines.len().to_f32())) { mut v =>
+        paint_marks(mut v, marks)
         for i in 0..lines.len() {
             let _ = v.paint_text(lines[i], ui.PaintText { at: ui.Rect.new(0.0, pitch * i.to_f32(), width, pitch), color, font: f })
         }

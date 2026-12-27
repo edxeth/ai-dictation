@@ -13,7 +13,7 @@ fn Job.route(job: Job) -> Option<str> {
 }
 
 /// Runs jobs until the window closes.
-priv fn work(at: Endpoint, jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>, bell: Bell) needs {
+fn work(at: Endpoint, jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>, bell: Bell) needs {
     Native, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process
 } {
     loop {
@@ -27,7 +27,7 @@ priv fn work(at: Endpoint, jobs: std.sync.Channel<Job>, events: std.sync.Channel
             Option<str>.None
         } catch {
             RequestError { message } => .Some(message.clone())
-            lad.output.ClipboardError { message } => .Some("Could not copy the transcript: $message")
+            lad.output.ClipboardError { message } => .Some("Could not copy the text: $message")
         }
         post_event(events, bell, .Done { job: move job, error: move error })
     }
