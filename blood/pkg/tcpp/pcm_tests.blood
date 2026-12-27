@@ -1,0 +1,26 @@
+namespace lad.tcpp
+
+const CLIP: [i16; 13] = [1000, -2000, 30000, -32768, 32767, 5, -7, 12345, -1, 0, 700, -20000, -20001]
+
+priv fn converted(samples: [i16], sample_rate: u32) -> Vec<f32> {
+    let pcm: Vec<f32> = [9.0]
+    to_model_pcm(samples, sample_rate, mut pcm)
+    [value * 32768.0 for value in pcm]
+}
+
+// The expected samples are the output of CPython 3.12's audioop.ratecv for CLIP.
+test "other sample rates resample to 16 kHz as audioop.ratecv does" {
+    assert converted(CLIP, 44100) == [1000.0, -17469.0, -2.0, -1.0, -20001.0]
+    assert converted(CLIP, 48000) == [1000.0, -32768.0, -7.0, 0.0, -20001.0]
+    assert converted(CLIP, 22050) == [1000.0, 10100.0, -17469.0, 28364.0, -2.0, 10994.0, -1.0, 452.0, -20001.0]
+    assert converted(CLIP, 8000) == [
+        1000.0, -500.0, -2000.0, 14000.0, 30000.0, -1384.0, -32768.0, -1.0, 32767.0, 16386.0, 5.0, -1.0, -7.0,
+        6169.0, 12345.0, 6172.0, -1.0, -1.0, 0.0, 350.0, 700.0, -9650.0, -20000.0, -20001.0, -20001.0,
+    ]
+}
+
+test "16 kHz input keeps its samples, scaled to -1 to 1" {
+    let pcm: Vec<f32> = [9.0]
+    to_model_pcm([16384, -32768, 0], 16000, mut pcm)
+    assert pcm == [0.5, -1.0, 0.0]
+}

@@ -1,0 +1,54 @@
+namespace lad.tcpp
+
+// The statically linked library itself. The empty MemFs holds no Vulkan driver, so these tests
+// register the CPU alone and never touch a GPU.
+
+// A layout that differs from the library's would corrupt memory silently. The ids are
+// transcribe_abi_struct in transcribe.h.
+test "the structs have the sizes the linked library uses" {
+    provide { TranscribeSys } {
+        assert std.mem.size_of<RawLoadParams>() == TranscribeSys.abi_struct_size(0).to_u64()
+        assert std.mem.size_of<RawSessionParams>() == TranscribeSys.abi_struct_size(1).to_u64()
+        assert std.mem.size_of<RawRunParams>() == TranscribeSys.abi_struct_size(2).to_u64()
+        assert std.mem.size_of<RawDeviceInfo>() == TranscribeSys.abi_struct_size(13).to_u64()
+    }
+}
+
+// Each status this package treats specially, by the library's own words for it.
+test "the status codes mean what the linked library says" {
+    provide { TranscribeSys } {
+        assert text_at(TranscribeSys.status_string(STATUS_FILE_NOT_FOUND)) == "file not found"
+        assert text_at(TranscribeSys.status_string(STATUS_OUT_OF_MEMORY)) == "out of memory"
+        assert text_at(TranscribeSys.status_string(STATUS_OUTPUT_TRUNCATED)).starts_with("output truncated")
+        assert text_at(TranscribeSys.status_string(STATUS_OUTPUT_REPETITION)).starts_with("output repetition")
+    }
+}
+
+priv fn refusal(path: str) -> Error needs { Native, std.sys.Fs } {
+    try {
+        load<std.tasks.NoError>(cohere_nano(), false) { _ => path.clone() }?.close()
+        Error { kind: .Runtime, message: "loaded" }
+    } catch { error => error }
+}
+
+test "a path without a file fails as a missing model" {
+    provide { std.sys.MemFs, Live } {
+        let error = refusal("/missing/model.gguf")
+        assert error.kind == .ModelMissing
+        assert error.message.contains("/missing/model.gguf")
+    }
+}
+
+test "a file that is not a model fails as a runtime error" {
+    provide { std.sys.MemFs, Live } {
+        assert refusal("/proc/version").kind == .Runtime
+    }
+}
+
+// The library cuts a decode by tokens, which can split a character.
+test "broken UTF-8 from the library becomes a replacement character" {
+    provide { TranscribeSys, Native.Live } {
+        let _ = TranscribeSys.setenv(c_text("LAD_TCPP_TEST"), b"caf\xc3\x00", 1)
+        assert Native.env("LAD_TCPP_TEST") == .Some("caf\u{FFFD}")
+    }
+}

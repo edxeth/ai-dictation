@@ -1,0 +1,272 @@
+/// Speech-to-text on transcribe.cpp: [[load]] a model, [[Engine.transcribe]], [[Engine.close]].
+namespace lad.tcpp
+
+/// Mesa's Vulkan driver for AMD GPUs (Arch package vulkan-radeon).
+priv const RADV_DRIVER_FILE: str = "/usr/share/vulkan/icd.d/radeon_icd.json"
+/// NVIDIA's proprietary Vulkan driver.
+priv const NVIDIA_DRIVER_FILE: str = "/usr/share/vulkan/icd.d/nvidia_icd.json"
+/// Eight threads were three times faster than sixteen on the 8-core 5800H.
+priv const CPU_THREADS: i32 = 8
+
+pub struct Error {
+    pub kind: Error.Kind
+    /// Names the operation and, for a load, the model.
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    /// The path that `resolve` returned names no file.
+    ModelMissing
+    OutOfMemory
+    /// The decode ended early, for a model whose partial text is not kept.
+    OutputTruncated
+    Runtime
+}
+
+/// Where a model runs. The names in the Python app's results are `dgpu`, `igpu` and `cpu`.
+@derive(Copy, Eq, Show)
+pub enum Placement {
+    /// The NVIDIA GPU, over Vulkan.
+    Dgpu
+    /// The Radeon, over Vulkan.
+    Igpu
+    /// Eight CPU threads.
+    Cpu
+}
+
+/// A model that this package runs. Each placement has its own file in the Hugging Face repository.
+pub struct Model {
+    pub name: str
+    pub repo_id: str
+    /// Third-party weights are pinned.
+    pub revision: str
+    /// `None`: the model never runs on the NVIDIA GPU.
+    priv dgpu_file: Option<str>
+    priv igpu_file: str
+    priv cpu_file: str
+    /// Asks for English with fillers and repetitions dropped.
+    priv clean_english: bool
+    /// Returns the text of a decode that ended early instead of failing.
+    priv keeps_partial_text: bool
+}
+
+pub fn parakeet_ultra() -> Model {
+    Model {
+        name: "Parakeet Ultra"
+        repo_id: "handy-computer/parakeet-ultra-gguf"
+        revision: "a1539be1b849ea7463b88343e5277b373d0c4ea9"
+        dgpu_file: .None
+        igpu_file: "parakeet-ultra-Q8_0.gguf"
+        cpu_file: "parakeet-ultra-F16.gguf"
+        clean_english: false
+        keeps_partial_text: false
+    }
+}
+
+pub fn cohere_2b() -> Model {
+    Model {
+        name: "Cohere Transcribe 2"
+        repo_id: "handy-computer/cohere-transcribe-2.0-gguf"
+        revision: "c5ee570b152bafdede71a08da15a10526d889209"
+        dgpu_file: .Some("cohere-transcribe-2.0-Q8_0.gguf")
+        // Faster than Q8_0 off the NVIDIA GPU, at the same word error rate.
+        igpu_file: "cohere-transcribe-2.0-Q4_K_M.gguf"
+        cpu_file: "cohere-transcribe-2.0-Q4_K_M.gguf"
+        clean_english: true
+        keeps_partial_text: true
+    }
+}
+
+pub fn cohere_nano() -> Model {
+    Model {
+        name: "Cohere Transcribe 2 Nano"
+        repo_id: "handy-computer/cohere-transcribe-2.0-nano-gguf"
+        revision: "e964315c3683c5c767418452ccce0819f455ac11"
+        dgpu_file: .Some("cohere-transcribe-2.0-nano-Q8_0.gguf")
+        igpu_file: "cohere-transcribe-2.0-nano-Q8_0.gguf"
+        cpu_file: "cohere-transcribe-2.0-nano-Q8_0.gguf"
+        clean_english: true
+        keeps_partial_text: true
+    }
+}
+
+/// The placement [[load]] will try first and its file name, from the driver files alone. Loading the
+/// library lists the GPUs, which can wake a suspended NVIDIA card; this does not.
+pub fn plan(model: Model, allow_nvidia: bool) -> (Placement, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if allow_nvidia && model.dgpu_file is .Some(file) && std.sys.Fs.exists(NVIDIA_DRIVER_FILE)? {
+        return (.Dgpu, file.clone())
+    }
+    if std.sys.Fs.exists(RADV_DRIVER_FILE)? {
+        return (.Igpu, model.igpu_file.clone())
+    }
+    (.Cpu, model.cpu_file.clone())
+}
+
+/// A loaded model with its session. It owns both, so one thread uses it at a time.
+pub linear struct Engine {
+    priv model: u64
+    priv session: u64
+    priv placement: Placement
+    priv nvidia_out_of_memory: bool
+    priv clean_english: bool
+    priv keeps_partial_text: bool
+    /// The last input as the library takes it, kept to reuse its storage.
+    priv pcm: Vec<f32>
+}
+
+pub struct Transcript {
+    pub text: str
+    pub placement: Placement
+    /// The NVIDIA GPU had too little free memory, so the model runs elsewhere.
+    pub nvidia_out_of_memory: bool
+    /// Why the decode ended early, when `text` is only the part before that.
+    pub truncated: Option<str>
+}
+
+/// Stops the messages that transcribe.cpp writes to stderr during loads and runs, for the rest of the
+/// process. Call it at start-up, before the first [[load]] and before other threads run.
+pub fn silence_log() needs { Native } {
+    Native.silence_log()
+}
+
+/// Loads `model` on the NVIDIA GPU, else the Radeon, else eight CPU threads.
+///
+/// Pass `allow_nvidia` only when the user did not choose the CPU and the NVIDIA kernel module is
+/// already loaded; without it that card is never opened. When the card has too little free memory,
+/// the model loads on the next device. `resolve` turns the file name for the chosen device into a
+/// local path and may download it; it runs a second time after that fallback.
+///
+/// transcribe.cpp registers its devices once per process: when the first load does not allow
+/// NVIDIA, later loads cannot use it. The environment variables that select the devices are set
+/// only during this call, so no other thread may start a program or read the environment meanwhile.
+pub fn load<E>(
+    model: Model,
+    allow_nvidia: bool,
+    resolve: str -> str fails E,
+) -> Engine needs { Native, std.sys.Fs } fails { Error, E } {
+    try {
+        let saved_backends = Native.env("TRANSCRIBE_BACKENDS")
+        let saved_drivers = Native.env("VK_DRIVER_FILES")
+        let drivers = vulkan_drivers(allow_nvidia)?
+        defer Native.set_env("TRANSCRIBE_BACKENDS", saved_backends)
+        defer Native.set_env("VK_DRIVER_FILES", saved_drivers)
+        if drivers.is_empty() {
+            Native.set_env("TRANSCRIBE_BACKENDS", .Some("cpu"))
+        } else {
+            Native.set_env("TRANSCRIBE_BACKENDS", .Some("vulkan"))
+            Native.set_env("VK_DRIVER_FILES", .Some(std.text.join(drivers, ":")))
+        }
+        open_first_fit<E>(model, allow_nvidia, resolve)?
+    } catch {
+        Error { kind, message } => fail Error {
+            kind
+            message: "Could not load ${model.name} on transcribe.cpp: $message"
+        },
+        std.sys.IoError { path, .. } => fail Error {
+            kind: .Runtime
+            message: "Could not load ${model.name} on transcribe.cpp: cannot look for the Vulkan driver $path"
+        },
+        _ => ?,
+    }
+}
+
+/// The Vulkan driver files the loader may read. Without NVIDIA's file in this list its driver is
+/// never loaded, so a suspended card stays asleep. Empty means that only the CPU may register.
+priv fn vulkan_drivers(allow_nvidia: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let drivers: Vec<str> = []
+    if std.sys.Fs.exists(RADV_DRIVER_FILE)? {
+        drivers.push(RADV_DRIVER_FILE.clone())
+    }
+    if allow_nvidia && std.sys.Fs.exists(NVIDIA_DRIVER_FILE)? {
+        drivers.push(NVIDIA_DRIVER_FILE.clone())
+    }
+    drivers
+}
+
+priv fn open_first_fit<E>(
+    model: Model,
+    allow_nvidia: bool,
+    resolve: str -> str fails E,
+) -> Engine needs { Native } fails { Error, E } {
+    let devices = Native.devices()?
+    let nvidia_out_of_memory = false
+    // An earlier load may have listed the NVIDIA device; without permission it is not used.
+    if allow_nvidia && model.dgpu_file is .Some(file) && vulkan_device(devices, "NVIDIA") is .Some(device) {
+        try {
+            return open(model, .Dgpu, device, resolve(file)?)?
+        } catch {
+            Error { kind, .. } if kind == .OutOfMemory => { nvidia_out_of_memory = true },
+            _ => ?,
+        }
+    }
+    let engine = if vulkan_device(devices, "RADV") is .Some(device) {
+        open(model, .Igpu, device, resolve(model.igpu_file)?)?
+    } else {
+        for device in devices {
+            if device.kind == "cpu" {
+                break open(model, .Cpu, device, resolve(model.cpu_file)?)?
+            }
+        } else {
+            fail Error { kind: .Runtime, message: "transcribe.cpp reported no CPU device" }
+        }
+    }
+    engine.nvidia_out_of_memory = nvidia_out_of_memory
+    engine
+}
+
+/// Finds a GPU by vendor, never by position: the order of the devices is the Vulkan loader's.
+priv fn vulkan_device(devices: Vec<Device>, vendor: str) -> Option<view Device> {
+    for device in devices {
+        if device.kind == "vulkan" && device.description.upper().contains(vendor) {
+            return .Some(device)
+        }
+    }
+    .None
+}
+
+priv fn open(model: Model, placement: Placement, device: Device, path: str) -> Engine needs { Native } fails { Error } {
+    let handle = Native.open_model(path, device)?
+    // Frees the device's memory before the caller tries another device.
+    errdefer Native.close_model(handle)
+    let threads = if placement == .Cpu { CPU_THREADS } else { 0 }
+    let session = Native.open_session(handle, threads)?
+    Engine {
+        model: handle
+        session
+        placement
+        nvidia_out_of_memory: false
+        clean_english: model.clean_english
+        keeps_partial_text: model.keeps_partial_text
+        pcm: []
+    }
+}
+
+/// Where the model runs.
+pub fn Engine.placement(engine: Engine) -> Placement { engine.placement }
+
+/// Transcribes one mono recording.
+pub fn Engine.transcribe(
+    mut engine: Engine,
+    samples: [i16],
+    sample_rate: u32,
+) -> Transcript needs { Native } fails { Error } {
+    to_model_pcm(samples, sample_rate, mut engine.pcm)
+    let decode = Native.run(engine.session, engine.pcm, engine.clean_english)?
+    if !engine.keeps_partial_text && decode.stopped is .Some(reason) {
+        fail Error { kind: .OutputTruncated, message: reason.clone() }
+    }
+    Transcript {
+        text: decode.text
+        placement: engine.placement
+        nvidia_out_of_memory: engine.nvidia_out_of_memory
+        truncated: decode.stopped
+    }
+}
+
+/// Frees the model and its device memory.
+pub fn Engine.close(move engine: Engine) needs { Native } {
+    let Engine { model, session, .. } = move engine
+    Native.close_session(session)
+    Native.close_model(model)
+}

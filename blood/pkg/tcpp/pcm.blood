@@ -1,0 +1,47 @@
+namespace lad.tcpp
+
+priv const MODEL_SAMPLE_RATE: u32 = 16000
+
+/// Replaces `out` with `samples` at the models' 16 kHz, as floats from -1 to 1.
+///
+/// Other rates are interpolated linearly, sample for sample as Python's `audioop.ratecv` does it,
+/// so a recording gives the model the same input as in the Python app.
+priv fn to_model_pcm(samples: [i16], sample_rate: u32, mut out: Vec<f32>) requires sample_rate > 0 {
+    out.clear()
+    if sample_rate == MODEL_SAMPLE_RATE {
+        out.reserve(samples.len())
+        for sample in samples {
+            out.push(sample.to_f32() / 32768.0)
+        }
+        return
+    }
+    let divisor = greatest_common_divisor(sample_rate, MODEL_SAMPLE_RATE)
+    let step = (sample_rate / divisor).to_i64()
+    let scale = (MODEL_SAMPLE_RATE / divisor).to_i64()
+    out.reserve(samples.len() * scale.to_u64() / step.to_u64() + 1)
+    // The output position lies `behind / scale` input samples before `current`.
+    let behind: i64 = 0 - scale
+    let previous: i64 = 0
+    let current: i64 = 0
+    for sample in samples {
+        previous = current
+        current = sample.to_i64() << 16
+        behind += scale
+        while behind >= 0 {
+            let value = (previous * behind + current * (scale - behind)) / scale
+            out.push((value >> 16).to_f32() / 32768.0)
+            behind -= step
+        }
+    }
+}
+
+priv fn greatest_common_divisor(a: u32, b: u32) -> u32 {
+    let divisor = a
+    let rest = b
+    while rest != 0 {
+        let next = divisor % rest
+        divisor = rest
+        rest = next
+    }
+    divisor
+}

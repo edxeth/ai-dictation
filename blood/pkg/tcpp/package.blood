@@ -1,0 +1,19 @@
+/// `lad.tcpp`: speech-to-text on transcribe.cpp 0.6.0, for Parakeet Ultra without CUDA and for the
+/// Cohere Transcribe 2 models. The library links statically: run `./build-native.sh` once per
+/// checkout before the first test or build. A package that depends on this one needs
+/// `Dep { name: "lad.tcpp", allow_ffi: true, caps: [.Fs] }`.
+Package {
+    name: "lad.tcpp"
+    version: "0.1.0"
+    caps: [.Fs]
+    ffi: Ffi {
+        symbols: ["transcribe_*", "getenv", "setenv", "unsetenv", "strlen", "memcpy"]
+        linux: Link {
+            c_sources: ["vulkan_loader.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            lib_dirs: ["native/lib"]
+            libs: ["transcribe", "ggml", "ggml-cpu", "ggml-vulkan", "ggml-base", "stdc++", "gcc_eh", "m"]
+            ld_flags: ["-pthread"]
+        }
+    }
+}

@@ -1,0 +1,356 @@
+namespace lad.tcpp
+
+// What a load or a run asks of transcribe.cpp, checked against a runtime that records each call.
+// The cases are those of tests/test_gguf.py and tests/test_cohere.py.
+
+const RADEON: str = "AMD Radeon Graphics (RADV RENOIR)"
+const NVIDIA: str = "NVIDIA GeForce RTX 3060 Laptop GPU"
+const RADV_ONLY: str = "vulkan /usr/share/vulkan/icd.d/radeon_icd.json"
+const NVIDIA_ONLY: str = "vulkan /usr/share/vulkan/icd.d/nvidia_icd.json"
+const BOTH_DRIVERS: str = "vulkan /usr/share/vulkan/icd.d/radeon_icd.json:/usr/share/vulkan/icd.d/nvidia_icd.json"
+
+/// How the recorded runtime behaves. A refusal names the device that refuses.
+priv struct Script {
+    devices: Vec<Device>
+    refuse_model: Option<(str, Error)> = .None
+    refuse_session: Option<(str, Error)> = .None
+    refuse_run: Option<Error> = .None
+    stopped: Option<str> = .None
+}
+
+priv struct Recording {
+    env: Map<str, str>
+    calls: Vec<str>
+}
+
+priv shareable service Recorder {
+    fn calls() -> Vec<str>
+}
+
+priv layer Recorded(move script: Script): Native, Recorder {
+    let state: Shared<Mutex<Recording>> = Shared.new_mutex<Recording>(Recording { env: Map.new(), calls: [] })
+    fn env(name: str) -> Option<str> {
+        Shared.with_mutex(state) { mut r => r.env.get_cloned(name) }
+    }
+    fn set_env(name: str, value: Option<str>) {
+        Shared.with_mutex(state) { mut r =>
+            match value {
+                .Some(text) => r.env.insert(name.clone(), text.clone()),
+                .None => {
+                    let _ = r.env.remove(name)
+                },
+            }
+        }
+    }
+    fn silence_log() {}
+    fn devices() -> Vec<Device> fails { Error } {
+        Shared.with_mutex(state) { mut r => record(mut r, "devices", true) }
+        script.devices.clone()
+    }
+    fn open_model(path: str, device: Device) -> u64 fails { Error } {
+        Shared.with_mutex(state) { mut r => record(mut r, "model $path on ${device.description}", true) }
+        refuse(script.refuse_model, script.devices, device.handle)?
+        device.handle
+    }
+    fn open_session(model: u64, threads: i32) -> u64 fails { Error } {
+        Shared.with_mutex(state) { mut r => record(mut r, "session threads=$threads", false) }
+        refuse(script.refuse_session, script.devices, model)?
+        model
+    }
+    fn run(session: u64, pcm: [f32], clean_english: bool) -> Decode fails { Error } {
+        Shared.with_mutex(state) { mut r =>
+            record(mut r, "run samples=${pcm.len()} clean_english=$clean_english", false)
+        }
+        if script.refuse_run is .Some(error) { fail error.clone() }
+        Decode { text: "Run the focused tests.", stopped: script.stopped.clone() }
+    }
+    fn close_session(session: u64) {
+        Shared.with_mutex(state) { mut r => record(mut r, "close session $session", false) }
+    }
+    fn close_model(model: u64) {
+        Shared.with_mutex(state) { mut r => record(mut r, "close model $model", false) }
+    }
+    fn calls() -> Vec<str> {
+        Shared.with_mutex(state) { mut r => r.calls.clone() }
+    }
+}
+
+priv fn record(mut r: Recording, call: str, with_env: bool) {
+    if with_env {
+        let backends = r.env.get_cloned("TRANSCRIBE_BACKENDS") ?? "unset"
+        let drivers = r.env.get_cloned("VK_DRIVER_FILES") ?? "unset"
+        r.calls.push("$call [$backends $drivers]")
+    } else {
+        r.calls.push(call.clone())
+    }
+}
+
+priv fn refuse(refusal: Option<(str, Error)>, devices: Vec<Device>, handle: u64) fails { Error } {
+    if refusal is .Some(r) {
+        for device in devices {
+            if device.handle == handle && device.description == r.0 { fail r.1.clone() }
+        }
+    }
+}
+
+priv fn radeon() -> Device { Device { handle: 1, kind: "vulkan", description: RADEON.clone() } }
+priv fn nvidia() -> Device { Device { handle: 2, kind: "vulkan", description: NVIDIA.clone() } }
+priv fn cpu() -> Device { Device { handle: 3, kind: "cpu", description: "AMD Ryzen 7 5800H" } }
+
+priv fn out_of_memory() -> Error {
+    Error { kind: .OutOfMemory, message: "out of memory (status 7)" }
+}
+
+priv fn install_drivers(files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in files {
+        std.sys.Fs.make_dir_all("/usr/share/vulkan/icd.d")?
+        std.sys.Fs.write(file, b"{}")?
+    }
+}
+
+priv fn load_cached(model: Model, allow_nvidia: bool) -> Engine needs { Native, std.sys.Fs } fails { Error } {
+    load<std.tasks.NoError>(model, allow_nvidia) { file => "/hf/$file" }?
+}
+
+/// Loads `model`, transcribes 0.1 s of 16 kHz audio and closes the engine.
+priv fn dictate(model: Model, allow_nvidia: bool) -> Transcript needs { Native, std.sys.Fs } fails { Error } {
+    let engine = load_cached(model, allow_nvidia)?
+    defer engine.close()
+    engine.transcribe(Vec.filled<i16>(1600, 4096), 16000)?
+}
+
+test "Ultra lists the NVIDIA driver for later loads but runs on the Radeon" {
+    provide { std.sys.MemFs, Recorded(Script { devices: [nvidia(), radeon(), cpu()] }) } {
+        install_drivers([RADV_DRIVER_FILE, NVIDIA_DRIVER_FILE])?
+        assert dictate(parakeet_ultra(), true)?.placement == .Igpu
+        assert Recorder.calls() == [
+            "devices [$BOTH_DRIVERS]",
+            "model /hf/parakeet-ultra-Q8_0.gguf on $RADEON [$BOTH_DRIVERS]",
+            "session threads=0",
+            "run samples=1600 clean_english=false",
+            "close session 1",
+            "close model 1",
+        ]
+    }
+}
+
+test "Ultra with only an NVIDIA Vulkan device runs on the CPU" {
+    provide { std.sys.MemFs, Recorded(Script { devices: [nvidia(), cpu()] }) } {
+        install_drivers([NVIDIA_DRIVER_FILE])?
+        assert dictate(parakeet_ultra(), true)?.placement == .Cpu
+    }
+}
+
+test "without permission the NVIDIA driver is kept out" {
+    provide { std.sys.MemFs, Recorded(Script { devices: [radeon(), cpu()] }) } {
+        install_drivers([RADV_DRIVER_FILE, NVIDIA_DRIVER_FILE])?
+        assert dictate(cohere_2b(), false)?.placement == .Igpu
+        let calls = Recorder.calls()
+        assert calls[0] == "devices [$RADV_ONLY]"
+        assert calls[1] == "model /hf/cohere-transcribe-2.0-Q4_K_M.gguf on $RADEON [$RADV_ONLY]"
+    }
+}
+
+// Without a Vulkan driver only the CPU backend may register; F16 on eight threads.
+test "without a Vulkan driver Ultra runs on eight CPU threads" {
+    provide { std.sys.MemFs, Recorded(Script { devices: [cpu()] }) } {
+        assert dictate(parakeet_ultra(), true)?.placement == .Cpu
+        let calls = Recorder.calls()
+        assert calls[0] == "devices [cpu unset]"
+        assert calls[1] == "model /hf/parakeet-ultra-F16.gguf on AMD Ryzen 7 5800H [cpu unset]"
+        assert calls[2] == "session threads=8"
+    }
+}
+
+test "a Radeon driver without a usable device falls back to the CPU file" {
+    provide { std.sys.MemFs, Recorded(Script { devices: [cpu()] }) } {
+        install_drivers([RADV_DRIVER_FILE])?
+        assert dictate(cohere_2b(), false)?.placement == .Cpu
+        assert Recorder.calls()[1].starts_with("model /hf/cohere-transcribe-2.0-Q4_K_M.gguf on AMD Ryzen")
+    }
+}
+
+// The bridge starts other programs; they must not inherit the restriction.
+test "a load restores the environment, also when it fails" {
+    let broken = Script {
+        devices: [radeon(), cpu()]
+        refuse_model: .Some((RADEON.clone(), Error { kind: .Runtime, message: "bad GGUF header" }))
+    }
+    provide { std.sys.MemFs, Recorded(move broken) } {
+        install_drivers([RADV_DRIVER_FILE])?
+        Native.set_env("VK_DRIVER_FILES", .Some("/user/choice.json"))
+        let refused = try { dictate(cohere_nano(), false)?.text } catch {
+            Error { kind, message } => {
+                assert kind == .Runtime
+                message
+            },
+        }
+        assert refused == "Could not load Cohere Transcribe 2 Nano on transcribe.cpp: bad GGUF header"
+        assert Recorder.calls()[0] == "devices [$RADV_ONLY]"
+        assert Native.env("VK_DRIVER_FILES") == .Some("/user/choice.json")
+        assert Native.env("TRANSCRIBE_BACKENDS") is .None
+    }
+}
+
+test "Cohere 2B runs on the NVIDIA GPU with Q8_0 and clean English" {
+    provide { std.sys.MemFs, Recorded(Script { devices: [radeon(), nvidia(), cpu()] }) } {
+        install_drivers([RADV_DRIVER_FILE, NVIDIA_DRIVER_FILE])?
+        let result = dictate(cohere_2b(), true)?
+        assert result.text == "Run the focused tests."
+        assert result.placement == .Dgpu
+        assert !result.nvidia_out_of_memory
+        assert result.truncated is .None
+        assert Recorder.calls() == [
+            "devices [$BOTH_DRIVERS]",
+            "model /hf/cohere-transcribe-2.0-Q8_0.gguf on $NVIDIA [$BOTH_DRIVERS]",
+            "session threads=0",
+            "run samples=1600 clean_english=true",
+            "close session 2",
+            "close model 2",
+        ]
+    }
+}
+
+// The device list is fixed at the first load in a process, so it can hold a card that is off now.
+test "an NVIDIA device from an earlier load is skipped without permission" {
+    provide { std.sys.MemFs, Recorded(Script { devices: [nvidia(), radeon(), cpu()] }) } {
+        install_drivers([RADV_DRIVER_FILE, NVIDIA_DRIVER_FILE])?
+        assert dictate(cohere_nano(), false)?.placement == .Igpu
+        assert Recorder.calls()[1].starts_with("model /hf/cohere-transcribe-2.0-nano-Q8_0.gguf on $RADEON")
+    }
+}
+
+test "Cohere falls back to the Radeon when the first load left NVIDIA out" {
+    provide { std.sys.MemFs, Recorded(Script { devices: [radeon(), cpu()] }) } {
+        install_drivers([RADV_DRIVER_FILE, NVIDIA_DRIVER_FILE])?
+        let result = dictate(cohere_nano(), true)?
+        assert result.placement == .Igpu
+        assert !result.nvidia_out_of_memory
+    }
+}
+
+test "a full NVIDIA card moves the model to the Radeon and marks every result" {
+    let full = Script {
+        devices: [radeon(), nvidia(), cpu()]
+        refuse_model: .Some((NVIDIA.clone(), out_of_memory()))
+    }
+    provide { std.sys.MemFs, Recorded(move full) } {
+        install_drivers([RADV_DRIVER_FILE, NVIDIA_DRIVER_FILE])?
+        let resolved: Vec<str> = []
+        let engine = load<std.tasks.NoError>(cohere_2b(), true) { file =>
+            resolved.push(file.clone())
+            file.clone()
+        }?
+        defer engine.close()
+        assert resolved == ["cohere-transcribe-2.0-Q8_0.gguf", "cohere-transcribe-2.0-Q4_K_M.gguf"]
+        for _ in 0..2 {
+            let result = engine.transcribe([1, 2, 3], 16000)?
+            assert result.placement == .Igpu
+            assert result.nvidia_out_of_memory
+        }
+    }
+}
+
+test "a full NVIDIA card without a Radeon moves the model to eight CPU threads" {
+    let full = Script { devices: [nvidia(), cpu()], refuse_model: .Some((NVIDIA.clone(), out_of_memory())) }
+    provide { std.sys.MemFs, Recorded(move full) } {
+        install_drivers([NVIDIA_DRIVER_FILE])?
+        let result = dictate(cohere_nano(), true)?
+        assert result.placement == .Cpu
+        assert result.nvidia_out_of_memory
+        let calls = Recorder.calls()
+        assert calls[0] == "devices [$NVIDIA_ONLY]"
+        assert calls[3] == "session threads=8"
+    }
+}
+
+test "running out of memory for the session frees the NVIDIA model before the fallback" {
+    let full = Script {
+        devices: [radeon(), nvidia(), cpu()]
+        refuse_session: .Some((NVIDIA.clone(), out_of_memory()))
+    }
+    provide { std.sys.MemFs, Recorded(move full) } {
+        install_drivers([RADV_DRIVER_FILE, NVIDIA_DRIVER_FILE])?
+        let engine = load_cached(cohere_2b(), true)?
+        let calls = Recorder.calls()
+        engine.close()
+        assert calls.len() == 6
+        assert calls[3] == "close model 2"
+        assert calls[4].starts_with("model /hf/cohere-transcribe-2.0-Q4_K_M.gguf on $RADEON")
+    }
+}
+
+test "any other NVIDIA load error fails without a fallback" {
+    let broken = Script {
+        devices: [radeon(), nvidia(), cpu()]
+        refuse_model: .Some((NVIDIA.clone(), Error { kind: .Runtime, message: "backend error (status 8)" }))
+    }
+    provide { std.sys.MemFs, Recorded(move broken) } {
+        install_drivers([RADV_DRIVER_FILE, NVIDIA_DRIVER_FILE])?
+        let message = try { dictate(cohere_2b(), true)?.text } catch { Error { message, .. } => message }
+        assert message.contains("backend error (status 8)")
+        assert Recorder.calls().len() == 2
+    }
+}
+
+@derive(Copy)
+priv struct DownloadFailed { code: u64 }
+
+test "a failure of the caller's resolve passes through" {
+    provide { std.sys.MemFs, Recorded(Script { devices: [cpu()] }) } {
+        let code = try {
+            load<DownloadFailed>(cohere_nano(), false) { _ => fail DownloadFailed { code: 404 } }?.close()
+            0
+        } catch {
+            DownloadFailed { code } => code,
+            Error { .. } => 1,
+        }
+        assert code == 404
+        assert Native.env("TRANSCRIBE_BACKENDS") is .None
+    }
+}
+
+// The user's words before the cut are kept, and the result says that it is cut.
+test "a Cohere decode that ends early returns its partial text and the reason" {
+    let cut = Script { devices: [cpu()], stopped: .Some("output truncated (status 18)") }
+    provide { std.sys.MemFs, Recorded(move cut) } {
+        let result = dictate(cohere_nano(), false)?
+        assert result.text == "Run the focused tests."
+        assert result.truncated == .Some("output truncated (status 18)")
+    }
+}
+
+test "an Ultra decode that ends early fails as truncated" {
+    let cut = Script { devices: [cpu()], stopped: .Some("output truncated (status 18)") }
+    provide { std.sys.MemFs, Recorded(move cut) } {
+        let message = try { dictate(parakeet_ultra(), false)?.text } catch {
+            Error { kind, message } => {
+                assert kind == .OutputTruncated
+                message
+            },
+        }
+        assert message == "output truncated (status 18)"
+    }
+}
+
+test "any other run error fails the transcription" {
+    let aborted = Script {
+        devices: [cpu()]
+        refuse_run: .Some(Error { kind: .Runtime, message: "run aborted (status 13)" })
+    }
+    provide { std.sys.MemFs, Recorded(move aborted) } {
+        let message = try { dictate(cohere_nano(), false)?.text } catch { Error { message, .. } => message }
+        assert message == "run aborted (status 13)"
+    }
+}
+
+test "the plan names the device and file from the driver files alone" {
+    provide { std.sys.MemFs } {
+        assert plan(cohere_nano(), true)? == (.Cpu, "cohere-transcribe-2.0-nano-Q8_0.gguf")
+        assert plan(parakeet_ultra(), true)? == (.Cpu, "parakeet-ultra-F16.gguf")
+        install_drivers([RADV_DRIVER_FILE, NVIDIA_DRIVER_FILE])?
+        assert plan(cohere_2b(), true)? == (.Dgpu, "cohere-transcribe-2.0-Q8_0.gguf")
+        assert plan(cohere_2b(), false)? == (.Igpu, "cohere-transcribe-2.0-Q4_K_M.gguf")
+        assert plan(parakeet_ultra(), true)? == (.Igpu, "parakeet-ultra-Q8_0.gguf")
+    }
+}

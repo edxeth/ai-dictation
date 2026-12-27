@@ -1,0 +1,217 @@
+namespace lad.tcpp
+
+// Struct layouts and status codes: include/transcribe.h of transcribe.cpp 0.6.0. Pointers are
+// `u64`, so no code here needs `std.Unsafe`.
+
+@repr(C)
+priv struct RawDeviceInfo {
+    struct_size: u64 = 0
+    name: u64 = 0
+    description: u64 = 0
+    kind: u64 = 0
+    device_id: u64 = 0
+    memory_total: u64 = 0
+    memory_free: u64 = 0
+    device_type: i32 = 0
+    device_uuid: u64 = 0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct RawLoadParams {
+    struct_size: u64 = 0
+    backend: i32 = 0
+    device: u64 = 0
+    no_mmap: bool = false
+    metadata_only: bool = false
+}
+
+@repr(C)
+@derive(Copy)
+priv struct RawSessionParams {
+    struct_size: u64 = 0
+    n_threads: i32 = 0
+    kv_type: i32 = 0
+    n_ctx: i32 = 0
+}
+
+@repr(C)
+priv struct RawRunParams {
+    struct_size: u64 = 0
+    task: i32 = 0
+    timestamps: i32 = 0
+    pnc: i32 = 0
+    itn: i32 = 0
+    diarize: i32 = 0
+    language: u64 = 0
+    target_language: u64 = 0
+    keep_special_tags: bool = false
+    family: u64 = 0
+    spec_k_drafts: i32 = 0
+    vocabulary: u64 = 0
+    n_vocabulary: i32 = 0
+    prompt: u64 = 0
+    prefix: u64 = 0
+    transcript_style: i32 = 0
+}
+
+priv const STATUS_OK: i32 = 0
+priv const STATUS_FILE_NOT_FOUND: i32 = 3
+priv const STATUS_OUT_OF_MEMORY: i32 = 7
+priv const STATUS_OUTPUT_TRUNCATED: i32 = 18
+priv const STATUS_OUTPUT_REPETITION: i32 = 19
+priv const TRANSCRIPT_STYLE_CLEAN: i32 = 2
+
+/// The C functions this package calls. `shareable`: a session may move between threads, and
+/// [[Engine]] owns its session, so no two threads use one at the same time.
+pub shareable extern service TranscribeSys {
+    priv fn abi_struct_size(which: i32) -> std.ffi.CSize = "transcribe_abi_struct_size"
+    priv fn log_set(callback: u64, user_data: u64) = "transcribe_log_set"
+    priv fn status_string(status: i32) -> u64 = "transcribe_status_string"
+    priv fn device_count() -> i32 = "transcribe_device_count"
+    priv fn device_get(index: i32) -> u64 = "transcribe_device_get"
+    priv fn device_info_init(mut info: RawDeviceInfo) = "transcribe_device_info_init"
+    priv fn device_get_info(device: u64, mut info: RawDeviceInfo) -> i32 = "transcribe_device_get_info"
+    priv fn load_params_init(mut params: RawLoadParams) = "transcribe_model_load_params_init"
+    priv fn model_load_file(@ptr path: [u8], params: RawLoadParams, mut model: u64) -> i32 = "transcribe_model_load_file"
+    priv fn model_free(model: u64) = "transcribe_model_free"
+    priv fn session_params_init(mut params: RawSessionParams) = "transcribe_session_params_init"
+    priv fn session_init(model: u64, params: RawSessionParams, mut session: u64) -> i32 = "transcribe_session_init"
+    priv fn session_free(session: u64) = "transcribe_session_free"
+    priv fn run_params_init(mut params: RawRunParams) = "transcribe_run_params_init"
+    priv fn run(session: u64, @ptr pcm: [f32], n_samples: i32, params: RawRunParams) -> i32 = "transcribe_run"
+    priv fn full_text(session: u64) -> u64 = "transcribe_full_text"
+    priv fn getenv(@ptr name: [u8]) -> u64 = "getenv"
+    priv fn setenv(@ptr name: [u8], @ptr value: [u8], overwrite: i32) -> i32 = "setenv"
+    priv fn unsetenv(@ptr name: [u8]) -> i32 = "unsetenv"
+    priv fn strlen(text: u64) -> std.ffi.CSize = "strlen"
+    priv fn memcpy(@ptr mut to: [u8], from_address: u64, len: std.ffi.CSize) -> u64 = "memcpy"
+}
+
+/// One compute device that transcribe.cpp registered.
+pub struct Device {
+    priv handle: u64
+    priv kind: str
+    priv description: str
+}
+
+/// What one decode produced. `stopped` is the library's reason when it ended the decode early.
+pub struct Decode {
+    priv text: str
+    priv stopped: Option<str>
+}
+
+/// The transcribe.cpp runtime. An app provides [[Live]]; handles are the library's pointers.
+pub shareable service Native {
+    priv fn env(name: str) -> Option<str>
+    priv fn set_env(name: str, value: Option<str>)
+    priv fn silence_log()
+    /// Registers the backends on the first call in the process; later calls only list them.
+    priv fn devices() -> Vec<Device> fails { Error }
+    priv fn open_model(path: str, device: Device) -> u64 fails { Error }
+    /// `threads` 0 leaves the number to the library.
+    priv fn open_session(model: u64, threads: i32) -> u64 fails { Error }
+    priv fn run(session: u64, pcm: [f32], clean_english: bool) -> Decode fails { Error }
+    priv fn close_session(session: u64)
+    priv fn close_model(model: u64)
+}
+
+/// The statically linked library: `provide { lad.tcpp.Live }` at `main`.
+pub bundle Live = { TranscribeSys, Native.Live }
+
+pub layer Native.Live: Native needs { TranscribeSys } {
+    fn env(name: str) -> Option<str> {
+        let value = TranscribeSys.getenv(c_text(name))
+        if value == 0 { .None } else { .Some(text_at(value)) }
+    }
+    fn set_env(name: str, value: Option<str>) {
+        let _ = match value {
+            .Some(text) => TranscribeSys.setenv(c_text(name), c_text(text), 1),
+            .None => TranscribeSys.unsetenv(c_text(name)),
+        }
+    }
+    fn silence_log() {
+        TranscribeSys.log_set(0, 0)
+    }
+    fn devices() -> Vec<Device> fails { Error } {
+        let devices: Vec<Device> = []
+        for i in 0..TranscribeSys.device_count() {
+            let handle = TranscribeSys.device_get(i)
+            let info = RawDeviceInfo {}
+            TranscribeSys.device_info_init(mut info)
+            check_status(TranscribeSys.device_get_info(handle, mut info), "reading backend device $i")?
+            devices.push(Device { handle, kind: text_at(info.kind), description: text_at(info.description) })
+        }
+        devices
+    }
+    fn open_model(path: str, device: Device) -> u64 fails { Error } {
+        let params = RawLoadParams {}
+        TranscribeSys.load_params_init(mut params)
+        params.device = device.handle
+        let model: u64 = 0
+        check_status(TranscribeSys.model_load_file(c_text(path), params, mut model), "loading model '$path'")?
+        model
+    }
+    fn open_session(model: u64, threads: i32) -> u64 fails { Error } {
+        let params = RawSessionParams {}
+        TranscribeSys.session_params_init(mut params)
+        params.n_threads = threads
+        let session: u64 = 0
+        check_status(TranscribeSys.session_init(model, params, mut session), "opening session")?
+        session
+    }
+    fn run(session: u64, pcm: [f32], clean_english: bool) -> Decode fails { Error } {
+        let params = RawRunParams {}
+        TranscribeSys.run_params_init(mut params)
+        if clean_english {
+            params.language = c"en".as_ptr()
+            params.transcript_style = TRANSCRIPT_STYLE_CLEAN
+        }
+        let status = TranscribeSys.run(session, pcm, pcm.len().to_i32(), params)
+        let stopped: Option<str> = if status == STATUS_OUTPUT_TRUNCATED || status == STATUS_OUTPUT_REPETITION {
+            .Some(status_message(status, "transcribe_run"))
+        } else {
+            check_status(status, "transcribe_run")?
+            .None
+        }
+        Decode { text: text_at(TranscribeSys.full_text(session)), stopped }
+    }
+    fn close_session(session: u64) {
+        TranscribeSys.session_free(session)
+    }
+    fn close_model(model: u64) {
+        TranscribeSys.model_free(model)
+    }
+}
+
+/// `text` as a NUL-terminated `const char *`.
+priv fn c_text(text: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(text)
+    bytes.push(0)
+    bytes
+}
+
+/// Copies the C string at `address`. A decode cut inside a character leaves broken UTF-8, which
+/// becomes U+FFFD.
+priv fn text_at(address: u64) -> str needs { TranscribeSys } {
+    let len = TranscribeSys.strlen(address)
+    let bytes = Vec.filled<u8>(len.to_u64(), 0)
+    let _ = TranscribeSys.memcpy(mut bytes, address, len)
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn status_message(status: i32, context: str) -> str needs { TranscribeSys } {
+    "$context: ${text_at(TranscribeSys.status_string(status))} (status $status)"
+}
+
+priv fn check_status(status: i32, context: str) needs { TranscribeSys } fails { Error } {
+    if status == STATUS_OK { return }
+    let kind: Error.Kind = if status == STATUS_FILE_NOT_FOUND {
+        .ModelMissing
+    } else if status == STATUS_OUT_OF_MEMORY {
+        .OutOfMemory
+    } else {
+        .Runtime
+    }
+    fail Error { kind, message: status_message(status, context) }
+}
