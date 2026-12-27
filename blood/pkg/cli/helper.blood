@@ -1,0 +1,33 @@
+// The Python program that runs the PyTorch backends.
+namespace lad.cli
+
+const PYTHON_ENV: str = "LOCAL_AI_DICTATION_PYTHON"
+
+/// `$LOCAL_AI_DICTATION_PYTHON`, else the Python of the environment in the app's data folder.
+priv fn python_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(PYTHON_ENV) is .Some(path) { return path }
+    let data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? std.path.join(std.sys.home_dir() ?? "/", ".local/share")
+    std.path.join(data, "local-ai-dictation/venv/bin/python")
+}
+
+priv fn helper_command(python: str) -> Vec<str> { [python.clone(), "-m", "local_ai_dictation.helper"] }
+
+/// What to tell when `backend` may need Python and there is none; `.None` when all is well.
+priv fn missing_python(backend: lad.core.Backend, python: str) -> Option<str> needs { std.sys.Fs } {
+    if !(backend == .Whisper || backend.is_kestrel()) { return .None }
+    // A bare name is looked up on `PATH` when the helper starts.
+    if !python.contains("/") || (std.sys.Fs.exists(python) ?? false) { return .None }
+    .Some("${backend.label()} needs Python with the local_ai_dictation package, and $python does not exist. Set $PYTHON_ENV to the Python of the app's virtual environment, or choose another backend.")
+}
+
+/// Fails the load with `missing` instead of downloading a model that nothing can run. Parakeet Ultra
+/// runs without Python where CUDA is not usable, so for it the engine has to find out.
+layer Engine.WithPython(backend: lad.core.Backend, move missing: Option<str>): lad.core.Engine needs { lad.core.Engine } {
+    fn load() fails { lad.core.AppError } {
+        let .Some(message) = missing else { return lad.core.Engine.load()? }
+        let error = lad.core.AppError { code: .ModelImportFailed, message: message.clone() }
+        if backend != .Parakeet { fail error }
+        lad.core.Engine.load() catch { e => fail if e.code == .ModelImportFailed { error } else { e } }
+    }
+    ..
+}

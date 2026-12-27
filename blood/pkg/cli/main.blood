@@ -1,0 +1,224 @@
+/// The `local-ai-dictation` program: reads the command line, and gives the package that does the work
+/// what it needs from the computer, and no more. Each command provides its own layers, because opening
+/// one can take time or a device: the client of the bridge must not wait for a microphone.
+namespace lad.cli
+
+/// Why a command failed, for the user.
+struct Problem { message: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, lad.mic.Native, lad.tcpp.Live, lad.willow.Native } {
+        try {
+            match parse(std.os.args())? {
+                .Dictation(args) => {
+                    let signals = watch_signals()?
+                    defer std.sys.Signals.close(move signals) ?? ()
+                    provide { std.tasks.PoolTasks } { dictation(args, signals)? }
+                }
+                .Devices(args) => devices(args)?
+                .Doctor(args) => doctor(args)?
+                .Bridge(args) => {
+                    let signals = watch_signals()?
+                    defer std.sys.Signals.close(move signals) ?? ()
+                    provide { std.tasks.PoolTasks } { bridge(args, signals)? }
+                }
+                .BridgeToggle(args) => bridge_toggle(args)?
+                .Backend(args) => backend(args)?
+                .WillowSession(args) => willow_session(args)?
+            }
+        } catch {
+            Stop { status, text } => {
+                if status == 0 { std.sys.Stdio.write_out(text) ?? () } else { std.sys.Stdio.write_err_bytes(text) ?? () }
+                status
+            }
+            Problem { message } | lad.bridge.ClientError { message } => refuse(message)
+            std.sys.IoError { path, kind } => refuse("$path: $kind")
+            lad.core.InvalidValue { what, value } => refuse("Invalid $what: '$value'")
+            lad.core.BadConfigFile { path, line, col, reason } => refuse("Invalid config file $path: $reason (at line $line, column $col)")
+        }
+    }
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    lad.core.EXIT_ERROR
+}
+
+/// For the commands that shut down by themselves. A thread that is older than this still dies of the
+/// signals, and the program with it, so it comes before every layer that can start one.
+priv fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open([.Int, .Term])?
+}
+
+priv fn dictation(args: DictationArgs, signals: std.sys.SignalWatcher) -> u8 needs {
+    std.sys.Host, std.tasks.Tasks, std.os.Libc, lad.mic.Native, lad.tcpp.Native, lad.willow.Native
+} fails {
+    std.sys.IoError, lad.core.InvalidValue, lad.core.BadConfigFile
+} {
+    let config = lad.core.resolve_config(overrides(args))?
+    if config.list_devices { return lad.dictation.list_devices(config) }
+    let python = python_path()
+    let missing = missing_python(config.backend, python)
+    let ended = provide {
+        lad.session.Microphone.Live
+        lad.engines.Selected(engine_options(config, python)), Engine.WithPython(config.backend, move missing)
+    } {
+        lad.engines.serve() { => try lad.dictation.run(config, signals) }
+    }
+    ended?
+}
+
+/// Options that were not given leave the setting to the environment, the config file and the defaults.
+priv fn overrides(args: DictationArgs) -> lad.core.Overrides {
+    lad.core.Overrides {
+        backend: args.backend.map { move b => b.backend }
+        cpu: given(args.cpu)
+        input_device: args.input_device.clone()
+        vad: given(args.vad)
+        max_silence_ms: args.max_silence_ms
+        min_speech_ms: args.min_speech_ms
+        vad_mode: args.vad_mode.map { move m => m.mode }
+        format: args.format.map { move f => if f == .Json { lad.core.TranscriptFormat.Json } else { lad.core.TranscriptFormat.Text } }
+        output_file: args.output_file.clone()
+        clipboard: args.clipboard
+        debug: given(args.debug)
+        log_file: args.log_file.clone()
+        list_devices: args.list_devices
+    }
+}
+
+priv fn given(flag: bool) -> Option<bool> { if flag { .Some(true) } else { .None } }
+
+priv fn engine_options(config: lad.core.DictationConfig, python: str) -> lad.engines.Options needs { std.sys.Env } {
+    lad.engines.Options {
+        backend: config.backend
+        cpu: config.cpu
+        debug: config.debug
+        helper: helper_command(python)
+        environment: std.sys.Env.snapshot()
+    }
+}
+
+priv fn devices(args: DevicesArgs) -> u8 needs { lad.mic.Native, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let found = lad.mic.list_devices() catch { e => fail Problem { message: "${lad.session.audio_error(e)}" } }
+    if args.json {
+        print_json(lad.bridge.DeviceList.of(found))?
+        return lad.core.EXIT_OK
+    }
+    let text = "Input devices:\n"
+    for d in found {
+        let mark = if d.is_default_candidate { " default" } else { "" }
+        text.push("- id=${d.id} name='${d.name}' rate=${d.default_sample_rate}Hz host_api=${d.host_api}$mark\n")
+    }
+    std.sys.Stdio.write_out(text)?
+    lad.core.EXIT_OK
+}
+
+priv fn doctor(args: DoctorArgs) -> u8 needs {
+    lad.mic.Native, lad.willow.Native, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
+} fails { Problem, std.sys.IoError, lad.core.InvalidValue } {
+    let backend = selected(args.backend)?
+    let report = lad.doctor.collect(backend, args.check_model_cache, helper_command(python_path())) catch {
+        lad.doctor.Error { message } => fail Problem { message: message.clone() }
+    }
+    if args.json { print_json(report)? } else { std.sys.Stdio.write_out("${lad.doctor.render_text(report)}\n")? }
+    lad.doctor.exit_code(report)
+}
+
+/// The backend of the option, else the saved one.
+priv fn selected(option: Option<BackendId>) -> lad.core.Backend needs { std.sys.Env, std.sys.Fs } fails { lad.core.InvalidValue } {
+    if option is .Some(id) { id.backend } else { lad.core.get_backend()? }
+}
+
+/// Serves until a signal, which ends the process here.
+priv fn bridge(args: BridgeArgs, signals: std.sys.SignalWatcher) -> u8 needs {
+    std.sys.Host, std.tasks.Tasks, std.os.Libc, lad.mic.Native, lad.tcpp.Native, lad.willow.Native
+} fails {
+    Problem, std.sys.IoError, lad.core.InvalidValue
+} {
+    let config = bridge_config(args)?
+    let options = lad.session.Options.from_env(config) catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind }
+        lad.core.InvalidValue { what, value } => fail lad.core.InvalidValue { what: what.clone(), value: value.clone() }
+        std.Malformed { .. } => fail Problem { message: "A folder in the environment is not UTF-8" }
+    }
+    let paster = lad.output.Paster.from_env() catch { e => fail Problem { message: "$e" } }
+    let python = python_path()
+    let missing = missing_python(config.backend, python)
+    let ended = provide {
+        std.sys.Threads.Live
+        lad.engines.Selected(engine_options(config, python)), Engine.WithPython(config.backend, move missing)
+        lad.session.Desktop.Live(std.sys.Env.snapshot(), move paster, lad.session.StatusBar.from_env())
+        lad.bridge.Computer.Live(config.backend, helper_command(python), std.sys.Env.snapshot())
+    } {
+        // The E2E mode leaves the audio devices alone.
+        if options.e2e.is_some() {
+            provide { lad.session.Microphone.Absent } { serve_bridge(signals, args, move options) }
+        } else {
+            provide { lad.session.Microphone.Live } { serve_bridge(signals, args, move options) }
+        }
+    }
+    ended?
+    lad.core.EXIT_OK
+}
+
+priv fn serve_bridge(signals: std.sys.SignalWatcher, args: BridgeArgs, move options: lad.session.Options) -> Result<(), std.sys.IoError> needs {
+    lad.core.Engine, lad.engines.Worker, lad.session.Microphone, lad.session.Desktop, lad.bridge.Computer, std.sys.Clock,
+    std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Threads,
+    std.tasks.Tasks
+} {
+    lad.engines.serve() { => try lad.bridge.run(signals, args.host, args.port, move options) }
+}
+
+/// What Python's bridge takes from its options. It reads neither the config file nor the variables
+/// that `dictation` reads.
+priv fn bridge_config(args: BridgeArgs) -> lad.core.DictationConfig needs { std.sys.Env, std.sys.Fs } fails { lad.core.InvalidValue } {
+    let vad_mode: i64 = if args.vad_mode is .Some(m) { m.mode } else { 2 }
+    lad.core.DictationConfig {
+        backend: selected(args.backend)?
+        cpu: args.cpu
+        input_device: input_device(args.input_device ?? "")
+        vad: args.vad
+        max_silence_ms: args.max_silence_ms
+        min_speech_ms: args.min_speech_ms
+        vad_mode
+        clipboard: args.clipboard ?? true
+        debug: args.debug
+    }
+}
+
+priv fn input_device(text: str) -> Option<lad.core.InputDevice> {
+    let name = text.trim()
+    if name.is_empty() { return .None }
+    let index: Option<i64> = try std.num.parse_i64(name)
+    if index is .Some(i) { .Some(.Index(i)) } else { .Some(.Name(name)) }
+}
+
+priv fn bridge_toggle(args: ToggleArgs) -> u8 needs {
+    std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Stdio
+} fails { lad.bridge.ClientError, std.sys.IoError } {
+    let session = lad.bridge.toggle(args.host, args.port)?
+    if args.json { print_json_text(session.json)? } else { std.sys.Stdio.write_out("${session.state}\n")? }
+    lad.core.EXIT_OK
+}
+
+priv fn backend(args: BackendArgs) -> u8 needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio
+} fails { Problem, std.sys.IoError, lad.core.InvalidValue } {
+    let current = match args.action {
+        .Get => lad.core.get_backend()?
+        .Set => {
+            let .Some(id) = args.backend_name else { fail Problem { message: "backend set requires BACKEND_NAME" } }
+            lad.core.set_backend(id.backend)?
+            id.backend
+        }
+        .Toggle => lad.core.toggle_backend()?
+    }
+    if args.restart_bridge && args.action != .Get { restart_bridge(args.host, args.port)? }
+    if args.json {
+        print_json(lad.core.backend_payload(current))?
+    } else {
+        std.sys.Stdio.write_out("${current.id()}\n")?
+    }
+    lad.core.EXIT_OK
+}

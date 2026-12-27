@@ -1,0 +1,81 @@
+// `willow-session`: the login of the Willow backend.
+namespace lad.cli
+
+/// Never holds a token.
+@derive(std.Json)
+struct LoginStatus {
+    ready: bool
+    session_path: str
+    source_path: str
+    expires_at: Option<f64>
+    refreshable: bool
+}
+
+priv fn willow_session(args: WillowArgs) -> u8 needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+    std.sys.Stdio, lad.willow.Native
+} fails { Problem, std.sys.IoError } {
+    let status = login_status(args) catch {
+        Problem { message } => fail Problem { message: message.clone() }
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind }
+        std.os.Errno { .. } => fail Problem { message: "Willow login failed: this computer gave no random numbers" }
+        e => fail Problem { message: lad.willow.Error.message(e) }
+    }
+    // A running bridge read the login when it started.
+    if args.action == .Login && !bridge_pids(args.host, args.port).is_empty() { restart_bridge(args.host, args.port)? }
+    if args.json { print_json(status)? } else { std.sys.Stdio.write_out("Willow session ready at ${status.session_path}\n")? }
+    lad.core.EXIT_OK
+}
+
+priv fn login_status(args: WillowArgs) -> LoginStatus needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, lad.willow.Native
+} fails { Problem, std.sys.IoError, std.os.Errno, lad.willow.Error } {
+    let path = match args.action {
+        .Status => lad.willow.find_login()?
+        .Import => {
+            let .Some(source) = args.source_path else { fail Problem { message: "willow-session import requires SOURCE_PATH" } }
+            lad.willow.import_login(expand_home(source))?
+        }
+        .Login => sign_in()?
+    }
+    let login = lad.willow.read_login(path)?
+    let refreshable = login.refresh_token.is_some()
+    LoginStatus { ready: refreshable, session_path: lad.willow.login_path()?, source_path: path, expires_at: login.expires_at, refreshable }
+}
+
+priv fn expand_home(path: str) -> str needs { std.sys.Env } {
+    if path != "~" && !path.starts_with("~/") { return path.clone() }
+    let .Some(home) = std.sys.home_dir() else { return path.clone() }
+    "$home${path[1..]}"
+}
+
+/// Signs in with Google in the browser, and returns the path of the stored login.
+priv fn sign_in() -> str needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, lad.willow.Native
+} fails { Problem, std.sys.IoError, std.os.Errno, lad.willow.Error } {
+    let service = lad.willow.AuthService.from_env()
+    let sign_in = lad.willow.SignIn.start(service)?
+    if !open_browser(sign_in.url) { std.sys.Stdio.eprintln("Open this Willow login URL in your browser:\n${sign_in.url}") }
+    std.sys.Stdio.eprintln("After Google login, copy the complete https://willowvoice.com/success-open-app?code=... URL from the browser address bar and paste it below.")
+    std.sys.Stdio.write_out("Callback URL: ")?
+    let .Some(address) = read_line()? else { fail Problem { message: "Willow login callback was not provided" } }
+    sign_in.finish(address, service)?
+}
+
+/// False when there is no desktop or no program to open the page with.
+priv fn open_browser(url: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let program = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    if std.os.target() is .Linux && std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_none() && std.sys.Env.var_non_empty("DISPLAY").is_none() { return false }
+    let command = std.sys.command(program)
+    command.args = [url.clone()]
+    (try start_detached(command)).is_ok()
+}
+
+/// The next line of standard input; `.None` at its end.
+priv fn read_line() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    while line.is_empty() || line.byte(line.len() - 1) != '\n' {
+        if std.sys.Stdio.read_in(mut line)? == 0 { break }
+    }
+    if line.is_empty() { .None } else { .Some(std.text.from_utf8_lossy(line)) }
+}

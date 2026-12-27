@@ -1,0 +1,13 @@
+namespace lad.cli
+
+/// `value` on one line, byte for byte as Python's `json.dumps` writes it: scripts read these lines.
+priv fn print_json<T: std.Json>(value: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_json_text(std.json.encode(value))?
+}
+
+priv fn print_json_text(json: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    lad.output.push_value(mut line, std.json.Value.parse(json) ?? .Null)
+    line.push_byte('\n')
+    std.sys.Stdio.write_out(line)?
+}

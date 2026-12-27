@@ -1,0 +1,100 @@
+// Replaces a running bridge by a new one, which reads the saved backend. A process serves one backend.
+namespace lad.cli
+
+const SIGTERM: i32 = 15
+const SIGKILL: i32 = 9
+/// How long the old bridge may take to shut down, and the new one to answer.
+const END_WAIT_NS: u64 = 5_000_000_000
+const READY_WAIT_NS: u64 = 10_000_000_000
+const RECHECK_MS: i64 = 10
+
+/// Ends the bridges at `host` and `port` and starts a new one there. Fails with a message when the
+/// new one does not answer.
+priv fn restart_bridge(host: str, port: u16) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process
+} fails { Problem } {
+    let old = bridge_pids(host, port)
+    for pid in old { send_signal(pid, SIGTERM) }
+    if !wait_until(END_WAIT_NS, { => !old.any({ pid => is_alive(pid) }) }) {
+        for pid in old { send_signal(pid, SIGKILL) }
+    }
+    start_bridge(host, port)?
+    if !wait_until(READY_WAIT_NS, { => answers(host, port) }) {
+        fail Problem { message: "bridge restart failed for $host:$port" }
+    }
+}
+
+/// The processes that are a bridge at `host` and `port`: of this program, of the Python app, or its
+/// launcher.
+priv fn bridge_pids(host: str, port: u16) -> Vec<u64> needs { std.sys.Env, std.sys.Process } {
+    let patterns: Vec<str> = [
+        "local-ai-dictation bridge .*--host $host --port $port",
+        "-m local_ai_dictation.cli bridge .*--host $host --port $port",
+    ]
+    if launcher(host, port) is .Some(path) { patterns.push(path) }
+    let pids: Vec<u64> = []
+    for pattern in patterns {
+        let command = std.sys.command("pgrep")
+        command.args = ["-f", "--", pattern.clone()]
+        let .Ok(found) = try std.sys.Process.run_status(command) else { continue }
+        for line in found.stdout.lines() {
+            let pid = std.num.parse_u64(line.trim()) ?? continue
+            if pid != std.sys.Process.pid().to_u64() && !pids.contains(pid) { pids.push(pid) }
+        }
+    }
+    pids
+}
+
+/// The script that starts the bridge at the default address with the user's settings.
+priv fn launcher(host: str, port: u16) -> Option<str> needs { std.sys.Env } {
+    if host != "127.0.0.1" || port != 8765 { return .None }
+    .Some(std.path.join(std.sys.home_dir()?, ".local/bin/local-ai-dictation-bridge"))
+}
+
+priv fn start_bridge(host: str, port: u16) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+    if (try start_detached(bridge_command(host, port) catch { std.sys.IoError { path, kind } => fail Problem { message: "$path: $kind" } })) is .Err(e) {
+        fail Problem { message: "Could not start the bridge ${e.path}: ${e.kind}" }
+    }
+}
+
+/// Starts a program that outlives this one and its terminal.
+priv fn start_detached(command: std.sys.Command) needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(command, options)?
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(kept) => {
+            let std.sys.IoDetachError { child: running, .. } = move kept
+            std.sys.IoChild.abort(move running)
+        }
+    }
+}
+
+priv fn bridge_command(host: str, port: u16) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if launcher(host, port) is .Some(path) && (std.sys.Fs.exists(path) ?? false) { return std.sys.command(path) }
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    command.args = ["bridge", "--host", host.clone(), "--port", "$port"]
+    command
+}
+
+priv fn send_signal(pid: u64, signal: i32) needs { std.sys.Process } {
+    // It ended by itself, or it belongs to another user.
+    std.sys.Process.kill(pid, signal) ?? ()
+}
+
+priv fn is_alive(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)).is_ok() }
+
+priv fn answers(host: str, port: u16) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll } {
+    let reply: Option<lad.bridge.Reply> = try lad.bridge.request(host, port, "GET", "/health", 1_000_000_000)
+    reply is .Some(r) && r.status == 200
+}
+
+/// Neither another process's end nor its first `listen` is an event that can be waited for.
+priv fn wait_until(limit_ns: u64, done: () -> bool) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + limit_ns
+    while !done() {
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(RECHECK_MS))
+    }
+    true
+}

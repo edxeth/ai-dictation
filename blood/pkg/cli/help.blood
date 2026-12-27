@@ -1,0 +1,194 @@
+// The help pages, as Python's argparse prints them at 80 columns. A page starts with the usage,
+// which a refused command line prints too. An option changes here and in arguments.blood.
+namespace lad.cli
+
+const PROGRAM_HELP: str = """
+usage: local-ai-dictation [-h]
+                          {dictation,devices,doctor,bridge,bridge-toggle,backend,willow-session}
+                          ...
+
+AI Dictation.
+
+positional arguments:
+  {dictation,devices,doctor,bridge,bridge-toggle,backend,willow-session}
+    dictation           Run one interactive dictation session.
+    devices             List available input devices.
+    doctor              Diagnose environment readiness for dictation.
+    bridge              Run an opt-in localhost control bridge for a desktop
+                        app.
+    bridge-toggle       Toggle the current bridge recording session over
+                        localhost.
+    backend             Get, set, or toggle the persisted backend selection.
+    willow-session      Log in, import, or inspect the private Willow cloud
+                        session.
+
+options:
+  -h, --help            show this help message and exit
+"""
+
+const DICTATION_HELP: str = """
+usage: local-ai-dictation dictation [-h]
+                                    [--backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
+                                    [-d] [--cpu] [--vad]
+                                    [--max-silence-ms MAX_SILENCE_MS]
+                                    [--min-speech-ms MIN_SPEECH_MS]
+                                    [--vad-mode {0,1,2,3}]
+                                    [--format {text,json}]
+                                    [--output-file OUTPUT_FILE]
+                                    [--clipboard | --no-clipboard]
+                                    [--log-file LOG_FILE] [--list-devices]
+                                    [--input-device INPUT_DEVICE]
+
+Run one interactive dictation session.
+
+options:
+  -h, --help            show this help message and exit
+  --backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
+                        Select the transcription backend
+  -d, --debug           Verbose diagnostics: device, timings, GPU memory (logs
+                        to file unless --log-file=-)
+  --cpu                 Force CPU inference
+  --vad                 Enable VAD-driven auto-stop when supported by the
+                        runtime
+  --max-silence-ms MAX_SILENCE_MS
+                        Silence duration required before VAD auto-stop becomes
+                        eligible
+  --min-speech-ms MIN_SPEECH_MS
+                        Minimum cumulative voiced duration before VAD stop can
+                        trigger
+  --vad-mode {0,1,2,3}  WebRTC-VAD aggressiveness
+  --format {text,json}  Transcript output format
+  --output-file OUTPUT_FILE
+                        Optional transcript output file path
+  --clipboard, --no-clipboard
+                        Enable or disable clipboard copy
+  --log-file LOG_FILE   Debug log file (use '-' for stderr)
+  --list-devices        List audio input devices and exit
+  --input-device INPUT_DEVICE
+                        PyAudio input device index or exact device name
+"""
+
+const DEVICES_HELP: str = """
+usage: local-ai-dictation devices [-h] [--json]
+
+List available input devices.
+
+options:
+  -h, --help  show this help message and exit
+  --json      Emit machine-readable JSON.
+"""
+
+const DOCTOR_HELP: str = """
+usage: local-ai-dictation doctor [-h] [--json] [--check-model-cache]
+                                 [--backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
+
+Diagnose environment readiness for dictation.
+
+options:
+  -h, --help            show this help message and exit
+  --json                Emit machine-readable JSON.
+  --check-model-cache   Check model or cloud-session readiness without loading
+                        or downloading a local model.
+  --backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
+                        Backend readiness to diagnose (defaults to the
+                        persisted selection).
+"""
+
+const BRIDGE_HELP: str = """
+usage: local-ai-dictation bridge [-h]
+                                 [--backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
+                                 [--host HOST] [--port PORT] [--cpu]
+                                 [--input-device INPUT_DEVICE] [--vad]
+                                 [--max-silence-ms MAX_SILENCE_MS]
+                                 [--min-speech-ms MIN_SPEECH_MS]
+                                 [--vad-mode {0,1,2,3}]
+                                 [--clipboard | --no-clipboard] [--debug]
+                                 [--log-file LOG_FILE]
+
+Run an opt-in localhost control bridge for a desktop app.
+
+options:
+  -h, --help            show this help message and exit
+  --backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
+                        Transcription backend for bridge-controlled dictation
+                        sessions.
+  --host HOST           Host interface to bind the bridge to.
+  --port PORT           TCP port to bind the bridge to.
+  --cpu                 Force CPU inference for bridge-controlled dictation
+                        sessions.
+  --input-device INPUT_DEVICE
+                        PyAudio input device index or exact device name.
+  --vad                 Enable VAD-driven auto-stop for bridge-controlled
+                        sessions.
+  --max-silence-ms MAX_SILENCE_MS
+                        Silence duration required before VAD auto-stop becomes
+                        eligible.
+  --min-speech-ms MIN_SPEECH_MS
+                        Minimum cumulative voiced duration before VAD stop can
+                        trigger.
+  --vad-mode {0,1,2,3}  WebRTC-VAD aggressiveness for bridge-controlled
+                        sessions.
+  --clipboard, --no-clipboard
+                        Enable or disable clipboard copy for bridge-controlled
+                        dictation sessions.
+  --debug               Enable debug logging for the bridge-controlled
+                        dictation subprocess.
+  --log-file LOG_FILE   Debug log file used by the dictation subprocess.
+"""
+
+const BRIDGE_TOGGLE_HELP: str = """
+usage: local-ai-dictation bridge-toggle [-h] [--host HOST] [--port PORT]
+                                        [--json]
+
+Toggle the current bridge recording session over localhost.
+
+options:
+  -h, --help   show this help message and exit
+  --host HOST  Bridge host the toggle command should connect to.
+  --port PORT  Bridge port the toggle command should connect to.
+  --json       Emit machine-readable JSON.
+"""
+
+const BACKEND_HELP: str = """
+usage: local-ai-dictation backend [-h] [--json] [--restart-bridge]
+                                  [--host HOST] [--port PORT]
+                                  {get,set,toggle}
+                                  [{whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
+
+Get, set, or toggle the persisted backend selection.
+
+positional arguments:
+  {get,set,toggle}      Backend state action.
+  {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
+                        Backend to persist when using the set action.
+
+options:
+  -h, --help            show this help message and exit
+  --json                Emit machine-readable JSON.
+  --restart-bridge      Restart the localhost bridge after changing the
+                        preferred backend.
+  --host HOST           Bridge host to restart when using --restart-bridge.
+  --port PORT           Bridge port to restart when using --restart-bridge.
+"""
+
+const WILLOW_SESSION_HELP: str = """
+usage: local-ai-dictation willow-session [-h] [--json] [--host HOST]
+                                         [--port PORT]
+                                         {status,import,login} [source_path]
+
+Log in, import, or inspect the private Willow cloud session.
+
+positional arguments:
+  {status,import,login}
+                        Session action.
+  source_path           Official Willow Supabase session JSON file used by the
+                        import action.
+
+options:
+  -h, --help            show this help message and exit
+  --json                Emit machine-readable JSON without credential values.
+  --host HOST           Running bridge host to reload after a successful
+                        login.
+  --port PORT           Running bridge port to reload after a successful
+                        login.
+"""

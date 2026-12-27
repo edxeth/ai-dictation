@@ -1,0 +1,234 @@
+// The command-line parts of the Python tests. Expected values come from those tests or, for the words
+// of a refusal, from what Python's command prints for the same arguments.
+namespace lad.cli
+
+priv fn refusal(arguments: Vec<str>) -> Stop {
+    let parsed = try parse(arguments)
+    if parsed is .Err(stop) { stop.clone() } else { Stop { status: 0, text: "accepted" } }
+}
+
+priv fn last_line(stop: Stop) -> str {
+    let lines = stop.text.trim().lines()
+    lines[lines.len() - 1].clone()
+}
+
+// test_every_backend_option_offers_the_new_local_backends
+test "every --backend option takes every backend" {
+    for b in lad.core.BACKENDS {
+        assert parse(["bridge", "--backend", b.id()])? is .Bridge(a) && a.backend is .Some(id) && id.backend == b
+        assert parse(["doctor", "--backend", b.id()])? is .Doctor(a) && a.backend is .Some(id) && id.backend == b
+        assert parse(["dictation", "--backend", b.id()])? is .Dictation(a) && a.backend is .Some(id) && id.backend == b
+    }
+}
+
+test "a refused command line says why in argparse's words, with status 2" {
+    let ids = "whisper, parakeet, parakeet-redux, bark, bark-pro, cohere, cohere-nano, tstt, willow"
+    for (arguments, words) in [
+        ("backend set bark-ultra", "local-ai-dictation backend: error: argument backend_name: invalid choice: 'bark-ultra' (choose from $ids)")
+        ("bridge --backend nope", "local-ai-dictation bridge: error: argument --backend: invalid choice: 'nope' (choose from $ids)")
+        ("bridge --port x", "local-ai-dictation bridge: error: argument --port: invalid int value: 'x'")
+        ("bridge --vad-mode 7", "local-ai-dictation bridge: error: argument --vad-mode: invalid choice: '7' (choose from 0, 1, 2, 3)")
+        ("bridge --host", "local-ai-dictation bridge: error: argument --host: expected one argument")
+        ("bridge --clipboard=1", "local-ai-dictation bridge: error: argument --clipboard/--no-clipboard: ignored explicit argument '1'")
+        ("backend", "local-ai-dictation backend: error: the following arguments are required: action")
+        ("bridge a", "local-ai-dictation: error: unrecognized arguments: a")
+        ("--foo", "local-ai-dictation dictation: error: unrecognized arguments: --foo")
+    ] {
+        let stop = refusal(arguments.split(" "))
+        assert stop.status == 2
+        assert last_line(stop) == words
+    }
+}
+
+test "a command that is not ported is refused" {
+    for name in ["benchmark", "gui", "gui-stage", "gui-package"] {
+        let stop = refusal([name.clone(), "--json"])
+        assert stop.status == 2
+        assert last_line(stop).contains("'$name'")
+    }
+}
+
+// test_cli_overrides_environment, and the environment where the command line says nothing.
+test "dictation options win over the environment, and options that are not given do not" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_CPU", "1")
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_VAD", "false")
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_INPUT_DEVICE", "9")
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_MAX_SILENCE_MS", "900")
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_CLIPBOARD", "1")
+        // Options without a command belong to `dictation`.
+        let .Dictation(args) = parse([
+            "--input-device", "Studio Mic", "--vad", "--min-speech-ms", "350", "--vad-mode", "1", "--format", "json"
+            "--output-file", "from-cli.json", "--no-clipboard", "-d", "--log-file", "-"
+        ])? else { fail std.NotFound {} }
+        let config = lad.core.resolve_config(overrides(args))?
+        assert config.input_device == .Some(.Name("Studio Mic"))
+        assert config.vad && config.min_speech_ms == 350 && config.vad_mode == 1
+        assert config.format == .Json && config.output_file == .Some("from-cli.json")
+        assert !config.clipboard && config.debug && config.log_file == "-"
+        assert config.cpu && config.max_silence_ms == 900
+    }
+}
+
+// test_build_bridge_controller_from_namespace_parses_numeric_input_device. Python's bridge does not
+// call resolve_config.
+test "the bridge takes its options and the saved backend, but not the settings of dictation" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_BACKEND", "bark")
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_VAD", "1")
+        lad.core.set_backend(.Tstt)?
+        let .Bridge(plain) = parse(["bridge"])? else { fail std.NotFound {} }
+        let config = bridge_config(plain)?
+        assert config.backend == .Tstt && !config.vad && !config.cpu && config.clipboard
+        assert config.max_silence_ms == 1200 && config.min_speech_ms == 300 && config.vad_mode == 2
+        assert config.input_device.is_none()
+        assert plain.host == "127.0.0.1" && plain.port == 8765
+        let .Bridge(set) = parse([
+            "bridge", "--backend", "cohere", "--input-device", "7", "--vad", "--max-silence-ms=10", "--no-clipboard", "--log-file", "x"
+        ])? else { fail std.NotFound {} }
+        let chosen = bridge_config(set)?
+        assert chosen.backend == .Cohere && chosen.vad && chosen.max_silence_ms == 10 && !chosen.clipboard
+        assert chosen.input_device == .Some(.Index(7))
+    }
+}
+
+priv fn run_backend(arguments: Vec<str>) -> str needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process
+} fails { Stop, Problem, std.sys.IoError, lad.core.InvalidValue, std.Malformed, std.NotFound } {
+    provide { std.sys.Stdio.Capture } {
+        let .Backend(args) = parse(arguments)? else { fail std.NotFound {} }
+        assert backend(args)? == 0
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+// test_backend_cli_toggle_and_get_json, test_backend_cli_sets_each_backend
+test "backend get, set and toggle print the selection and save it" {
+    provide {
+        std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Process.Test
+    } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        assert run_backend(["backend", "toggle", "--json"])? == "{\"backend\": \"parakeet\", \"state_path\": \"/state/local-ai-dictation/backend.json\"}\n"
+        assert run_backend(["backend", "get"])? == "parakeet\n"
+        assert run_backend(["backend", "set", "bark-pro"])? == "bark-pro\n"
+        assert lad.core.get_backend()? == .BarkPro
+    }
+}
+
+/// Answers `pgrep` with one process for the pattern of the Python bridge.
+layer Process.Listed: std.sys.Process {
+    fn run_status(command: std.sys.Command) -> std.sys.Output {
+        assert command.program == "pgrep" && command.args[0] == "-f" && command.args[1] == "--"
+        let found = command.args[2] == "-m local_ai_dictation.cli bridge .*--host 127.0.0.1 --port 40125"
+        std.sys.Output { status: .Code(if found { 0 } else { 1 }), stdout: if found { "4321\n9999\n" } else { "" }, stderr: "", timed_out: false, elapsed_ms: 0 }
+    }
+    fn self_path() -> str { "/opt/local-ai-dictation" }
+    fn pid() -> u32 { 9999 }
+    fn kill(pid: u64, sig: i32) {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+// test_find_bridge_pids_matches_backend_argument_before_endpoint
+test "a bridge of the Python app at the same address is found, and this process is not one" {
+    provide { Process.Listed, std.sys.Env.Empty } { assert bridge_pids("127.0.0.1", 40125) == [4321] }
+}
+
+// test_restart_bridge_uses_requested_custom_endpoint
+test "a restart uses the launcher script for the default address only" {
+    provide { Process.Listed, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        std.sys.Fs.make_dir_all("/home/me/.local/bin")?
+        let script = "/home/me/.local/bin/local-ai-dictation-bridge"
+        std.sys.write_text(script, "#!/bin/sh\n")?
+        let custom = bridge_command("127.0.0.1", 40125)?
+        assert custom.program == "/opt/local-ai-dictation"
+        assert custom.args == ["bridge", "--host", "127.0.0.1", "--port", "40125"]
+        assert bridge_command("127.0.0.1", 8765)?.program == script
+    }
+}
+
+// The schema of test_devices_command_emits_stable_json_schema, as json.dumps writes it.
+test "JSON lines are those of json.dumps" {
+    provide { std.sys.Stdio.Capture } {
+        print_json(lad.bridge.DeviceList.of([lad.mic.Device {
+            id: 2, name: "Built-in Mic é", default_sample_rate: 16000, max_input_channels: 2, host_api: "ALSA", is_default_candidate: true
+        }]))?
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"schema_version\": 1, \"devices\": [{\"id\": 2, \"name\": \"Built-in Mic \\u00e9\", \"default_sample_rate\": 16000, \"max_input_channels\": 2, \"host_api\": \"ALSA\", \"is_default_candidate\": true}]}\n"
+    }
+}
+
+/// `willow-session` with a home folder and no desktop, and what it prints.
+priv fn run_willow(home: str, arguments: Vec<str>, typed: str) -> Result<str, Problem> needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, lad.willow.Native
+} fails { Stop, std.sys.IoError, std.Malformed, std.NotFound } {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Stdio.Capture.feed_text(typed)
+        let .WillowSession(args) = parse(arguments)? else { fail std.NotFound {} }
+        let ended = try { willow_session(args)? } catch {
+            Problem { message } => return .Err(Problem { message: message.clone() })
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind }
+        }
+        assert ended == 0
+        .Ok(std.sys.Stdio.Capture.stdout_text()?)
+    }
+}
+
+// test_willow_session_import_cli_writes_private_minimal_file
+test "willow-session import stores the login and tells about it without the tokens" {
+    provide { std.sys.Host, lad.willow.Native } {
+        let temp = std.r#test.TempDir.with_prefix("lad-cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        std.sys.write_text("$home/official.json", "{\"access_token\": \"official-access\", \"refresh_token\": \"official-refresh\", \"expires_at\": 4000000000}")?
+        let stored = "$home/.local/state/local-ai-dictation/willow-session.json"
+        let told = "{\"ready\": true, \"session_path\": \"$stored\", \"source_path\": \"$stored\", \"expires_at\": 4000000000.0, \"refreshable\": true}\n"
+        assert run_willow(home, ["willow-session", "import", "~/official.json", "--json"], "")? is .Ok(text) && text == told
+        assert run_willow(home, ["willow-session", "status", "--json"], "")? is .Ok(text) && text == told
+    }
+}
+
+// test_willow_session_login_rejects_callback_from_another_host
+test "willow-session login refuses the address of another site and stores nothing" {
+    provide { std.sys.Host, lad.willow.Native } {
+        let temp = std.r#test.TempDir.with_prefix("lad-cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ended = run_willow(temp.path(), ["willow-session", "login"], "https://attacker.example/success-open-app?code=stolen-code\n")?
+        assert ended is .Err(e) && e.message.contains("success URL from willowvoice.com")
+        assert !std.sys.Fs.exists(temp.join(".local/state/local-ai-dictation/willow-session.json")?)?
+    }
+}
+
+/// Loads, unless it stands for an engine that cannot start its Python.
+layer Engine.Plain(broken: bool): lad.core.Engine {
+    fn load() fails { lad.core.AppError } {
+        if broken { fail lad.core.AppError { code: .ModelImportFailed, message: "Could not start the Python helper" } }
+    }
+    fn transcribe(samples: [i16], sample_rate: u32) -> lad.core.TranscriptionResult { lad.core.TranscriptionResult { text: "" } }
+}
+
+priv fn load_error(backend: lad.core.Backend, broken: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+    let missing = missing_python(backend, python_path())
+    provide { Engine.Plain(broken), Engine.WithPython(backend, move missing) } {
+        if (try lad.core.Engine.load()) is .Err(e) { e.message.clone() } else { "" }
+    }
+}
+
+test "a PyTorch backend without its Python fails to load and names the variable to set" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        for b in [lad.core.Backend.Whisper, lad.core.Backend.BarkPro] {
+            assert load_error(b, false).contains("/home/me/.local/share/local-ai-dictation/venv/bin/python does not exist. Set LOCAL_AI_DICTATION_PYTHON")
+        }
+        // It runs without Python where CUDA is not usable.
+        assert load_error(.Parakeet, false) == ""
+        assert load_error(.Parakeet, true).contains("LOCAL_AI_DICTATION_PYTHON")
+        assert load_error(.Cohere, false) == ""
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_PYTHON", "/venv/python")
+        std.sys.Fs.make_dir_all("/venv")?
+        std.sys.write_text("/venv/python", "")?
+        assert load_error(.Whisper, false) == ""
+    }
+}
