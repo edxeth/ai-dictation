@@ -7,12 +7,15 @@ The Python app in `src/` is being ported to [Blood](https://github.com/anomalyco
 - Backends that need PyTorch (Whisper, and the Kestrel backends Parakeet Ultra on CUDA, Parakeet Redux, Bark 3.0, Bark 3.0 Pro) stay available through a small Python helper process. The Blood app owns everything else.
 - The desktop window is rewritten in Blood UI. The Electrobun app is replaced.
 - The Blood code lives here, beside Python, on branch `blood-migration`.
+- Target platforms are Linux and macOS. Windows and WSL are out of scope: their fallbacks and the Windows packaging commands are not ported. Platform-specific code sits behind one small seam per package (capture, clipboard and paste, GPU selection), so the macOS side can be added and tested on a Mac. Nothing for macOS can be built or tested on the Linux development machine.
+- Latency of recording and transcribing is the top priority after correct behavior.
 
 ## Goals, in order
 
 1. Same observable behavior as v1.6.0 for every backend and integration.
-2. Low memory and fast start: one static binary, no interpreter in the hot path.
-3. Simple code. Plain data structures first; no layer without a second user.
+2. Lowest latency from key press to pasted text. Every stage has a measured budget (see the latency baseline), and no stage may add a process start, a poll or a copy that a measurement does not justify.
+3. Low memory and fast start: one binary, no interpreter in the hot path.
+4. Simple code. Plain data structures first; no layer without a second user.
 
 ## Layout
 
@@ -27,7 +30,7 @@ Package names are `lad.<name>` (for "local AI dictation"), so they never collide
 
 ## Layers
 
-**Libraries** know nothing about the app. Each has its own small `Error` type and returns plain data. They do not depend on each other or on `lad.core`.
+**Libraries** know nothing about the app. Each has its own small `Error` type and returns plain data. They do not depend on `lad.core`. A library may depend on a lower-level library when the alternative is a second copy of the same code (for example `lad.tstt` uses `lad.models` for downloads); no cycles.
 
 | Package | Folder | Ports from Python |
 | --- | --- | --- |
@@ -36,8 +39,8 @@ Package names are `lad.<name>` (for "local AI dictation"), so they never collide
 | `lad.tcpp` | `pkg/tcpp` | `gguf.py`, `cohere.py` (transcribe.cpp runtime) |
 | `lad.models`, `lad.tstt` | `pkg/models`, `pkg/tstt` | download, cache and readiness parts of `model.py`; `tstt.py` |
 | `lad.willow` | `pkg/willow` | `willow.py` |
-| `lad.pyhelper` | `pkg/pyhelper`, `src/local_ai_dictation/helper.py` | Kestrel part of `model.py`, `whisper.py` |
-| `lad.output`, `lad.recordings` | `pkg/output`, `pkg/recordings` | `output.py`, `bark_format.py`, paste helpers in `bridge.py`, `recordings.py` |
+| `lad.pyhelper` | `pkg/pyhelper`, `src/local_ai_dictation/helper.py` | Blood client for the helper. The Kestrel part of `model.py`, `bark_format.py` (the `model.bark` weight decoder) and `whisper.py` stay in Python behind it |
+| `lad.output`, `lad.recordings` | `pkg/output`, `pkg/recordings` | `output.py`, paste helpers in `bridge.py`, `recordings.py` |
 
 **App types**: `lad.core` (`pkg/core`) ports `types.py`, `errors.py`, `backend_state.py`, `config.py`, `gpu.py`. It depends on no other `lad` package.
 
