@@ -21,25 +21,24 @@ priv struct Script {
 priv struct Recording {
     env: Map<str, str>
     calls: Vec<str>
+    env_changes: u64
 }
 
 priv shareable service Recorder {
     fn calls() -> Vec<str>
+    /// How often a variable was set or removed.
+    fn env_changes() -> u64
 }
 
 priv layer Recorded(move script: Script): Native, Recorder {
-    let state: Shared<Mutex<Recording>> = Shared.new_mutex<Recording>(Recording { env: Map.new(), calls: [] })
+    let state: Shared<Mutex<Recording>> = Shared.new_mutex<Recording>(Recording { env: Map.new(), calls: [], env_changes: 0 })
     fn env(name: str) -> Option<str> {
         Shared.with_mutex(state) { mut r => r.env.get_cloned(name) }
     }
-    fn set_env(name: str, value: Option<str>) {
+    fn set_env(name: str, value: str) {
         Shared.with_mutex(state) { mut r =>
-            match value {
-                .Some(text) => r.env.insert(name.clone(), text.clone()),
-                .None => {
-                    let _ = r.env.remove(name)
-                },
-            }
+            r.env.insert(name.clone(), value.clone())
+            r.env_changes += 1
         }
     }
     fn silence_log() {}
@@ -72,6 +71,9 @@ priv layer Recorded(move script: Script): Native, Recorder {
     }
     fn calls() -> Vec<str> {
         Shared.with_mutex(state) { mut r => r.calls.clone() }
+    }
+    fn env_changes() -> u64 {
+        Shared.with_mutex(state) { mut r => r.env_changes }
     }
 }
 
@@ -108,7 +110,9 @@ priv fn install_drivers(files: Vec<str>) needs { std.sys.Fs } fails { std.sys.Io
     }
 }
 
+/// Starts the program and loads `model`.
 priv fn load_cached(model: Model, allow_nvidia: bool) -> Engine needs { Native, std.sys.Fs } fails { Error } {
+    choose_devices(allow_nvidia) catch { e => fail Error { kind: .Runtime, message: "$e" } }
     load<std.tasks.NoError>(model, allow_nvidia) { file => "/hf/$file" }?
 }
 
@@ -170,25 +174,30 @@ test "a Radeon driver without a usable device falls back to the CPU file" {
     }
 }
 
-// The bridge starts other programs; they must not inherit the restriction.
-test "a load restores the environment, also when it fails" {
+// C allows no change of the environment while other threads run, and a load happens while they do.
+test "a load changes no variable, also when it fails" {
     let broken = Script {
         devices: [radeon(), cpu()]
         refuse_model: .Some((RADEON.clone(), Error { kind: .Runtime, message: "bad GGUF header" }))
     }
     provide { std.sys.MemFs, Recorded(move broken) } {
         install_drivers([RADV_DRIVER_FILE])?
-        Native.set_env("VK_DRIVER_FILES", .Some("/user/choice.json"))
-        let refused = try { dictate(cohere_nano(), false)?.text } catch {
-            Error { kind, message } => {
-                assert kind == .Runtime
-                message
-            },
-        }
-        assert refused == "Could not load Cohere Transcribe 2 Nano on transcribe.cpp: bad GGUF header"
+        choose_devices(false)?
+        let before = Recorder.env_changes()
+        let refused = try { load<std.tasks.NoError>(cohere_nano(), false) { file => file.clone() }?.close() }
+        assert refused is .Err(e) && e.kind == .Runtime
+            && e.message == "Could not load Cohere Transcribe 2 Nano on transcribe.cpp: bad GGUF header"
         assert Recorder.calls()[0] == "devices [$RADV_ONLY]"
-        assert Native.env("VK_DRIVER_FILES") == .Some("/user/choice.json")
-        assert Native.env("TRANSCRIBE_BACKENDS") is .None
+        assert Recorder.env_changes() == before
+    }
+}
+
+// GPU rule (AGENTS.md): the library lists every GPU when nobody chose, which can wake the NVIDIA card.
+test "a load without a choice of devices is refused before the library lists any" {
+    provide { std.sys.MemFs, Recorded(Script { devices: [nvidia(), radeon(), cpu()] }) } {
+        let refused = try { load<std.tasks.NoError>(cohere_nano(), true) { file => file.clone() }?.close() }
+        assert refused is .Err(e) && e.message.contains("did not choose its devices")
+        assert Recorder.calls().is_empty()
     }
 }
 
@@ -236,6 +245,7 @@ test "a full NVIDIA card moves the model to the Radeon and marks every result" {
     }
     provide { std.sys.MemFs, Recorded(move full) } {
         install_drivers([RADV_DRIVER_FILE, NVIDIA_DRIVER_FILE])?
+        choose_devices(true)?
         let resolved: Vec<str> = []
         let engine = load<std.tasks.NoError>(cohere_2b(), true) { file =>
             resolved.push(file.clone())
@@ -298,6 +308,7 @@ priv struct DownloadFailed { code: u64 }
 
 test "a failure of the caller's resolve passes through" {
     provide { std.sys.MemFs, Recorded(Script { devices: [cpu()] }) } {
+        choose_devices(false)?
         let code = try {
             load<DownloadFailed>(cohere_nano(), false) { _ => fail DownloadFailed { code: 404 } }?.close()
             0
@@ -306,7 +317,6 @@ test "a failure of the caller's resolve passes through" {
             Error { .. } => 1,
         }
         assert code == 404
-        assert Native.env("TRANSCRIBE_BACKENDS") is .None
     }
 }
 

@@ -1,0 +1,42 @@
+// When a command chooses the devices of transcribe.cpp. Blood runs each test in a process of its own,
+// which starts with one thread.
+namespace lad.cli
+
+/// A computer with the Vulkan drivers of a Radeon and of an NVIDIA card whose kernel module is loaded.
+/// Only a process with one thread finds the drivers, so the choice shows when it was made.
+layer TwoCards: std.sys.Fs needs { std.sys.Fs } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        if path.starts_with("/usr/share/vulkan/icd.d/") { std.sys.Fs.list("/proc/self/task")?.len() == 1 } else { std.sys.Fs.exists(path)? }
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == "/proc/modules" { b"nvidia 1 0 - Live 0x0\n" } else { std.sys.Fs.read(path)? }
+    }
+    ..
+}
+
+// C allows no change of the environment while other threads run: one that reads it or starts a program
+// at that moment can crash.
+@target(os: "linux")
+test "the bridge chooses the devices of transcribe.cpp before the first thread starts" {
+    provide { std.sys.Host, std.os.Libc, lad.mic.Native, lad.tcpp.Live, lad.willow.Native, std.tasks.PoolTasks, TwoCards } {
+        let temp = std.r#test.TempDir.with_prefix("lad-cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        // The bridge gives up before it loads a model, because its port is taken.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let signals = watch_signals()?
+        defer std.sys.Signals.close(move signals) ?? ()
+        provide { std.sys.Env.Test } {
+            for name in ["HOME", "XDG_STATE_HOME", "TMPDIR"] { std.sys.Env.Test.set(name, temp.path()) }
+            std.sys.Env.Test.set("LOCAL_AI_DICTATION_E2E_MODE", "1")
+            let .Bridge(args) = parse(["bridge", "--backend", "cohere", "--port", "${std.sys.Net.local_port(listener)?}"])? else { fail std.NotFound {} }
+            let served: Option<u8> = try bridge(args, signals)
+            assert served.is_none()
+        }
+        // It did start threads after the choice.
+        assert std.sys.Fs.list("/proc/self/task")?.len() > 1
+        let printenv = std.sys.command("printenv")
+        printenv.args = ["TRANSCRIBE_BACKENDS", "VK_DRIVER_FILES"]
+        assert std.sys.Process.run(printenv)?.stdout == "vulkan\n/usr/share/vulkan/icd.d/radeon_icd.json:/usr/share/vulkan/icd.d/nvidia_icd.json\n"
+    }
+}

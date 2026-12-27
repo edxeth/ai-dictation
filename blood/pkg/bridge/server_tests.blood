@@ -164,6 +164,45 @@ test "the event stream sends the state now and after each change, and ends with 
     }
 }
 
+// bridge.py: run_bridge_server closes the server before it shuts the controller down. The toggle
+// command starts the next bridge and sends the key press again only when the connection is refused.
+test "a key press during the shutdown is refused at once" {
+    provide { Machine } {
+        Stage.setup { mut s => s.transcribe_held = true }
+        let port_of_bridge = std.sync.Channel.unbounded<u16>()
+        scope {
+            let stopping = fork { post((try port_of_bridge.recv()).ok() ?? 0, "/session/stop") }
+            let pressing = fork {
+                let transcribes = eventually() { Stage.look().holding == 1 }
+                let port = (try port_of_bridge.recv()).ok() ?? 0
+                // The shutdown stops the microphone first and then waits for the held inference.
+                let ends = eventually() { Stage.look().stopped }
+                let refused = try {
+                    let _ = request("127.0.0.1", port, "POST", "/session/toggle", SECOND)?
+                    false
+                } catch {
+                    TimedOut { .. } => false
+                    std.sys.IoError { kind, .. } => kind is .Other(code) && code == std.os.ECONNREFUSED
+                }
+                let still_ends = !Stage.look().exited
+                Stage.release()
+                transcribes && ends && still_ends && refused
+            }
+            let served = try with_bridge(.{ shutdown_wait_ns: PATIENCE_NS }) { port =>
+                assert record(port)
+                let _ = port_of_bridge.try_send(port)
+                assert eventually() { Stage.look().holding == 1 }
+                Stage.setup { mut s => s.stopped = false }
+                let _ = port_of_bridge.try_send(port)
+            }
+            let refused = std.tasks.Task.join_ok(move pressing)
+            let _ = std.tasks.Task.join_ok(move stopping)
+            assert served.is_ok() && refused
+        }
+        std.sync.Channel.release(move port_of_bridge)
+    }
+}
+
 test "the process ends although an inference hangs and a client waits for it" {
     provide { Machine } {
         Stage.setup { mut s => s.transcribe_held = true }

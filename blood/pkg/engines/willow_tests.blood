@@ -54,22 +54,48 @@ for kind in sessions:
         serve(peer, kind)
 "#
 
+/// A local stand-in for the sign-in service. It tells through a pipe that a refresh was asked for, and
+/// gives the new login when another pipe says so.
+const SIGN_IN: str = r#"
+import socket, sys
+folder = sys.argv[1]
+server = socket.create_server(("127.0.0.1", 0))
+print(server.getsockname()[1], flush=True)
+peer, _ = server.accept()
+peer.recv(65536)
+open(folder + "/asked", "w").close()
+open(folder + "/answer").close()
+login = b'{"access_token":"new","refresh_token":"r2","expires_at":4000000000}'
+peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(login), login))
+peer.close()
+"#
+
+/// Starts a stand-in; returns it and its port.
+priv fn start_python(script: str, arguments: [str]) -> (std.sys.IoChild, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("python3")
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, script)
+    for arg in arguments { std.sys.arg(mut command, arg) }
+    let server = std.sys.spawn_io(command, std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() })?
+    let port = std.bytes.Bytes.new()
+    errdefer server.abort()
+    let _ = server.read_stdout_some(mut port)?
+    (move server, std.text.from_utf8_lossy(port).trim())
+}
+
 /// Runs the stand-in for `sessions`; returns it and the options of a user who is signed in there.
 priv fn start_server(home: str, sessions: [str]) -> (std.sys.IoChild, Options)
     needs { std.sys.Process }
     fails { std.sys.IoError, std.Malformed }
 {
-    let command = std.sys.command("python3")
-    for arg in ["-c", SERVER, home.clone()] { std.sys.arg(mut command, arg) }
-    for kind in sessions { std.sys.arg(mut command, kind) }
-    let server = std.sys.spawn_io(command, std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() })?
-    let port = std.bytes.Bytes.new()
+    let arguments = [home.clone()].to_vec()
+    for kind in sessions { arguments.push(kind.clone()) }
+    let (server, port) = start_python(SERVER, arguments)?
     errdefer server.abort()
-    let _ = server.read_stdout_some(mut port)?
     let environment = std.sys.EnvMap.from([
         ("HOME", home.clone()),
         ("WILLOW_ACCESS_TOKEN", "test-token"),
-        ("WILLOW_TRANSCRIBE_URL", "ws://127.0.0.1:${std.text.from_utf8_lossy(port).trim()}/transcribe"),
+        ("WILLOW_TRANSCRIBE_URL", "ws://127.0.0.1:$port/transcribe"),
     ])?
     (move server, Options { backend: .Willow, helper: [], environment })
 }
@@ -162,6 +188,47 @@ test "Willow's failures keep their code, the reason for no text and whether a re
             // Nothing would connect the stream.
             assert ending([1, 2, 3]).starts_with("did not start:")
         }
+    }
+}
+
+// Requirement (willow.py, WillowStreamingSession.cancel): the end of a cancelled session takes 2 s at
+// most. The refresh of its login goes on, because an interrupted one loses the login, and the next
+// sessions use the new login.
+@timeout(ms: 60000)
+test "a login refresh holds up the end of a cancelled stream for a short time only" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, lad.tcpp.Live, lad.willow.Native } {
+        let tmp = std.test.TempDir.with_prefix("lad-engines")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let (server, options) = start_server(home, ["text", "text"])?
+        defer server.abort()
+        make_pipe("$home/asked")?
+        make_pipe("$home/answer")?
+        let (sign_in, port) = start_python(SIGN_IN, [home.clone()])?
+        defer sign_in.abort()
+        options.sign_in = .Some(lad.willow.AuthService { url: "http://127.0.0.1:$port" })
+        let state = "$home/.local/state/local-ai-dictation"
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.write_text("$state/willow-session.json", "{\"access_token\":\"old\",\"refresh_token\":\"r1\",\"expires_at\":1}")?
+        options.environment = options.environment.clone().unset("WILLOW_ACCESS_TOKEN")
+        let recording = Vec.filled<i16>(1000, 7)
+        provide { Selected(options) } {
+            lad.core.Engine.load()?
+            serve() { =>
+                let started = try lad.core.Engine.start_stream()
+                assert started.is_ok()
+                let _ = std.sys.Fs.read_text("$home/asked") ?? ""
+                let stopped_at = std.sys.Clock.now()
+                lad.core.Engine.cancel_stream()
+                lad.core.Engine.end_stream()
+                // The refresh itself gives up after 8 s.
+                assert std.sys.Clock.now() - stopped_at < 5_000_000_000
+                open_gate("$home/answer") ?? ()
+                assert ending(recording) == "heard 1000"
+                assert ending(recording) == "heard 1000"
+            }
+        }
+        assert std.sys.Fs.read_text("$state/willow-session.json")?.contains("\"r2\"")
     }
 }
 

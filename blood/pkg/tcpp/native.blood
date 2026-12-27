@@ -83,7 +83,6 @@ pub shareable extern service TranscribeSys {
     priv fn full_text(session: u64) -> u64 = "transcribe_full_text"
     priv fn getenv(@ptr name: [u8]) -> u64 = "getenv"
     priv fn setenv(@ptr name: [u8], @ptr value: [u8], overwrite: i32) -> i32 = "setenv"
-    priv fn unsetenv(@ptr name: [u8]) -> i32 = "unsetenv"
     priv fn strlen(text: u64) -> std.ffi.CSize = "strlen"
     priv fn memcpy(@ptr mut to: [u8], from_address: u64, len: std.ffi.CSize) -> u64 = "memcpy"
 }
@@ -104,7 +103,8 @@ pub struct Decode {
 /// The transcribe.cpp runtime. An app provides [[Live]]; handles are the library's pointers.
 pub shareable service Native {
     priv fn env(name: str) -> Option<str>
-    priv fn set_env(name: str, value: Option<str>)
+    /// Only while no other thread runs.
+    priv fn set_env(name: str, value: str)
     priv fn silence_log()
     /// Registers the backends on the first call in the process; later calls only list them.
     priv fn devices() -> Vec<Device> fails { Error }
@@ -124,11 +124,8 @@ pub layer Native.Live: Native needs { TranscribeSys } {
         let value = TranscribeSys.getenv(c_text(name))
         if value == 0 { .None } else { .Some(text_at(value)) }
     }
-    fn set_env(name: str, value: Option<str>) {
-        let _ = match value {
-            .Some(text) => TranscribeSys.setenv(c_text(name), c_text(text), 1),
-            .None => TranscribeSys.unsetenv(c_text(name)),
-        }
+    fn set_env(name: str, value: str) {
+        let _ = TranscribeSys.setenv(c_text(name), c_text(value), 1)
     }
     fn silence_log() {
         TranscribeSys.log_set(0, 0)

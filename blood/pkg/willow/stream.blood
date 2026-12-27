@@ -230,8 +230,10 @@ priv struct Wire {
 priv fn work(s: Stream) -> Transcript needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let login = match s.engine.login {
         .Token(login) => login.clone()
-        .File(path) => fresh_login(path, s.engine.auth)?
+        .File(path) => fresh_login(path, s.engine.auth, s.link)?
     }
+    // A session that was cancelled during a refresh has nothing to connect for.
+    if s.ended.is_set() { fail .Cancelled }
     connect(s, login)?
     let wire = Wire {
         link: s.link, out: msgpack.Writer.with_capacity(2 * PACKET_SAMPLES + 64),

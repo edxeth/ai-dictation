@@ -55,6 +55,7 @@ A package `lad.<name>` is in `pkg/<name>`.
 - **Command line.** `lad.cli.main` provides the C services, which cost nothing until used. Each command provides only the layers it needs, so `bridge-toggle` never opens a microphone.
 - **Engines.** `lad.engines.Selected(options)` provides `lad.core.Engine` for one backend and starts nothing before `load`. The app runs inside `lad.engines.serve`, which runs Willow's connection in a task beside it. A process serves one backend: transcribe.cpp lists the GPUs once per process. To switch, the bridge restarts.
 - **Choice of engine.** Python starts only for the PyTorch backends; for Parakeet Ultra only when the NVIDIA driver is loaded and `--cpu` is not set. If the helper then reports no CUDA, Ultra runs on `lad.tcpp`.
+- **Devices of transcribe.cpp.** The library reads them from environment variables, and C allows no change of the environment while other threads run. So each command that can load a model calls `lad.engines.choose_devices` before its first `provide` of an engine and its first `fork`, and `lad.tcpp.load` refuses to run without that. For the Cohere backends and Parakeet Ultra, child programs inherit `TRANSCRIBE_BACKENDS` and `VK_DRIVER_FILES`; none of them uses Vulkan or transcribe.cpp.
 - **Session.** `Controller.run` is one task that does all the work and blocks on events. Requests come from other tasks. `Microphone` and `Desktop` (clipboard, paste, status bar signal) are services, so tests replace them.
 - **Bridge.** The main task accepts connections and hands each to a worker task, so a long `stop` blocks nobody. It is a small server of our own, because the default server of Blood's `http` package runs handlers on one thread.
 - **Window.** It talks to the bridge over HTTP and `/events` only, so it works with the Python bridge too. One task follows `/events`, two send requests, one serves the tray. It is a program of its own, so that its drawing libraries do not slow every command.
@@ -65,8 +66,8 @@ A package `lad.<name>` is in `pkg/<name>`.
 - **Audio** is mono PCM16: `[i16]` and a `sample_rate: u32`, 16000 in the app. An engine that needs `f32` converts inside itself.
 - **Errors.** Each library has its own `Error`; `lad.engines` maps those of the engines to `lad.core.AppError` with Python's codes.
 - **Kept as in Python,** because other programs and users depend on them: backend ids, `backend.json`, the config file, the Willow login file and its lock, where and how recordings are stored, the Hugging Face cache layout, and the bridge's routes and JSON keys.
-- **NVIDIA card.** Never touch it unless the selected backend needs it: check `lad.core.nvidia_driver_loaded()` before any CUDA path, and let `lad.tcpp` choose the drivers before it lists devices.
-- **Native code** is C in the package that needs it. transcribe.cpp is linked statically and libcurl dynamically. PipeWire, PortAudio, D-Bus, Vulkan and FriBidi are opened when they are first needed.
+- **NVIDIA card.** Never touch it unless the selected backend needs it: check `lad.core.nvidia_driver_loaded()` before any CUDA path, and let `lad.engines.choose_devices` choose the drivers at start-up.
+- **Native code** is C in the package that needs it. transcribe.cpp is linked statically. libcurl, PipeWire, PortAudio, D-Bus, Vulkan and FriBidi are opened when they are first needed, so a command that does not use them does not load them.
 - **TLS.** Blood's own TLS is unaudited. Network code that carries account data uses the system's TLS library through libcurl.
 - **Platform code** sits behind one small seam per package (`macos.blood`, `*_macos.*`).
 

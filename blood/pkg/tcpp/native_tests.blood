@@ -26,9 +26,13 @@ test "the status codes mean what the linked library says" {
 
 priv fn refusal(path: str) -> Error needs { Native, std.sys.Fs } {
     try {
+        choose_devices(false)?
         load<std.tasks.NoError>(cohere_nano(), false) { _ => path.clone() }?.close()
         Error { kind: .Runtime, message: "loaded" }
-    } catch { error => error }
+    } catch {
+        std.sys.IoError { kind, .. } => Error { kind: .Runtime, message: "$kind" }
+        Error { kind, message } => Error { kind, message: message.clone() }
+    }
 }
 
 test "a path without a file fails as a missing model" {

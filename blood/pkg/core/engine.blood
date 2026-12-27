@@ -58,8 +58,9 @@ pub shareable service Engine {
     /// interrupted may run to its end. It returns at once, because the caller holds a lock.
     fn cancel_stream() {}
 
-    /// Waits until nothing of the stream runs any more, and frees it. Called once for each stream,
-    /// after `cancel_stream` when it did not finish.
+    /// Frees the stream after a wait of a few seconds at most for what still runs of it. The next
+    /// stream works in any case. Called once for each stream, after `cancel_stream` when it did not
+    /// finish.
     fn end_stream() {}
 
     /// How long it takes to send `samples` again. `.None` means that a new stream cannot replace a

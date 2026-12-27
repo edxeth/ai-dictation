@@ -21,6 +21,9 @@ priv fn model_cache(options: Options) -> Result<lad.models.Cache, lad.models.Err
     provide { std.sys.Env.Fixed(options.environment.clone()) } { try lad.models.Cache.from_env() }
 }
 
+/// The NVIDIA card is used only when its driver is loaded already and the user did not choose the CPU.
+priv fn allows_nvidia(cpu: bool) -> bool needs { std.sys.Fs } { !cpu && lad.core.nvidia_driver_loaded() }
+
 /// Chooses as `load_engine` in model.py does. PyTorch, and with it the NVIDIA card, is asked only
 /// when the driver is loaded already and the user did not choose the CPU.
 priv fn load_local(options: Options, models: Result<lad.models.Cache, lad.models.Error>) -> Local
@@ -31,12 +34,10 @@ priv fn load_local(options: Options, models: Result<lad.models.Cache, lad.models
         .Ok(found) => found.clone()
         .Err(e) => fail import_failed(e.message())
     }
-    let allow_nvidia = !options.cpu && lad.core.nvidia_driver_loaded()
+    let allow_nvidia = allows_nvidia(options.cpu)
     match options.backend {
         .Cohere => return load_cpp(lad.tcpp.cohere_2b(), allow_nvidia, options.debug, cache)?
         .CohereNano => return load_cpp(lad.tcpp.cohere_nano(), allow_nvidia, options.debug, cache)?
-        // Ultra never runs on the NVIDIA card there, and a process that lists the card's driver
-        // holds the card open until it ends.
         .Parakeet => if !allow_nvidia { return load_cpp(lad.tcpp.parakeet_ultra(), false, options.debug, cache)? }
         _ => {}
     }

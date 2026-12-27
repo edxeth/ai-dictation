@@ -1,6 +1,7 @@
 /// The speech engine of the selected backend, behind `lad.core.Engine`.
 ///
 /// ```blood
+/// lad.engines.choose_devices(backend, false)?
 /// let options = lad.engines.Options { backend, helper, environment: std.sys.Env.snapshot() }
 /// provide { lad.engines.Selected(options), lad.tcpp.Live, lad.willow.Native } {
 ///     lad.engines.serve() { => run_the_app() }
@@ -18,11 +19,15 @@ pub struct Options {
     pub helper: Vec<str>
     /// `std.sys.Env.snapshot()`, because tasks cannot read the environment itself.
     pub environment: std.sys.EnvMap
+    /// Willow's sign-in service. Only tests need another one.
+    pub sign_in: Option<lad.willow.AuthService> = .None
 }
 
 /// What Python's warm-up transcribes: half a second of silence.
 const WARM_UP_SAMPLES: u64 = 8000
 const MODEL_RATE: u32 = 16000
+/// How long `end_stream` waits for a cancelled stream: twice CANCEL_WAIT_S, as Python's `cancel`.
+const END_WAIT_S: i64 = 2
 
 /// The engine that Python's `load_engine` chooses for `options`. It serves one backend for the time
 /// of its `provide`, and starts nothing before `load`. Leaving the `provide` waits for a call that
@@ -42,9 +47,11 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
     let program: std.sync.Mutex<Option<std.sync.Shared<lad.tstt.Engine>>> = std.sync.Mutex.new(Option<std.sync.Shared<lad.tstt.Engine>>.None)
     let account: std.sync.Mutex<Option<lad.willow.Engine>> = std.sync.Mutex.new(Option<lad.willow.Engine>.None)
     let session: std.sync.Mutex<Option<std.sync.Shared<lad.willow.Stream>>> = std.sync.Mutex.new(Option<std.sync.Shared<lad.willow.Stream>>.None)
-    let queue: std.sync.Channel<std.sync.Shared<lad.willow.Stream>> = std.sync.Channel.new(1)
+    let queue: std.sync.Channel<std.sync.Shared<lad.willow.Stream>> = std.sync.Channel.unbounded<std.sync.Shared<lad.willow.Stream>>()
     /// Gets a permit when `work` is done with a stream.
     let done: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    /// Streams that `end_stream` gave up on. Each still gives its permit.
+    let late: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let serving: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     /// Whether Whisper's stream was cancelled.
     let cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -59,6 +66,7 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
                 let opened = provide { std.sys.Env.Fixed(options.environment.clone()) } {
                     lad.willow.Engine.open() catch { e => fail willow_error(e) }
                 }
+                if options.sign_in is .Some(service) { opened.auth = service.clone() }
                 account.with { mut slot => slot = .Some(opened.clone()) }
             }
             .Tstt => {
@@ -108,7 +116,7 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
                 if move queue.try_send(stream.share()) is .Err(refused) {
                     release_refused(move refused)
                     release_stream(move stream)
-                    fail willow_failed("The last Willow stream has not ended")
+                    fail willow_failed("Willow streams only inside lad.engines.serve")
                 }
                 if move session.with({ mut slot => std.mem.replace(mut slot, .Some(move stream)) }) is .Some(old) { release_stream(move old) }
                 true
@@ -175,7 +183,10 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
     fn end_stream() {
         if move session.with({ mut slot => std.mem.replace(mut slot, .None) }) is .Some(old) {
             old.with { s => s.cancel() }
-            done.acquire(1)
+            // A login refresh goes on: interrupted, it would lose the login. The next stream runs after it.
+            let runs = late.load(.SeqCst) + 1
+            let ended = done.acquire_timeout(runs, std.time.seconds(END_WAIT_S))
+            late.store(if ended { 0 } else { runs }, .SeqCst)
             release_stream(move old)
         }
         if options.backend == .Whisper { local.with { mut slot => drop_audio(mut slot) } }
@@ -208,6 +219,19 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
         let .Some(stream) = current_stream(session) else { return }
         stream.with { s => s.cancel() }
         release_stream(move stream)
+    }
+}
+
+/// Decides which GPUs this process may open for `backend`. Call it at start-up, before any layer or
+/// task that can start a thread: see `lad.tcpp.choose_devices`. A backend that never runs on
+/// transcribe.cpp changes nothing.
+pub fn choose_devices(backend: lad.core.Backend, cpu: bool) needs { std.sys.Fs, lad.tcpp.Native } fails { std.sys.IoError } {
+    match backend {
+        .Cohere | .CohereNano => lad.tcpp.choose_devices(allows_nvidia(cpu))?
+        // Ultra never runs on the NVIDIA card there, and a process that lists the card's driver
+        // holds the card open until it ends.
+        .Parakeet => lad.tcpp.choose_devices(false)?
+        _ => {}
     }
 }
 

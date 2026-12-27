@@ -173,9 +173,11 @@ test "a refresh changes only the login in its file, and makes file and lock priv
         let auth = service_at(service)?
         let path = dir.join("supabase-session.json")?
         put_file(path, nested(LEGACY.replace("4000000000", "1")))?
+        let .Some(link) = Native.link_new() else { fail std.NotFound {} }
+        defer Native.link_free(link)
         scope {
             let tokens = fork { serve_http(service, [token_answer(1)]) }
-            let fresh = try fresh_login(path, auth)
+            let fresh = try fresh_login(path, auth, link)
             let _ = std.tasks.Task.join_ok(move tokens)
             assert fresh == .Ok(login_of("access-1", "refresh-1", FAR_FUTURE))
         }
@@ -203,17 +205,19 @@ test "processes that share a login refresh it once, and later with the token sav
         let auth = service_at(service)?
         let path = dir.join("willow-session.json")?
         put_file(path, std.json.encode(login_of("access-0", "refresh-0", 1.0)))?
+        let .Some(link) = Native.link_new() else { fail std.NotFound {} }
+        defer Native.link_free(link)
         scope {
             let tokens = fork { serve_http(service, [token_answer(1), token_answer(2)]) }
-            let a = fork { try fresh_login(path, auth) }
-            let b = fork { try fresh_login(path, auth) }
-            let c = try fresh_login(path, auth)
+            let a = fork { try fresh_login(path, auth, link) }
+            let b = fork { try fresh_login(path, auth, link) }
+            let c = try fresh_login(path, auth, link)
             let expected: Result<Login, Error> = .Ok(login_of("access-1", "refresh-1", FAR_FUTURE))
             let a_login = std.tasks.Task.join_ok(move a)
             let b_login = std.tasks.Task.join_ok(move b)
             // That one ends as well.
             let saved = try put_file(path, std.json.encode(login_of("access-1", "refresh-1", 1.0)))
-            let later = try fresh_login(path, auth)
+            let later = try fresh_login(path, auth, link)
             let requests = std.tasks.Task.join_ok(move tokens)
             assert a_login == expected && b_login == expected && c == expected
             assert saved.is_ok()
@@ -278,6 +282,35 @@ test "a sign-in during a refresh is kept, and a cancel during a refresh does not
                 assert read_login(path)? == expected
             }
         }
+    }
+}
+
+// willow.py: cancel returns after 2 s at most, also when the session waits for its login.
+test "a cancel ends the wait for a login that another process holds" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("willow-session.json")?
+        // It ended and cannot be refreshed, so nothing here asks the sign-in service.
+        put_file(path, r#"{"access_token":"a","expires_at":1}"#)?
+        // A second descriptor of this process has to wait for it as another process does.
+        let lock = lock_login(path)?
+        errdefer std.sys.Fs.close_quiet(move lock)
+        let stream = Engine { login: .File(path.clone()), endpoint: "ws://127.0.0.1:1/" }.stream()?
+        let ended = std.sync.WaitFlag.new()
+        scope {
+            let running = fork {
+                stream.run()
+                ended.notify_all()
+            }
+            let waited = !ended.wait_timeout(NS_PER_S / 5)
+            stream.cancel()
+            let in_time = ended.wait_timeout(2 * NS_PER_S)
+            std.sys.Fs.close_quiet(move lock)
+            std.tasks.Task.join_ok(move running)
+            assert waited && in_time
+        }
+        Stream.release(move stream)
     }
 }
 

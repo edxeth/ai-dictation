@@ -26,7 +26,7 @@ pub fn run(signals: std.sys.SignalWatcher, host: str, port: u16, move options: l
 } fails { std.sys.IoError } {
     let backend = options.backend
     let server = listen(host, port)?
-    defer close(move server)
+    errdefer close(move server)
     if std.sys.Signals.poll_fd(signals) is .Some(fd) {
         std.sys.Poll.register_fd(mut server.poller, fd, std.sys.Token { raw: STOP }, std.sys.Interest.of(.Readable))?
     }
@@ -34,7 +34,7 @@ pub fn run(signals: std.sys.SignalWatcher, host: str, port: u16, move options: l
     defer lad.session.Controller.release(move c)
     // A closed standard output does not stop the dictation.
     std.sys.Stdio.write_out("AI Dictation bridge listening on http://$host:$port (${backend.id()})\n") ?? ()
-    serve(mut server, c)
+    serve(move server, c)
 }
 
 priv fn listen(host: str, port: u16) -> Server needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
@@ -65,7 +65,7 @@ priv fn address_of(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.D
 
 /// Runs the controller and answers requests until the poller reports `STOP`, then ends the process.
 /// Only a test's `Process` layer lets it return.
-priv fn serve(mut s: Server, c: lad.session.Controller) needs {
+priv fn serve(move s: Server, c: lad.session.Controller) needs {
     lad.core.Engine, lad.session.Microphone, lad.session.Desktop, Computer, std.sys.Clock, std.sys.Fs, std.sys.Net,
     std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks
 } {
@@ -87,6 +87,9 @@ priv fn serve(mut s: Server, c: lad.session.Controller) needs {
                 workers.push_linear(fork { work(accepted, free, c) })
             }
         }
+        // First, as in Python: a key press from now on is refused at once, so its client starts the
+        // next bridge and sends it there. The shutdown can take seconds.
+        close(move s)
         c.shutdown()
         // Without waiting for the tasks: an inference or a disk that hangs would hold them up.
         std.sys.Process.exit(0)

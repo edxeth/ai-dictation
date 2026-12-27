@@ -92,9 +92,9 @@ priv fn cache_checkpoints(home: str) needs { std.sys.Fs } fails { std.sys.IoErro
 priv fn outcome(options: Options, nvidia_loaded: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, lad.tcpp.Native } {
     // Not through `Selected`: its Willow thread cannot use a layer that wraps the file system.
     let loaded = if nvidia_loaded {
-        provide { NvidiaLoaded } { try load_local(options, model_cache(options)) }
+        provide { NvidiaLoaded } { start_and_load(options) }
     } else {
-        provide { NvidiaAbsent } { try load_local(options, model_cache(options)) }
+        provide { NvidiaAbsent } { start_and_load(options) }
     }
     match move loaded {
         .Ok(local) => {
@@ -107,6 +107,11 @@ priv fn outcome(options: Options, nvidia_loaded: bool) -> str needs { std.sys.Fs
         }
         .Err(e) => "$e"
     }
+}
+
+priv fn start_and_load(options: Options) -> Result<Local, lad.core.AppError> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, lad.tcpp.Native } {
+    choose_devices(options.backend, options.cpu) catch { e => return .Err(import_failed("$e")) }
+    try load_local(options, model_cache(options))
 }
 
 priv fn shown(answer: Result<lad.core.TranscriptionResult, lad.core.AppError>) -> str {
@@ -147,6 +152,36 @@ test "each backend loads the engine that the Python app chooses" {
             assert outcome(options_in(home, backend, "no-cuda")?, false) == without_cuda
             assert outcome(Options { cpu: true, ..options_in(home, backend, "cuda")? }, true) == without_cuda
         }
+    }
+}
+
+/// What transcribe.cpp and the programs that the app starts find in the environment.
+priv fn chosen(backend: lad.core.Backend, cpu: bool) -> str needs { std.sys.Fs, std.sys.Process, lad.tcpp.Native } fails { std.sys.IoError } {
+    choose_devices(backend, cpu)?
+    let show = std.sys.command("sh")
+    show.args = ["-c", r#"printf %s "$TRANSCRIBE_BACKENDS $VK_DRIVER_FILES""#]
+    std.sys.Process.run_status(show)?.stdout
+}
+
+// GPU rule (AGENTS.md; cohere.py and model.load_engine): only the Cohere models may see the NVIDIA card,
+// when its driver is loaded and the user did not choose the CPU.
+test "the NVIDIA driver is offered to transcribe.cpp only for a backend that uses it" {
+    provide { std.sys.SystemProcess, lad.tcpp.Live, std.sys.MemFs } {
+        let radeon = "/usr/share/vulkan/icd.d/radeon_icd.json"
+        let nvidia = "/usr/share/vulkan/icd.d/nvidia_icd.json"
+        std.sys.Fs.make_dir_all("/usr/share/vulkan/icd.d")?
+        std.sys.Fs.make_dir_all("/proc")?
+        for file in [radeon.clone(), nvidia.clone()] { std.sys.write_text(file, "{}")? }
+        std.sys.write_text("/proc/modules", "nvidia 1 0 - Live 0x0\n")?
+        for backend in [lad.core.Backend.Whisper, .ParakeetRedux, .Bark, .BarkPro, .Tstt, .Willow] {
+            assert chosen(backend, false)? == " "
+        }
+        assert chosen(.Parakeet, false)? == "vulkan $radeon"
+        assert chosen(.Cohere, false)? == "vulkan $radeon:$nvidia"
+        assert chosen(.Cohere, true)? == "vulkan $radeon"
+        assert chosen(.CohereNano, false)? == "vulkan $radeon:$nvidia"
+        std.sys.write_text("/proc/modules", "amdgpu 1 0 - Live 0x0\n")?
+        assert chosen(.CohereNano, false)? == "vulkan $radeon"
     }
 }
 

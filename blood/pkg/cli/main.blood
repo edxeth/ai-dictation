@@ -54,6 +54,9 @@ priv fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails
     std.sys.Signals.open([.Int, .Term])?
 }
 
+// `dictation`, `benchmark` and `bridge` choose the devices before the first `provide` and `fork`: that changes
+// the environment, which is safe only while this is the only thread.
+
 priv fn dictation(args: DictationArgs, signals: std.sys.SignalWatcher) -> u8 needs {
     std.sys.Host, std.tasks.Tasks, std.os.Libc, lad.mic.Native, lad.tcpp.Native, lad.willow.Native
 } fails {
@@ -61,6 +64,7 @@ priv fn dictation(args: DictationArgs, signals: std.sys.SignalWatcher) -> u8 nee
 } {
     let config = lad.core.resolve_config(overrides(args))?
     if config.list_devices { return lad.dictation.list_devices(config) }
+    lad.engines.choose_devices(config.backend, config.cpu)?
     let python = python_path()
     let missing = missing_python(config.backend, python)
     let ended = provide {
@@ -139,6 +143,7 @@ priv fn benchmark(args: BenchmarkArgs) -> u8 needs {
     std.sys.Host, std.tasks.Tasks, std.os.Libc, lad.bench.Native, lad.tcpp.Native, lad.willow.Native
 } fails { std.sys.IoError } {
     let backend = if args.backend is .Some(id) { id.backend } else { lad.core.Backend.Parakeet }
+    lad.engines.choose_devices(backend, args.cpu)?
     let python = python_path()
     let missing = missing_python(backend, python)
     let options = lad.bench.Options {
@@ -168,6 +173,7 @@ priv fn bridge(args: BridgeArgs, signals: std.sys.SignalWatcher) -> u8 needs {
     // A dictation goes on without the reader of the output. The microphone's own thread writes there too.
     std.sys.Process.ignore_sigpipe()
     let config = bridge_config(args)?
+    lad.engines.choose_devices(config.backend, config.cpu)?
     let options = lad.session.Options.from_env(config) catch {
         std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind }
         lad.core.InvalidValue { what, value } => fail lad.core.InvalidValue { what: what.clone(), value: value.clone() }

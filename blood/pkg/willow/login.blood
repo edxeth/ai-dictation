@@ -8,6 +8,9 @@ priv const POST_TIMEOUT_MS: i64 = 8000
 
 priv const MAX_ANSWER_BYTES: u64 = 256 * 1024
 
+/// How often a session looks whether another process has given the lock back.
+priv const LOCK_RECHECK_NS: i64 = 50_000_000
+
 /// A login this close to its end is refreshed first.
 priv const REFRESH_BEFORE_S: f64 = 60.0
 
@@ -185,12 +188,13 @@ priv fn require_refresh_token(login: Login) fails { Error } {
     }
 }
 
-/// Holds the lock on the login file until the descriptor is closed.
+/// Holds the lock on the login file until the descriptor is closed. With `link`, a cancel of that
+/// link ends the wait for the lock.
 ///
 /// Several processes can share the file: the bridge, a CLI run, the Python app. Willow replaces the
 /// refresh token at every use and revokes the whole login when one is used twice, so every write
 /// (sign-in, import, copy, refresh) holds this lock, which is the one the Python app takes.
-priv fn lock_login(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+priv fn lock_login(path: str, link: Option<Link> = .None) -> std.os.Fd needs { std.sys.Fs, Native } fails { Error } {
     let dir = std.path.parent(path) ?? "."
     let name = std.path.file_name(path) ?? path.clone()
     let lock_path = std.path.join(dir, ".$name.lock")
@@ -198,10 +202,24 @@ priv fn lock_login(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } 
         make_private_dir(dir)?
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600)?
         errdefer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.lock(fd, .Exclusive)?
+        if link is .Some(l) { lock_unless_cancelled(fd, l)? } else { std.sys.Fs.lock(fd, .Exclusive)? }
         fd
-    } catch { std.sys.IoError { kind, .. } => fail .LoginFailed("Could not lock the Willow session with $lock_path: $kind") }
+    } catch {
+        std.sys.IoError { kind, .. } => fail .LoginFailed("Could not lock the Willow session with $lock_path: $kind")
+        LockCancelled { .. } => fail .Cancelled
+    }
     taken
+}
+
+@derive(Copy)
+priv struct LockCancelled {}
+
+/// Asks again and again, because a wait inside the system's lock call would not notice the cancel.
+priv fn lock_unless_cancelled(fd: std.os.Fd, link: Link) needs { std.sys.Fs, Native } fails { std.sys.IoError, LockCancelled } {
+    while (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(e) {
+        if !(e.kind is .WouldBlock) { fail e.clone() }
+        if Native.link_wait(link, 0, LOCK_RECHECK_NS) == CANCELLED { fail LockCancelled {} }
+    }
 }
 
 priv fn make_private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -237,12 +255,13 @@ priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { Error }
     } catch { std.sys.IoError { kind, .. } => fail .LoginFailed("Could not save the Willow session at $path: $kind") }
 }
 
-/// The login in `path`, refreshed first when it is about to end.
-priv fn fresh_login(path: str, auth: AuthService) -> Login
+/// The login in `path`, refreshed first when it is about to end. A cancel of `link` ends the wait for
+/// another process that uses the login, but not a refresh.
+priv fn fresh_login(path: str, auth: AuthService, link: Link) -> Login
     needs { std.sys.Fs, std.sys.Clock, Native } fails { Error } {
     let login = read_login(path)?
     if !needs_refresh(login) { return login }
-    let lock = lock_login(path)?
+    let lock = lock_login(path, .Some(link))?
     defer std.sys.Fs.close_quiet(move lock)
     // Another process can have refreshed it, or the user signed in again, before the lock.
     let document = read_json(path)?
