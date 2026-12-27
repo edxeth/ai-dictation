@@ -1,0 +1,33 @@
+namespace lad.recordings
+
+/// Converts mono PCM16 to another rate as it arrives, sample for sample like Python's
+/// `audioop.ratecv`: linear interpolation that carries its position from one call to the next.
+@derive(Copy)
+struct Resampler {
+    priv input_rate: i64
+    priv output_rate: i64
+    /// Where the next output sample lies between `previous` and `current`, in `output_rate`ths.
+    priv position: i64
+    priv previous: i64 = 0
+    priv current: i64 = 0
+}
+
+priv fn new_resampler(input_rate: u32, output_rate: u32) -> Resampler {
+    let output = output_rate.to_i64()
+    Resampler { input_rate: input_rate.to_i64(), output_rate: output, position: -output }
+}
+
+/// Appends the converted `samples` to `out`.
+priv fn resample(mut r: Resampler, samples: [i16], mut out: Vec<i16>) {
+    for sample in samples {
+        r.previous = r.current
+        // audioop interpolates in 32 bits and keeps the top 16.
+        r.current = sample.to_i64() << 16
+        r.position += r.output_rate
+        while r.position >= 0 {
+            let weighted = r.previous * r.position + r.current * (r.output_rate - r.position)
+            out.push((weighted / r.output_rate >> 16).to_i16())
+            r.position -= r.input_rate
+        }
+    }
+}

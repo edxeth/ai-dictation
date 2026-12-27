@@ -1,0 +1,44 @@
+namespace lad.recordings
+
+/// What Python's `wave` module writes for the samples 1, -2, 32767, -32768 at 16 kHz.
+const PYTHON_WAV: [u8; 52] = b"RIFF,\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80>\x00\x00\x00}\x00\x00\x02\x00\x10\x00data\x08\x00\x00\x00\x01\x00\xfe\xff\xff\x7f\x00\x80"
+
+test "a header is byte for byte that of Python's wave module" {
+    let header = std.bytes.Bytes.new()
+    put_header(mut header, 8)
+    assert header.view_of().eq(PYTHON_WAV[..44])
+}
+
+test "a WAV of Python's wave module is read" {
+    let audio = parse(PYTHON_WAV)?
+    assert audio.samples == [1, -2, 32767, -32768]
+    assert audio.sample_rate == 16000
+}
+
+test "a file that lost its end gives the audio that it holds" {
+    assert parse(PYTHON_WAV[..49])?.samples == [1, -2]
+}
+
+test "chunks before the audio are skipped, with the padding of an odd one" {
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(PYTHON_WAV[..12])
+    file.push_bytes(b"LIST\x03\x00\x00\x00abc\x00")
+    file.push_bytes(PYTHON_WAV[12..])
+    assert parse(file)?.samples == [1, -2, 32767, -32768]
+}
+
+test "what is not mono PCM16 is refused with the reason" {
+    let stereo = std.bytes.Bytes.new()
+    stereo.push_bytes(PYTHON_WAV)
+    stereo.put_u16_le(22, 2)
+    assert refusal(stereo) == "not mono PCM16: format 1, 2 channels, 16 bits, 16000 Hz"
+    assert refusal(b"not a sound file") == "no RIFF/WAVE header"
+    assert refusal(PYTHON_WAV[..36]) == "no data chunk"
+}
+
+priv fn refusal(file: [u8]) -> str {
+    match try parse(file) {
+        .Ok(_) => "",
+        .Err(refused) => refused.reason.clone(),
+    }
+}

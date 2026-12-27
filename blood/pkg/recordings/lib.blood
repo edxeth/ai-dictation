@@ -1,0 +1,283 @@
+namespace lad.recordings
+
+/// The newest recordings stay, this many in each group.
+const KEPT_RECORDINGS: u64 = 20
+const SAMPLE_RATE: u32 = 16000
+/// Audio that may wait in memory for a slow disk: 60 s at 32 kB per second.
+const MAX_UNSAVED_BYTES: u64 = 1_920_000
+const FULL_SCALE: f64 = 32768.0
+/// How long `close` waits for the disk.
+const CLOSE_WAIT_NS: u64 = 2_000_000_000
+const PRIVATE_DIR: u32 = 448 // 0o700
+const PRIVATE_FILE: u32 = 384 // 0o600
+
+/// Where a finished recording is kept. A group of its own keeps successes, and noise that a
+/// backend answers with no text, from pushing out the recording of a real failure.
+@derive(Copy, Eq)
+pub enum Group {
+    Unresolved
+    Blank
+    Delivered
+}
+
+priv fn folder(group: Group) -> str {
+    match group {
+        .Unresolved => "",
+        .Blank => "blank",
+        .Delivered => "delivered",
+    }
+}
+
+/// The user's folder for recordings, which may vanish at a reboot.
+///
+/// Other users can write to the temporary directory too, so the folder has the user ID in its
+/// name, and saving fails when another user owns it. `local-ai-dictation-toggle.sh` names the same
+/// folder.
+pub fn directory() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let configured = std.sys.Env.var("TMPDIR") ?? ""
+    let base = if configured.is_empty() { "/tmp" } else { configured }
+    std.path.join(base, "local-ai-dictation-${user_id()?}")
+}
+
+/// The real user ID, from `Uid: <real> <effective> <saved> <file system>`; std has no `getuid`.
+priv fn user_id() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for line in std.sys.Fs.read_text("/proc/self/status")?.lines() {
+        if line.starts_with("Uid:") {
+            let ids = line[4..].trim().split("\t")
+            return std.num.parse_u64(ids[0]) catch { _ => fail std.Malformed { at: 0 } }
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+/// What the capturing, the closing and the saving thread share. Never locked during disk access.
+struct State {
+    /// PCM16 little-endian bytes that the disk does not have yet.
+    priv unsaved: std.bytes.Bytes
+    /// Set by the first audio, whose rate counts for the whole recording.
+    priv resampler: Option<Resampler>
+    priv resampled: Vec<i16>
+    priv closed: bool
+    priv group: Option<Group>
+    priv save_error: Option<str>
+    priv path: Option<str>
+    priv samples: u64
+    priv square_sum: u64
+    priv peak: u64
+}
+
+struct Signals {
+    /// A permit for each change that the saving thread must look at.
+    priv changed: std.sync.Semaphore
+    /// Set when the saving thread is done with the file.
+    priv settled: std.sync.WaitFlag
+}
+
+linear struct Link {
+    priv directory: str
+    priv state: std.sync.Shared<Mutex<State>>
+    priv signals: std.sync.Shared<Signals>
+    priv reports: std.sync.Sink<str>
+}
+
+priv fn share_link(link: Link) -> Link {
+    Link {
+        directory: link.directory.clone(),
+        state: link.state.share(),
+        signals: link.signals.share(),
+        reports: link.reports.share(),
+    }
+}
+
+priv fn release_link(move link: Link) {
+    let Link { directory: _, state, signals, reports } = move link
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release(move signals)
+    std.sync.Sink.release(move reports)
+}
+
+/// The audio of one session, written to a private WAV while it is captured.
+///
+/// The file is 16 kHz mono PCM16, which every backend reads. Each write also updates the WAV
+/// header, so the file stays readable when the process dies. Until `close` names another group,
+/// the file counts as unresolved.
+///
+/// Only a thread of its own touches the disk, so `Writer.write` never blocks on it and `close`
+/// waits a bounded time. A failed or too slow disk is reported once and ends the saving, never the
+/// capture.
+pub linear struct Recording {
+    priv link: Link
+    priv saver: std.sys.Thread<()>
+}
+
+/// The capturing thread's end of a `Recording`.
+pub linear struct Writer {
+    priv link: Link
+}
+
+/// Starts a recording in `directory`. Messages for the log go to `reports`. No file appears before
+/// the first audio.
+pub fn Recording.start(directory: str, reports: std.sync.Sink<str>) -> Recording needs {
+    std.sys.Threads, std.sys.Fs, std.sys.Clock
+} fails { std.sys.IoError } {
+    let state = State {
+        unsaved: std.bytes.Bytes.new(),
+        resampler: .None,
+        resampled: [],
+        closed: false,
+        group: .Some(.Unresolved),
+        save_error: .None,
+        path: .None,
+        samples: 0,
+        square_sum: 0,
+        peak: 0,
+    }
+    let signals = Signals {
+        changed: std.sync.Semaphore.new(0),
+        settled: std.sync.WaitFlag.new(),
+    }
+    let link = Link {
+        directory: directory.clone(),
+        state: std.sync.Shared.new_mutex(move state),
+        signals: std.sync.Shared.new(move signals),
+        reports: reports.share(),
+    }
+    match move std.sys.Thread.spawn(share_link(link), { move shared => save(move shared) }) {
+        .Ok(saver) => Recording { link: move link, saver: move saver },
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            release_link(move arg)
+            release_link(move link)
+            fail error
+        },
+    }
+}
+
+/// A writer for the thread that captures. Release it when the capture ends.
+pub fn Recording.writer(r: Recording) -> Writer {
+    Writer { link: share_link(r.link) }
+}
+
+pub fn Writer.release(move w: Writer) {
+    let Writer { link } = move w
+    release_link(move link)
+}
+
+/// Adds captured mono audio. Does nothing after `Recording.close`.
+pub fn Writer.write(w: Writer, samples: [i16], sample_rate: u32) {
+    let lost = w.link.state.with_mutex { mut state => take_audio(mut state, samples, sample_rate) }
+    w.link.signals.with { signals => signals.changed.release(1) }
+    if lost { report_lost_saving(w.link) }
+}
+
+/// Measures and queues `samples`; true when they made the disk too slow.
+priv fn take_audio(mut state: State, samples: [i16], sample_rate: u32) -> bool {
+    if state.closed { return false }
+    let resampler = state.resampler ?? new_resampler(sample_rate, SAMPLE_RATE)
+    state.resampled.clear()
+    resample(mut resampler, samples, mut state.resampled)
+    state.resampler = .Some(resampler)
+    let count = state.resampled.len()
+    if count == 0 { return false }
+
+    let squares: u64 = 0
+    for sample in state.resampled {
+        let level = std.num.max(sample.to_i64(), -sample.to_i64()).to_u64()
+        squares += level * level
+        state.peak = std.num.max(state.peak, level)
+    }
+    // The log shows what Python's audioop.rms gives: the level of each write as a whole number.
+    let rms = (squares.to_f64() / count.to_f64()).sqrt().to_u64()
+    state.square_sum += rms * rms * count
+    state.samples += count
+
+    if state.save_error.is_some() { return false }
+    if state.unsaved.len() + count * 2 > MAX_UNSAVED_BYTES {
+        state.save_error = .Some("the disk is too slow")
+        return true
+    }
+    for sample in state.resampled { state.unsaved.push_u16_le(sample.to_u16()) }
+    false
+}
+
+/// Finishes the file and files it in `group`; `.None` deletes it.
+///
+/// Only the first call counts; it returns true. When the disk does not finish in time, the saving
+/// thread completes the work later.
+pub fn Recording.close(r: Recording, group: Option<Group>) -> bool {
+    let first = r.link.state.with_mutex { mut state =>
+        let first = !state.closed
+        if first {
+            state.closed = true
+            state.group = group
+        }
+        first
+    }
+    if !first { return false }
+    let settled = r.link.signals.with { signals =>
+        signals.changed.release(1)
+        signals.settled.wait_timeout(CLOSE_WAIT_NS)
+    }
+    if !settled { r.link.state.with_mutex { mut state => lose(mut state, "the disk did not finish in time") } }
+    true
+}
+
+/// Keeps the first reason why audio is missing from the file.
+priv fn lose(mut state: State, reason: str) {
+    if state.save_error.is_none() { state.save_error = .Some(reason.clone()) }
+}
+
+/// After `close`: all the captured audio is in the file.
+pub fn Recording.saved(r: Recording) -> bool {
+    r.link.state.with_mutex { mut state => state.save_error.is_none() }
+}
+
+/// After `close`, tells the user where the audio is; `.None` when there was none, or when `close`
+/// deleted it.
+pub fn Recording.notice(r: Recording) -> Option<str> {
+    let settled = r.settled()
+    r.link.state.with_mutex { mut state =>
+        if state.samples == 0 {
+            Option<str>.None
+        } else if !settled {
+            .Some("Recording may be incomplete (${state.save_error ?? ""}); look in ${r.link.directory}")
+        } else if state.path is .Some(path) {
+            if state.save_error is .Some(reason) {
+                .Some("Recording partly kept: $path ($reason)")
+            } else {
+                .Some("Recording kept: $path")
+            }
+        } else if state.save_error is .Some(reason) {
+            .Some("Recording not saved: $reason")
+        } else {
+            .None
+        }
+    }
+}
+
+/// Length and level of the captured audio, for the log.
+pub fn Recording.describe(r: Recording) -> str {
+    r.link.state.with_mutex { mut state =>
+        let mean = state.square_sum.to_f64() / std.num.max(state.samples, 1).to_f64()
+        let seconds = std.text.fmt_f64_fixed(state.samples.to_f64() / SAMPLE_RATE.to_f64(), 1)
+        let rms = std.text.fmt_f64_fixed(dbfs(mean.sqrt()), 1)
+        let peak = std.text.fmt_f64_fixed(dbfs(state.peak.to_f64()), 1)
+        "audio_s=$seconds rms_dbfs=$rms peak_dbfs=$peak"
+    }
+}
+
+/// Zero gives `-inf`.
+priv fn dbfs(level: f64) -> f64 { 20.0 * (level / FULL_SCALE).log10() }
+
+/// After `close`: the saving thread is done, so `release` does not wait.
+pub fn Recording.settled(r: Recording) -> bool {
+    r.link.signals.with { signals => signals.settled.is_set() }
+}
+
+/// Ends the recording after `close`. It waits for the disk: when `settled` is false, release it
+/// later, or let the process exit without it.
+pub fn Recording.release(move r: Recording) {
+    let Recording { link, saver } = move r
+    std.sys.Thread.join(move saver)
+    release_link(move link)
+}

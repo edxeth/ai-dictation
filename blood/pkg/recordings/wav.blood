@@ -1,0 +1,90 @@
+namespace lad.recordings
+
+const HEADER_BYTES: u64 = 44
+const PCM: u16 = 1
+
+/// Mono PCM16 audio read from a file.
+pub struct Audio {
+    pub samples: Vec<i16>
+    pub sample_rate: u32
+}
+
+/// The file is not a mono PCM16 WAV; `reason` says what is wrong with it.
+@derive(Show)
+pub struct NotWav {
+    pub path: str
+    pub reason: str
+}
+
+/// Fills `out` with the header of a 16 kHz mono PCM16 WAV that holds `data_bytes` of audio.
+priv fn put_header(mut out: std.bytes.Bytes, data_bytes: u64) {
+    out.clear()
+    out.push_str("RIFF")
+    out.push_u32_le((HEADER_BYTES - 8 + data_bytes).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(PCM)
+    out.push_u16_le(1)
+    out.push_u32_le(SAMPLE_RATE)
+    out.push_u32_le(SAMPLE_RATE * 2)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(data_bytes.to_u32())
+}
+
+/// Reads a mono PCM16 WAV, as a recording is. When the file ends early, because its writer died,
+/// the audio is what the file holds.
+pub fn read(path: str) -> Audio needs { std.sys.Fs } fails { std.sys.IoError, NotWav } {
+    let file = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut file)?
+    parse(file) catch { Unreadable { reason } => fail NotWav { path: path.clone(), reason } }
+}
+
+struct Unreadable { priv reason: str }
+
+priv fn parse(file: [u8]) -> Audio fails { Unreadable } {
+    let reader = std.bytes.Reader.new(file)
+    if !tag(mut reader, "RIFF") || !reader.skip(4).is_some() || !tag(mut reader, "WAVE") {
+        fail Unreadable { reason: "no RIFF/WAVE header" }
+    }
+    let sample_rate: u32 = 0
+    while true {
+        let .Some(id) = reader.take(4) else { fail Unreadable { reason: "no data chunk" } }
+        let .Some(size) = reader.u32_le() else { fail Unreadable { reason: "no data chunk" } }
+        let body = reader.take(std.num.min(size.to_u64(), reader.remaining())) ?? file[..0]
+        // A chunk of odd length has a padding byte.
+        let _ = reader.skip(size.to_u64() % 2)
+        if id.eq("fmt ") { sample_rate = mono_pcm16_rate(body)? }
+        if id.eq("data") {
+            if sample_rate == 0 { fail Unreadable { reason: "no format before the data" } }
+            return Audio { samples: to_samples(body), sample_rate }
+        }
+    }
+    fail Unreadable { reason: "no data chunk" }
+}
+
+priv fn tag(mut reader: std.bytes.Reader, expected: str) -> bool {
+    let .Some(found) = reader.take(4) else { return false }
+    found.eq(expected)
+}
+
+priv fn mono_pcm16_rate(format: [u8]) -> u32 fails { Unreadable } {
+    let reader = std.bytes.Reader.new(format)
+    let encoding = reader.u16_le() ?? 0
+    let channels = reader.u16_le() ?? 0
+    let rate = reader.u32_le() ?? 0
+    let _ = reader.skip(6)
+    let bits = reader.u16_le() ?? 0
+    if encoding != PCM || channels != 1 || bits != 16 || rate == 0 {
+        fail Unreadable { reason: "not mono PCM16: format $encoding, $channels channels, $bits bits, $rate Hz" }
+    }
+    rate
+}
+
+priv fn to_samples(data: [u8]) -> Vec<i16> {
+    let samples: Vec<i16> = Vec.with_capacity(data.len() / 2)
+    let reader = std.bytes.Reader.new(data)
+    while reader.i16_le() is .Some(sample) { samples.push(sample) }
+    samples
+}

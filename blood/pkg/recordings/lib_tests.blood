@@ -1,0 +1,423 @@
+namespace lad.recordings
+
+// Each test names a behavior of tests/test_recording_recovery.py or recordings.py. Each uses a folder
+// of its own: `directory()` is where the user's recordings are.
+
+/// A disk that creates no file while a test holds the lock on `gate` in the same folder.
+layer StuckDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let folder = std.path.parent(path.to_str_lossy()) ?? ""
+        let gate = std.sys.Fs.open(std.path.join(folder, "gate"), .Read)?
+        defer std.sys.Fs.close_quiet(move gate)
+        std.sys.Fs.lock(gate, .Exclusive)?
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+/// A disk with room for the header and two chunks in each file.
+layer FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if at + bytes.len() > 44 + 2 * 3200 { fail std.sys.io_of(std.os.ENOSPC, "") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+/// 0.1 s of a square wave at half of full scale (-6 dBFS), as in the Python tests.
+priv fn chunk() -> Vec<i16> { square_wave(1600) }
+
+priv fn square_wave(count: u64) -> Vec<i16> { [if i % 2 == 0 { 0x4000 } else { -0x4000 } for i in 0..count] }
+
+/// Files of a folder, sorted by name.
+priv fn files(directory: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    [std.path.join(directory, entry.name) for entry in std.sys.Fs.list(directory)? if entry.kind is .File]
+}
+
+priv fn mode(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 0x1ff }
+
+/// Empty recordings of the given times, the oldest first.
+priv fn old_recordings(directory: str, count: u64, first: std.time.Timestamp) -> Vec<str> needs {
+    std.sys.Fs
+} fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(directory)?
+    let paths: Vec<str> = []
+    for index in 0..count {
+        let digits = if index < 10 { "0$index" } else { "$index" }
+        let path = std.path.join(directory, "dictation-old-$digits.wav")
+        std.sys.Fs.write(path, b"")?
+        let time = std.time.Timestamp { ns: first.ns + index.to_i64() * 1_000_000_000 }
+        std.sys.Fs.set_times(path, .Omit, .At(time))?
+        paths.push(path)
+    }
+    paths
+}
+
+/// The audio on the disk once it is `count` samples, which a killed process would leave.
+priv fn await_saved(directory: str, count: u64) -> Vec<i16> needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    let found: Vec<i16> = []
+    while found.len() < count && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(5))
+        for path in files(directory) ?? [] {
+            if (try read(path)).ok() is .Some(audio) { found = audio.samples.clone() }
+        }
+    }
+    found
+}
+
+/// Returns once the saving thread took all the audio so far.
+priv fn await_taken(recording: Recording) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while !recording.link.state.with_mutex({ mut state => state.unsaved.is_empty() }) && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Blocks `StuckDisk` until `open_gate`.
+priv fn close_gate(directory: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(directory)?
+    let gate = std.sys.Fs.open(std.path.join(directory, "gate"), .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move gate)
+    std.sys.Fs.lock(gate, .Exclusive)?
+    gate
+}
+
+priv fn open_gate(gate: std.os.Fd) needs { std.sys.Fs } { let _ = try std.sys.Fs.lock(gate, .Unlock) }
+
+priv fn drain(reports: std.sync.Channel<str>) -> Vec<str> {
+    let messages: Vec<str> = []
+    let _ = reports.drain(mut messages)
+    messages
+}
+
+/// Records `chunks` and closes; gives the notice.
+priv fn record(directory: str, chunks: u64, group: Option<Group>, reports: std.sync.Channel<str>) -> Option<str> needs {
+    std.sys.Threads, std.sys.Fs, std.sys.Clock
+} fails { std.sys.IoError } {
+    let sink = reports.sink()
+    defer std.sync.Sink.release(move sink)
+    let recording = Recording.start(directory, sink)?
+    let writer = recording.writer()
+    for _ in 0..chunks { writer.write(chunk(), 16000) }
+    writer.release()
+    let _ = recording.close(group)
+    let notice = recording.notice()
+    recording.release()
+    notice
+}
+
+test "a recording stays where its outcome says, in private files" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temp = std.r#test.TempDir.with_prefix("lad-recordings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("local-ai-dictation-1000")?
+        let reports = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move reports)
+        for group in [Group.Unresolved, Group.Blank, Group.Delivered] {
+            let notice = record(directory, 3, .Some(group), reports)?
+            let kept = files(std.path.join(directory, folder(group)))?
+            assert kept.len() == 1
+            assert notice == .Some("Recording kept: ${kept[0]}")
+            let audio = read(kept[0])?
+            assert audio.samples == square_wave(4800) && audio.sample_rate == 16000
+            assert mode(kept[0])? == 0x180 // 0600
+            assert mode(std.path.parent(kept[0])?)? == 0x1c0 // 0700
+        }
+        assert drain(reports).is_empty()
+    }
+}
+
+test "a silent recording is deleted" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temp = std.r#test.TempDir.with_prefix("lad-recordings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("local-ai-dictation-1000")?
+        let reports = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move reports)
+        let notice = record(directory, 3, .None, reports)?
+        assert files(directory)?.is_empty()
+        assert notice.is_none()
+    }
+}
+
+test "a recording without audio leaves no file and no notice" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temp = std.r#test.TempDir.with_prefix("lad-recordings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("local-ai-dictation-1000")?
+        let reports = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move reports)
+        let notice = record(directory, 0, .Some(.Unresolved), reports)?
+        assert !std.sys.Fs.exists(directory)?
+        assert notice.is_none()
+    }
+}
+
+test "a process that dies while recording leaves readable audio" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temp = std.r#test.TempDir.with_prefix("lad-recordings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("local-ai-dictation-1000")?
+        let reports = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move reports)
+        let sink = reports.sink()
+        defer std.sync.Sink.release(move sink)
+        let recording = Recording.start(directory, sink)?
+        let writer = recording.writer()
+        for _ in 0..10 { writer.write(chunk(), 16000) }
+        assert await_saved(directory, 16000) == square_wave(16000)
+        let _ = recording.close(.None)
+        writer.release()
+        recording.release()
+    }
+}
+
+test "only the first close counts, and audio after it is ignored" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temp = std.r#test.TempDir.with_prefix("lad-recordings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("local-ai-dictation-1000")?
+        let reports = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move reports)
+        let sink = reports.sink()
+        defer std.sync.Sink.release(move sink)
+        let recording = Recording.start(directory, sink)?
+        let writer = recording.writer()
+        writer.write(chunk(), 16000)
+        assert recording.close(.Some(.Blank))
+        assert !recording.close(.Some(.Delivered))
+        writer.write(chunk(), 16000)
+        assert recording.describe() == "audio_s=0.1 rms_dbfs=-6.0 peak_dbfs=-6.0"
+        writer.release()
+        recording.release()
+        assert read(files(std.path.join(directory, "blank"))?[0])?.samples == chunk()
+        assert !std.sys.Fs.exists(std.path.join(directory, "delivered"))?
+    }
+}
+
+test "each group keeps its own 20 newest recordings" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temp = std.r#test.TempDir.with_prefix("lad-recordings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("local-ai-dictation-1000")?
+        let reports = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move reports)
+        let yesterday = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 86_400_000_000_000 }
+        let groups = [Group.Unresolved, Group.Blank, Group.Delivered]
+        for used in groups {
+            let root = std.path.join(directory, "for-${folder(used)}")
+            let old = [old_recordings(std.path.join(root, folder(group)), 20, yesterday)? for group in groups]
+            let _ = record(root, 1, .Some(used), reports)?
+            for i in 0..3 {
+                let left = files(std.path.join(root, folder(groups[i])))?
+                if groups[i] == used {
+                    assert left.len() == 20
+                    assert !left.contains(old[i][0])
+                    for path in old[i].view_of()[1..] { assert left.contains(path) }
+                } else {
+                    assert left == old[i]
+                }
+            }
+        }
+    }
+}
+
+test "old recordings go but never the active one, also when the clock went back" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temp = std.r#test.TempDir.with_prefix("lad-recordings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("local-ai-dictation-1000")?
+        let reports = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move reports)
+        let tomorrow = std.time.Timestamp { ns: std.sys.Clock.wall().ns + 86_400_000_000_000 }
+        let old = old_recordings(directory, 25, tomorrow)?
+        let _ = record(directory, 3, .Some(.Unresolved), reports)?
+        let left = files(directory)?
+        assert left.len() == 20
+        for path in old.view_of()[..6] { assert !left.contains(path) }
+        for path in old.view_of()[6..] { assert left.contains(path) }
+    }
+}
+
+test "a disk stall while recording loses nothing" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temp = std.r#test.TempDir.with_prefix("lad-recordings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("local-ai-dictation-1000")?
+        let reports = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move reports)
+        let gate = close_gate(directory)?
+        defer std.sys.Fs.close_quiet(move gate)
+        let sink = reports.sink()
+        defer std.sync.Sink.release(move sink)
+        provide { StuckDisk } {
+            let recording = Recording.start(directory, sink)?
+            let writer = recording.writer()
+            for _ in 0..20 { writer.write(chunk(), 16000) }
+            open_gate(gate)
+            writer.release()
+            assert recording.close(.Some(.Delivered))
+            assert recording.saved()
+            recording.release()
+            assert read(files(std.path.join(directory, "delivered"))?[0])?.samples == square_wave(32000)
+        }
+    }
+}
+
+test "a stuck disk does not hang the close, and the user learns it" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temp = std.r#test.TempDir.with_prefix("lad-recordings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("local-ai-dictation-1000")?
+        let reports = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move reports)
+        let gate = close_gate(directory)?
+        defer std.sys.Fs.close_quiet(move gate)
+        let sink = reports.sink()
+        defer std.sync.Sink.release(move sink)
+        provide { StuckDisk } {
+            let recording = Recording.start(directory, sink)?
+            let writer = recording.writer()
+            writer.write(chunk(), 16000)
+            writer.release()
+            let started = std.sys.Clock.now()
+            assert recording.close(.Some(.Delivered))
+            assert std.sys.Clock.now() - started < 6_000_000_000
+            assert !recording.saved()
+            assert recording.notice() == .Some("Recording may be incomplete (the disk did not finish in time); look in $directory")
+            assert !recording.settled()
+            // The saving thread completes the work once the disk answers.
+            open_gate(gate)
+            recording.release()
+            assert read(files(std.path.join(directory, "delivered"))?[0])?.samples == chunk()
+        }
+    }
+}
+
+test "audio that waits for a stuck disk is bounded" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temp = std.r#test.TempDir.with_prefix("lad-recordings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("local-ai-dictation-1000")?
+        let reports = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move reports)
+        let gate = close_gate(directory)?
+        defer std.sys.Fs.close_quiet(move gate)
+        let sink = reports.sink()
+        defer std.sync.Sink.release(move sink)
+        provide { StuckDisk } {
+            let recording = Recording.start(directory, sink)?
+            let writer = recording.writer()
+            writer.write(square_wave(16000), 16000)
+            await_taken(recording)
+            // The saving thread holds 1 s, so 60 s of these may wait.
+            for _ in 0..70 { writer.write(square_wave(16000), 16000) }
+            open_gate(gate)
+            writer.write(chunk(), 16000)
+            writer.release()
+            assert recording.close(.Some(.Delivered))
+            let notice = recording.notice()
+            recording.release()
+            let kept = files(std.path.join(directory, "delivered"))?
+            assert notice == .Some("Recording partly kept: ${kept[0]} (the disk is too slow)")
+            assert drain(reports) == ["Could not save the recording in $directory: the disk is too slow. Dictation continues without the copy."]
+            assert read(kept[0])?.samples.len() == 61 * 16000
+        }
+    }
+}
+
+test "a full disk ends the saving, keeps what it has and is reported once" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temp = std.r#test.TempDir.with_prefix("lad-recordings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("local-ai-dictation-1000")?
+        let reports = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move reports)
+        let sink = reports.sink()
+        defer std.sync.Sink.release(move sink)
+        provide { FullDisk } {
+            let recording = Recording.start(directory, sink)?
+            let writer = recording.writer()
+            writer.write(chunk(), 16000)
+            let first = await_saved(directory, 1600)
+            for _ in 0..9 { writer.write(chunk(), 16000) }
+            writer.release()
+            let _ = recording.close(.Some(.Blank))
+            let notice = recording.notice()
+            recording.release()
+            let kept = files(std.path.join(directory, "blank"))?
+            assert notice == .Some("Recording partly kept: ${kept[0]} (No space left on device)")
+            let samples = read(kept[0])?.samples
+            assert first == chunk()
+            assert samples == square_wave(samples.len()) && samples.len() >= 1600 && samples.len() <= 3200
+            assert drain(reports) == ["Could not save the recording in $directory: No space left on device. Dictation continues without the copy."]
+        }
+    }
+}
+
+test "an unusable folder is told and does not stop the capture" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temp = std.r#test.TempDir.with_prefix("lad-recordings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("local-ai-dictation-1000")?
+        let reports = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move reports)
+        std.sys.Fs.write(directory, b"a file where the directory belongs")?
+        let notice = record(directory, 3, .Some(.Unresolved), reports)?
+        assert notice == .Some("Recording not saved: File exists")
+        assert drain(reports).len() == 1
+    }
+}
+
+test "the log line has the length and the level of the audio" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temp = std.r#test.TempDir.with_prefix("lad-recordings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("local-ai-dictation-1000")?
+        let reports = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move reports)
+        let sink = reports.sink()
+        defer std.sync.Sink.release(move sink)
+        let recording = Recording.start(directory, sink)?
+        let writer = recording.writer()
+        let before = recording.describe()
+        for _ in 0..3 { writer.write(chunk(), 16000) }
+        writer.release()
+        let after = recording.describe()
+        let _ = recording.close(.None)
+        recording.release()
+        assert before == "audio_s=0.0 rms_dbfs=-inf peak_dbfs=-inf"
+        assert after == "audio_s=0.3 rms_dbfs=-6.0 peak_dbfs=-6.0"
+    }
+}
+
+test "samples of another rate become 16 kHz as in Python, also across writes" {
+    // Expected: Pcm16StreamConverter of audio.py, fed with the same two parts.
+    let first: Vec<i16> = [0, 1000, -32768, 32767]
+    let second: Vec<i16> = [-5, 12345, -20000, 7, 300, -300]
+    assert resampled(48000, first, second) == [0, 32767, -20000, -300]
+    assert resampled(44100, first, second) == [0, 16792, -4232, 138]
+    assert resampled(8000, first, second) == [
+        0, 500, 1000, -15884, -32768, -1, 32767, 16381, -5, 6170, 12345, -3828, -20000, -9997, 7, 153, 300, 0, -300,
+    ]
+}
+
+priv fn resampled(rate: u32, first: [i16], second: [i16]) -> Vec<i16> {
+    let resampler = new_resampler(rate, 16000)
+    let out: Vec<i16> = []
+    resample(mut resampler, first, mut out)
+    resample(mut resampler, second, mut out)
+    out
+}
+
+test "the folder is in TMPDIR, else in /tmp, and has the user ID in its name" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let id = user_id()?
+        assert directory()? == "/tmp/local-ai-dictation-$id"
+        std.sys.Env.Test.set("TMPDIR", "")
+        assert directory()? == "/tmp/local-ai-dictation-$id"
+        std.sys.Env.Test.set("TMPDIR", "/var/tmp/")
+        assert directory()? == "/var/tmp/local-ai-dictation-$id"
+    }
+}

@@ -1,0 +1,144 @@
+namespace lad.recordings
+
+/// Writes the audio as it arrives, then files it; the saving thread.
+priv fn save(move link: Link) needs { std.sys.Fs, std.sys.Clock } {
+    save_until_closed(link)
+    link.signals.with { signals => signals.settled.notify_all() }
+    release_link(move link)
+}
+
+priv fn save_until_closed(link: Link) needs { std.sys.Fs, std.sys.Clock } {
+    let audio = std.bytes.Bytes.new()
+    if !next_unsaved(link, mut audio) { return }
+    let path = ""
+    let saved: u64 = 0
+    try { write_file(link, mut audio, mut path, mut saved)? } catch {
+        std.sys.IoError { path: _, kind } => {
+            link.state.with_mutex { mut state =>
+                lose(mut state, "$kind")
+                state.unsaved.clear()
+            }
+            report_lost_saving(link)
+        },
+    }
+    try {
+        if saved == 0 && !path.is_empty() {
+            std.sys.Fs.remove(path)?
+            path = ""
+        }
+        let group = wait_closed(link)
+        if !path.is_empty() { file_away(link, group, mut path)? }
+    } catch {
+        std.sys.IoError { path: _, kind } => report(link, "Could not file the recording $path: $kind"),
+    }
+    if !path.is_empty() { link.state.with_mutex { mut state => state.path = .Some(path.clone()) } }
+}
+
+/// Creates the file and writes `audio` and all that follows it. `path` is set once the file exists,
+/// and `saved` counts the audio bytes that the file holds.
+priv fn write_file(link: Link, mut audio: std.bytes.Bytes, mut path: str, mut saved: u64) needs {
+    std.sys.Fs, std.sys.Clock
+} fails { std.sys.IoError } {
+    make_private(link.directory)?
+    prune(link, link.directory, "")
+    let now = std.time.local(std.sys.Clock.wall())?
+    let micros = std.time.format_civil(now, "%N")[..6]
+    let name = "${std.time.format_civil(now, "dictation-%Y%m%d-%H%M%S")}-$micros.wav"
+    let target = std.path.join(link.directory, name)
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), .CreateNew, PRIVATE_FILE)?
+    defer std.sys.Fs.close(move file)?
+    path = target
+    let header = std.bytes.Bytes.with_capacity(HEADER_BYTES)
+    put_header(mut header, 0)
+    let _ = std.sys.Fs.write_at(file, 0, header)?
+    while true {
+        // The audio goes first, so the header never promises more than the file holds.
+        let _ = std.sys.Fs.write_at(file, HEADER_BYTES + saved, audio)?
+        put_header(mut header, saved + audio.len())
+        let _ = std.sys.Fs.write_at(file, 0, header)?
+        saved += audio.len()
+        if !next_unsaved(link, mut audio) { break }
+    }
+}
+
+/// Waits for audio and moves it into `into`; false when the recording is closed and all is saved.
+priv fn next_unsaved(link: Link, mut into: std.bytes.Bytes) -> bool {
+    into.clear()
+    while true {
+        let closed = link.state.with_mutex { mut state =>
+            std.mem.swap(mut state.unsaved, mut into)
+            state.closed
+        }
+        if !into.is_empty() { return true }
+        if closed { return false }
+        link.signals.with { signals => signals.changed.acquire(1) }
+    }
+    false
+}
+
+priv fn wait_closed(link: Link) -> Option<Group> {
+    while !link.state.with_mutex({ mut state => state.closed }) {
+        link.signals.with { signals => signals.changed.acquire(1) }
+    }
+    link.state.with_mutex { mut state => state.group }
+}
+
+priv fn file_away(link: Link, group: Option<Group>, mut path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(kept) = group else {
+        std.sys.Fs.remove(path)?
+        path = ""
+        return
+    }
+    let target = std.path.join(link.directory, folder(kept))
+    if kept != Group.Unresolved {
+        make_private(target)?
+        let moved = std.path.join(target, std.path.file_name(path) ?? "")
+        std.sys.Fs.rename(path, moved)?
+        path = moved
+    }
+    prune(link, target, path)
+}
+
+priv fn make_private(directory: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(directory)?
+    let handle = std.sys.Fs.open(directory, .Read)?
+    defer std.sys.Fs.close_quiet(move handle)
+    std.sys.set_file_mode(handle, PRIVATE_DIR)?
+}
+
+struct Kept {
+    priv path: str
+    priv modified: std.time.Timestamp
+}
+
+/// Deletes the oldest recordings of a folder over its limit, never the one at `active`.
+priv fn prune(link: Link, directory: str, active: str) needs { std.sys.Fs } {
+    try { delete_oldest(directory, active)? } catch {
+        error => report(link, "Could not delete old recordings: $error"),
+    }
+}
+
+priv fn delete_oldest(directory: str, active: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept: Vec<Kept> = []
+    for entry in std.sys.Fs.list(directory)? {
+        let path = std.path.join(directory, entry.name)
+        if entry.name.starts_with("dictation-") && entry.name.ends_with(".wav") && path != active {
+            let modified = std.sys.Fs.stat(path)?.modified
+            kept.push(Kept { path, modified })
+        }
+    }
+    // `list` sorts by name, and this sort is stable: files of the same time go by name.
+    kept.sort_by { a, b => a.modified.cmp(b.modified) }
+    let limit = if active.is_empty() { KEPT_RECORDINGS } else { KEPT_RECORDINGS - 1 }
+    if kept.len() > limit {
+        for old in kept.view_of()[..kept.len() - limit] { std.sys.Fs.remove(old.path)? }
+    }
+}
+
+priv fn report_lost_saving(link: Link) {
+    let reason = link.state.with_mutex { mut state => state.save_error.clone() } ?? ""
+    report(link, "Could not save the recording in ${link.directory}: $reason. Dictation continues without the copy.")
+}
+
+/// A closed log loses the message; there is nobody left to tell.
+priv fn report(link: Link, message: str) { let _ = link.reports.try_send(message.clone()) }
