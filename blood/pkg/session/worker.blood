@@ -172,11 +172,14 @@ priv fn record(c: Controller, mut audio: Vec<i16>, mut live: Live) needs {
     lad.core.Engine, Microphone, std.sys.Clock, std.sys.Stdio
 } fails { Failure } {
     let options = c.options
-    let voice_stop = VoiceStop.new(options.vad_mode, options.min_speech_ms, options.max_silence_ms) catch {
-        e => {
-            log(c, "❌ Audio error: AUDIO_BACKEND_UNREACHABLE: WebRTC VAD unavailable: $e")
-            return
-        }
+    let voice_stop: Option<VoiceStop> = .None
+    if options.vad {
+        voice_stop = .Some(VoiceStop.new(options.vad_mode, options.min_speech_ms, options.max_silence_ms) catch {
+            e => {
+                log(c, "❌ Audio error: AUDIO_BACKEND_UNREACHABLE: WebRTC VAD unavailable: $e")
+                return
+            }
+        })
     }
     let writer = c.audio.with { mut a =>
         if a.recording is .Some(recording) { Option<lad.recordings.Writer>.Some(recording.writer()) } else { Option<lad.recordings.Writer>.None }
@@ -184,7 +187,7 @@ priv fn record(c: Controller, mut audio: Vec<i16>, mut live: Live) needs {
     defer release_writer(move writer)
     let recording = false
     let captured = try capture(
-        options.input_device, if options.vad { .Some(voice_stop) } else { .None }, mut audio,
+        options.input_device, move voice_stop, mut audio,
         { => c.state.with { mut s => asked(s) } },
         { heard =>
             if !recording {
@@ -418,8 +421,8 @@ priv fn run_e2e(c: Controller, e2e: E2e) needs { std.sys.Clock, std.sys.Stdio } 
     }
     while !wait_until(c, std.u64.MAX, .StopRequested) {}
     if is_shutting_down(c) || !enter(c, .Transcribing) { return }
+    // Without `stop_delay_ms`: in Python a stop press ends every delay, and this one began after it.
     log(c, "🤖 Generating...")
-    if wait_until(c, e2e.stop_delay_ms * MS, .ShutDown) { return }
     c.state.with { mut s =>
         // Tests of the apps around the bridge expect it, though nothing is copied.
         if c.options.clipboard && !s.abandoned { s.clipboard_copied_at = .Some(seconds(std.sys.Clock.wall())) }

@@ -690,6 +690,28 @@ test "hands-free recording ends by itself after the silence" {
     }
 }
 
+// As dictation.py and bridge.py, which make the voice detector only for hands-free recording.
+test "without hands-free recording an unknown vad_mode does not matter" {
+    provide { Machine } {
+        with_controller(Options { vad_mode: 7, ..test_options(.Tstt) }) { c =>
+            assert text_of(dictate_speech(c)) == .Some("fake transcript")
+        }?
+    }
+}
+
+// In bridge.py a stop press ends every delay of the E2E mode, and this delay begins after the press.
+test "the stop delay of the E2E mode holds up no stop" {
+    provide { Machine } {
+        with_controller(Options { e2e: .Some(E2e { stop_delay_ms: 60_000 }), ..test_options(.Whisper) }) { c =>
+            let _ = try c.start()
+            assert await_state(c, .Recording)
+            let began = std.sys.Clock.now()
+            assert text_of(c.stop() ?? c.health_payload().session) == .Some(DEFAULT_E2E_TRANSCRIPT)
+            assert std.sys.Clock.now() - began < PATIENCE_NS
+        }?
+    }
+}
+
 test "a stop in the start delay of the E2E mode cancels" {
     provide { Machine } {
         with_controller(Options { e2e: .Some(E2e { start_delay_ms: 60_000 }), ..test_options(.Whisper) }) { c =>
