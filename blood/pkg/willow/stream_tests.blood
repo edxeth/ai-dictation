@@ -1,0 +1,427 @@
+namespace lad.willow
+
+priv fn test_engine(url: str) -> Engine {
+    Engine { login: .Token(Login { access_token: "test-token", user_id: .Some("user 1") }), endpoint: url.clone() }
+}
+
+priv fn ramp(count: u64) -> Vec<i16> {
+    let samples: Vec<i16> = []
+    for i in 0..count { samples.push((i * 257).to_i16()) }
+    samples
+}
+
+priv fn as_bytes(samples: [i16]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for sample in samples {
+        bytes.push(sample.to_u8())
+        bytes.push((sample >> 8).to_u8())
+    }
+    bytes
+}
+
+priv struct Session {
+    outcome: Result<Transcript, Error>
+    seen: Seen
+}
+
+/// Transcribes `samples` with a server that follows `script`.
+priv fn transcribe_with(script: Script, samples: [i16], result_timeout_ns: u64) -> Session
+    needs { Native, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = listen_locally()?
+    defer std.sys.Net.close_quiet(move listener)
+    let gate = std.sync.WaitFlag.new()
+    let engine = Engine { result_timeout_ns, ..test_engine(ws_url(listener)?) }
+    scope {
+        let server = fork { serve_session(listener, script, gate) }
+        let outcome = try engine.transcribe(samples, 16_000)
+        Session { outcome, seen: std.tasks.Task.join_ok(move server) }
+    }
+}
+
+test "a recording goes through the handshake, the audio and the flush, and its text comes back" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let samples = ramp(1280)
+        let session = transcribe_with(Script { on_flush: [.Chunked("Recorded speech transcript")] }, samples, NS_PER_S)?
+        let seen = session.seen
+        assert session.outcome == .Ok(Transcript { text: "Recorded speech transcript" })
+        assert header(seen.request, "authorization") == "Bearer test-token"
+        assert seen.request.starts_with("GET /transcribe?interactionID=")
+        assert seen.request.contains("&client=linux&protocol_version=3&userID=user+1 HTTP/1.1")
+        assert seen.keys == [
+            "health_packet", "selected_languages", "glossary", "type", "llm_type", "user_preferences",
+            "assistant_enabled", "force_assistant", "smart_insertion_enabled", "press_enter_enabled",
+            "audio_packet", "audio_packet", "audio_packet", "flush_packet",
+        ]
+        assert seen.audio == as_bytes(samples)
+    }
+}
+
+test "the wait for the result grows with the recording, and the audio is not sent faster than Willow takes it" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        // Slower than the result timeout of 0.3 s, but within it plus the 2.5 s that 20 s of audio get.
+        let slow = Script { on_flush: [.PauseMs(800), .Text("Replayed")] }
+        let long = transcribe_with(slow, ramp(20 * 16_000), 300_000_000)?
+        assert long.outcome == .Ok(Transcript { text: "Replayed" })
+        let at = long.seen.audio_at
+        assert at.len() == 625
+        // 20 s at 8 times the speed of speech, less the time that the first packet spent on its way.
+        assert at[624] - at[0] > 2_400_000_000
+
+        let short = transcribe_with(slow, ramp(512), 300_000_000)?
+        assert short.outcome is .Err(.TimedOut(_))
+    }
+}
+
+test "the error tells an empty answer from a close without one, and both can be retried" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        for answer in [Send.NoActions, Send.Text(" ")] {
+            let empty = transcribe_with(Script { on_flush: [answer.clone()] }, ramp(512), NS_PER_S)?
+            assert empty.outcome == .Err(.EmptyResult)
+        }
+        let closed = transcribe_with(Script {}, ramp(512), NS_PER_S)?
+        assert closed.outcome == .Err(.ClosedWithoutResult("1000 Session complete"))
+        assert Error.EmptyResult.is_retryable() && Error.ClosedWithoutResult("").is_retryable()
+    }
+}
+
+test "a result with an unreadable part gives its text with a warning, or an error without text" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let partial = transcribe_with(Script { on_flush: [.Riddle, .Text("Some text")] }, ramp(512), NS_PER_S)?
+        let .Ok(transcript) = partial.outcome else { fail Error.EmptyResult }
+        assert transcript.text == "Some text" && transcript.warning.is_some()
+
+        let none = transcribe_with(Script { on_flush: [.Riddle] }, ramp(512), NS_PER_S)?
+        assert none.outcome == .Err(.Failed("Willow sent a result that could not be read"))
+    }
+}
+
+test "errors from Willow end the session: a refused login asks to sign in, a broken session can be retried" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let refused = transcribe_with(Script { refuse: "401 Unauthorized" }, ramp(512), NS_PER_S)?
+        assert refused.outcome is .Err(.SignInNeeded(text)) && text.contains("willow-session login") && text.contains("HTTP 401")
+
+        let trouble = transcribe_with(Script { on_flush: [.Trouble("no more minutes")] }, ramp(512), NS_PER_S)?
+        assert trouble.outcome == .Err(.Failed("Willow protocol error: no more minutes"))
+
+        let broken = transcribe_with(Script { on_flush: [.Close(1011, "internal error")] }, ramp(512), NS_PER_S)?
+        assert broken.outcome is .Err(e) && e.is_retryable() && e.message().contains("1011 internal error")
+    }
+}
+
+test "only 16 kHz audio is taken" {
+    provide { std.sys.Host, Native } {
+        assert (try test_engine("ws://127.0.0.1:1/").transcribe([1], 48_000)) is .Err(.Failed(_))
+    }
+}
+
+test "audio sent during the handshake is kept, and the session is ready only after it" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let listener = listen_locally()?
+        defer std.sys.Net.close_quiet(move listener)
+        let gate = std.sync.WaitFlag.new()
+        let script = Script { hold: true, on_flush: [.Text("Buffered start")] }
+        let stream = test_engine(ws_url(listener)?).stream()?
+        defer Stream.release(move stream)
+        let samples = ramp(16_000)
+        scope {
+            let server = fork { serve_session(listener, script, gate) }
+            let running = fork { stream.run() }
+            assert (try stream.send(samples)).is_ok()
+            assert !stream.started.wait_timeout(100_000_000)
+            gate.notify_all()
+            let ready = try stream.wait_ready(.None)
+            let outcome = try stream.finish(.None)
+            std.tasks.Task.join_ok(move running)
+            let seen = std.tasks.Task.join_ok(move server)
+            assert ready.is_ok()
+            assert outcome == .Ok(Transcript { text: "Buffered start" })
+            assert seen.audio == as_bytes(samples)
+            assert !stream.ended_early()
+        }
+    }
+}
+
+/// Waits until `done` holds, at most 2 s.
+priv fn eventually(done: () -> bool) -> bool needs { std.sys.Clock } {
+    let limit = std.sys.Clock.now() + 2 * NS_PER_S
+    while !done() {
+        if std.sys.Clock.now() > limit { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    true
+}
+
+test "audio goes out while the capture runs, and what Willow answers before the end is not the result" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let listener = listen_locally()?
+        defer std.sys.Net.close_quiet(move listener)
+        let gate = std.sync.WaitFlag.new()
+        let script = Script { on_audio: [.Ping, .Text("Partial")], on_flush: [.Text("The whole text")] }
+        let stream = test_engine(ws_url(listener)?).stream()?
+        defer Stream.release(move stream)
+        scope {
+            let server = fork { serve_session(listener, script, gate) }
+            let running = fork { stream.run() }
+            let first = try stream.send(ramp(512))
+            // The answer to the first packet comes although nobody called finish.
+            assert eventually() { !stream.result_log().is_empty() }
+            let second = try stream.send(ramp(100))
+            let outcome = try stream.finish(.None)
+            std.tasks.Task.join_ok(move running)
+            let seen = std.tasks.Task.join_ok(move server)
+            assert first.is_ok() && second.is_ok()
+            assert outcome == .Ok(Transcript { text: "The whole text" })
+            assert stream.result_log() == ["paste:7; dropped, it came before the end", "paste:14"]
+            assert seen.pongs == 1
+        }
+    }
+}
+
+test "a session that Willow ends during the capture is reported, and the recording can go to a new one" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let listener = listen_locally()?
+        defer std.sys.Net.close_quiet(move listener)
+        let gate = std.sync.WaitFlag.new()
+        let engine = test_engine(ws_url(listener)?)
+        let closing = Script { on_audio: [.Close(1000, "Session complete")] }
+        let working = Script { on_flush: [.Text("All of it")] }
+        let live = engine.stream()?
+        defer Stream.release(move live)
+        let samples = ramp(2000)
+        scope {
+            let first_server = fork { serve_session(listener, closing, gate) }
+            let running = fork { live.run() }
+            assert (try live.wait_ready(.None)).is_ok()
+            assert !live.ended_early()
+            assert (try live.send(samples)).is_ok()
+            assert eventually() { live.ended_early() }
+            // Capture goes on; its audio is dropped without an error.
+            assert (try live.send(samples)).is_ok()
+            assert (try live.finish(.None)) == .Err(.ClosedWithoutResult("1000 Session complete"))
+            std.tasks.Task.join_ok(move running)
+            let _ = std.tasks.Task.join_ok(move first_server)
+
+            let second_server = fork { serve_session(listener, working, gate) }
+            let replayed = try engine.transcribe(samples, 16_000)
+            let seen = std.tasks.Task.join_ok(move second_server)
+            assert replayed == .Ok(Transcript { text: "All of it" })
+            assert seen.audio == as_bytes(samples)
+        }
+    }
+}
+
+test "an error that Willow reports during the capture waits for the end of the recording" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let listener = listen_locally()?
+        defer std.sys.Net.close_quiet(move listener)
+        let gate = std.sync.WaitFlag.new()
+        // The result after it shows when the error has been read.
+        let script = Script { on_audio: [.Trouble("overloaded"), .Text("x")] }
+        let stream = test_engine(ws_url(listener)?).stream()?
+        defer Stream.release(move stream)
+        scope {
+            let server = fork { serve_session(listener, script, gate) }
+            let running = fork { stream.run() }
+            assert (try stream.send(ramp(512))).is_ok()
+            assert eventually() { !stream.result_log().is_empty() }
+            assert !stream.ended_early()
+            assert (try stream.finish(.None)) == .Err(.Failed("Willow protocol error: overloaded"))
+            std.tasks.Task.join_ok(move running)
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "a failed handshake lets the capture go on and surfaces at finish" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        // Nothing listens there.
+        let stream = test_engine("ws://127.0.0.1:1/transcribe").stream()?
+        defer Stream.release(move stream)
+        stream.send(ramp(100))?
+        stream.run()
+        stream.send(ramp(100))?
+        assert !stream.ended_early()
+        assert (try stream.wait_ready(.None)) is .Err(.ConnectionFailed(_))
+        assert (try stream.finish(.None)) is .Err(e) && e.is_retryable()
+    }
+}
+
+test "cancel ends a session that still connects, and everyone who waits for it" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        // The system completes the TCP connection, but nobody answers the upgrade.
+        let listener = listen_locally()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stream = test_engine(ws_url(listener)?).stream()?
+        defer Stream.release(move stream)
+        // As much as the queue takes.
+        stream.send(ramp(BACKLOG_SAMPLES))?
+        let started = std.sys.Clock.now()
+        scope {
+            let running = fork { stream.run() }
+            let ready = fork { try stream.wait_ready(.None) }
+            let finish = fork { try stream.finish(.None) }
+            // The worker is connected and now waits for an answer.
+            let connection = try std.sys.Net.accept(listener)
+            stream.cancel()
+            assert std.tasks.Task.join_ok(move ready) == .Err(.Cancelled)
+            assert std.tasks.Task.join_ok(move finish) == .Err(.Cancelled)
+            std.tasks.Task.join_ok(move running)
+            if move connection is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+        }
+        assert std.sys.Clock.now() - started < NS_PER_S
+        assert !stream.ended_early()
+    }
+}
+
+priv fn failure_at_deadline(engine: Engine, until: u64, wait_for_text: bool) -> Option<Error>
+    needs { Native, std.sys.Host, std.tasks.Tasks } fails { Error } {
+    let stream = engine.stream()?
+    defer Stream.release(move stream)
+    scope {
+        let running = fork { stream.run() }
+        let failure: Option<Error> = if wait_for_text {
+            (try stream.finish(.Some(until))).err()
+        } else {
+            (try stream.wait_ready(.Some(until))).err()
+        }
+        std.tasks.Task.join_ok(move running)
+        failure
+    }
+}
+
+test "a deadline ends the wait for a session that gets no answer" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let listener = listen_locally()?
+        defer std.sys.Net.close_quiet(move listener)
+        let engine = test_engine(ws_url(listener)?)
+        for wait_for_text in [false, true] {
+            let started = std.sys.Clock.now()
+            assert failure_at_deadline(engine, started + 200_000_000, wait_for_text)? is .Some(.TimedOut(_))
+            assert std.sys.Clock.now() - started < NS_PER_S
+        }
+        // Without a deadline the connect timeout ends it.
+        let impatient = Engine { connect_timeout_ns: 200_000_000, ..engine }
+        assert (try impatient.transcribe([1], 16_000)) is .Err(.TimedOut(_))
+    }
+}
+
+test "cancel ends a session that is blocked in a send, and finish gives up when the connection stalls" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let listener = listen_locally()?
+        defer std.sys.Net.close_quiet(move listener)
+        let engine = test_engine(ws_url(listener)?)
+        check_stalled(engine, listener, true)?
+        check_stalled(engine, listener, false)?
+
+        // TLS keeps bytes of its own, so a blocked send looks different there.
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let front = start_tls(listener, dir.path())?
+        let outcome = try check_stalled(front.engine, listener, true)
+        front.child.abort()
+        assert outcome.is_ok()
+    }
+}
+
+/// Runs a session against a server that stops reading, and ends it by a cancel or by its own limit.
+priv fn check_stalled(base: Engine, listener: std.os.Fd, by_cancel: bool)
+    needs { Native, std.sys.Host, std.tasks.Tasks, std.test.Asserts } fails { Error } {
+    // The connection fills at once: this is not about the pace.
+    let engine = Engine { send_speed: 10_000, stall_timeout_ns: if by_cancel { 60 * NS_PER_S } else { 500_000_000 }, ..base.clone() }
+    let gate = std.sync.WaitFlag.new()
+    let stream = engine.stream()?
+    defer Stream.release(move stream)
+    scope {
+        let server = fork { serve_session(listener, Script { stall: true }, gate) }
+        let running = fork { stream.run() }
+        assert (try stream.wait_ready(.None)).is_ok()
+        if by_cancel {
+            let refusal: Option<Error> = .None
+            let second = ramp(16_000)
+            for _ in 0..2000 {
+                if refusal.is_none() { refusal = (try stream.send(second)).err() }
+            }
+            assert refusal == .Some(.TimedOut("Timed out queueing Willow audio"))
+        } else {
+            assert (try stream.send(ramp(120 * 16_000))).is_ok()
+        }
+        let started = std.sys.Clock.now()
+        // The worker, a watchdog and the stop can all cancel at once.
+        if by_cancel { for _ in 0..3 { stream.cancel() } }
+        // It was ready, but this side ended it. `finish` would hide a wrong answer.
+        let blamed_willow = by_cancel && stream.ended_early()
+        let outcome = try stream.finish(.None)
+        std.tasks.Task.join_ok(move running)
+        let took = std.sys.Clock.now() - started
+        gate.notify_all()
+        let _ = std.tasks.Task.join_ok(move server)
+        if by_cancel {
+            assert outcome == .Err(.Cancelled)
+            assert took < 200_000_000
+            assert !blamed_willow
+        } else {
+            assert outcome is .Err(.TimedOut(_))
+            assert took < 5 * NS_PER_S
+        }
+    }
+}
+
+/// A TLS server (openssl) in front of the server on `listener`.
+priv struct TlsFront {
+    child: std.sys.IoChild
+    engine: Engine
+}
+
+/// `dir` gets the certificate. The front serves one session.
+priv fn start_tls(listener: std.os.Fd, dir: str) -> TlsFront
+    needs { std.sys.Host } fails { std.sys.IoError, std.sys.Nonzero } {
+    let certificate = std.path.join(dir, "cert.pem")
+    let key = std.path.join(dir, "key.pem")
+    let request = std.sys.command("openssl")
+    request.args = [
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key.clone(), "-out", certificate.clone(), "-days", "2",
+        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+    ]
+    let _ = std.sys.Process.run(request)?
+    // A free port: the system gave it to a listener that is closed again.
+    let probe = listen_locally()?
+    let port = std.sys.Net.local_port(probe) ?? 0
+    std.sys.Net.close_quiet(move probe)
+    let upstream = std.sys.Net.local_port(listener)?
+    let front = std.sys.command("bash")
+    front.args = [
+        "-c", "exec 3<>/dev/tcp/127.0.0.1/$upstream; exec openssl s_server -quiet -accept 127.0.0.1:$port -cert $certificate -key $key <&3 >&3 2>/dev/null",
+    ]
+    let child = std.sys.spawn_io(front, std.sys.SpawnOptions.piped())?
+    let engine = Engine { auth: AuthService { ca_file: certificate }, ..test_engine("wss://127.0.0.1:$port/transcribe") }
+    let limit = std.sys.Clock.now() + 5 * NS_PER_S
+    while std.sys.Clock.now() < limit {
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    TlsFront { child: move child, engine }
+}
+
+test "a session over TLS works with a trusted certificate and is refused without" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = listen_locally()?
+        defer std.sys.Net.close_quiet(move listener)
+        let front = start_tls(listener, dir.path())?
+        let gate = std.sync.WaitFlag.new()
+        let untrusting = Engine { auth: AuthService {}, ..front.engine.clone() }
+        scope {
+            let server = fork { serve_session(listener, Script { on_flush: [.Chunked("Over TLS")] }, gate) }
+            let refused = try untrusting.transcribe(ramp(512), 16_000)
+            let outcome = try front.engine.transcribe(ramp(512), 16_000)
+            front.child.abort()
+            let _ = std.tasks.Task.join_ok(move server)
+            assert refused is .Err(.ConnectionFailed(why)) && why.contains("certificate")
+            assert outcome == .Ok(Transcript { text: "Over TLS" })
+        }
+    }
+}

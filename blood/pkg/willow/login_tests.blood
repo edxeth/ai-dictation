@@ -1,0 +1,366 @@
+namespace lad.willow
+
+// Every test has its own temporary state folder and a made-up environment, so none can reach the
+// user's login. The sign-in service is a local server.
+
+priv const FAR_FUTURE: f64 = 4_000_000_000.0
+
+priv fn env_of(move dir: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("XDG_STATE_HOME", dir)])?
+}
+
+/// Writes a file that others can read, as another client may leave it.
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// The file of the willow-linux client: the login as JSON text inside JSON.
+priv fn nested(login: str) -> str { "{\"theme\":\"dark\",\"sb-db-auth-token\":${std.json.encode(login)}}" }
+
+priv const LEGACY: str = r#"{"access_token":"legacy-access","refresh_token":"legacy-refresh","provider_token":"must-not-be-copied","expires_at":4000000000,"user":{"id":"legacy-user","email":"private@example.com"}}"#
+
+priv fn login_of(access: str, refresh: str, expires_at: f64) -> Login {
+    Login { access_token: access.clone(), refresh_token: .Some(refresh.clone()), expires_at: .Some(expires_at), user_id: .Some("user-123") }
+}
+
+priv fn permissions(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.mode & 0o777
+}
+
+priv fn service_at(listener: std.os.Fd) -> AuthService needs { std.sys.Net } fails { std.sys.IoError } {
+    AuthService { url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/auth/v1" }
+}
+
+/// The service's answer to a refresh or a sign-in.
+priv fn token_answer(n: u64) -> (str, str) {
+    ("200 OK", "{\"access_token\":\"access-$n\",\"refresh_token\":\"refresh-$n\",\"expires_at\":4000000000,\"provider_token\":\"no\",\"user\":{\"id\":\"user-123\",\"email\":\"private@example.com\"}}")
+}
+
+test "a legacy login is copied once to a private file with only the four fields the app needs" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let legacy = dir.join("willow-linux/supabase-session.json")?
+        let owned = dir.join("local-ai-dictation/willow-session.json")?
+        put_file(legacy, nested(LEGACY))?
+        provide { std.sys.Env.Fixed(env_of(dir.path())?) } {
+            assert find_login()? == owned
+            let copied = Login { access_token: "legacy-access", refresh_token: .Some("legacy-refresh"), expires_at: .Some(FAR_FUTURE), user_id: .Some("legacy-user") }
+            assert read_login(owned)? == copied
+            let text = std.sys.Fs.read_text(owned)?
+            assert !text.contains("must-not-be-copied") && !text.contains("private@example.com")
+            assert permissions(owned)? == 0o600
+            assert permissions(dir.join("local-ai-dictation")?)? == 0o700
+
+            // From now on the app's own file counts.
+            put_file(legacy, nested(LEGACY.replace("legacy-access", "changed")))?
+            assert find_login()? == owned
+            assert read_login(owned)? == copied
+        }
+    }
+}
+
+test "an imported login file is stored privately without its other fields" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        put_file(dir.join("official.json")?, LEGACY)?
+        put_file(dir.join("no-refresh.json")?, r#"{"access_token":"a"}"#)?
+        provide { std.sys.Env.Fixed(env_of(dir.path())?) } {
+            let path = import_login(dir.join("official.json")?)?
+            assert path == dir.join("local-ai-dictation/willow-session.json")?
+            assert read_login(path)?.user_id == .Some("legacy-user")
+            assert !std.sys.Fs.read_text(path)?.contains("must-not-be-copied")
+            assert permissions(path)? == 0o600
+
+            // It could not be kept alive, so it does not replace a good one.
+            assert (try import_login(dir.join("no-refresh.json")?)) is .Err(.SignInNeeded(_))
+            assert read_login(path)?.access_token == "legacy-access"
+        }
+    }
+}
+
+test "without a usable login the engine does not open and the message says how to sign in" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let owned = dir.join("local-ai-dictation/willow-session.json")?
+        provide { std.sys.Env.Fixed(env_of(dir.path())?) } {
+            assert (try Engine.open()) is .Err(.SignInNeeded(text)) && text.contains("willow-session login")
+
+            // A link could lead a write to another file.
+            put_file(dir.join("elsewhere.json")?, LEGACY)?
+            std.sys.Fs.make_dir_all(dir.join("local-ai-dictation")?)?
+            std.sys.Fs.symlink(dir.join("elsewhere.json")?, owned)?
+            assert (try check_login()) is .Err(.SignInNeeded(_))
+            std.sys.Fs.remove(owned)?
+
+            put_file(owned, r#"{"theme":"dark"}"#)?
+            assert (try check_login()) is .Err(.SignInNeeded(text)) && text.contains("access token")
+
+            put_file(owned, "{\"access_token\": \"secret-part")?
+            assert (try check_login()) is .Err(.LoginFailed(text)) && !text.contains("secret-part")
+
+            // Ended, and nothing to refresh it with.
+            put_file(owned, r#"{"access_token":"a","expires_at":1}"#)?
+            assert (try check_login()) is .Err(.SignInNeeded(text)) && text.contains("expired")
+            std.sys.Fs.remove(owned)?
+            put_file(dir.join("willow-linux/supabase-session.json")?, nested(r#"{"access_token":"a","expires_at":1}"#))?
+            assert (try check_login()) is .Err(.SignInNeeded(text)) && text.contains("refresh token")
+        }
+    }
+}
+
+test "a token in the environment is used as it is and never stored" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let env = std.sys.EnvMap.from([("XDG_STATE_HOME", dir.path()), ("WILLOW_ACCESS_TOKEN", " environment-token "), ("WILLOW_USER_ID", "env-user")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            check_login()?
+            let expected = Login { access_token: "environment-token", user_id: .Some("env-user") }
+            assert Engine.open()?.login is .Token(login) && login == expected
+            assert std.sys.Fs.list(dir.path())?.is_empty()
+        }
+    }
+}
+
+test "a session loads its login from the state folder, refreshes it, streams and returns the text" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let service = listen_locally()?
+        defer std.sys.Net.close_quiet(move service)
+        let willow = listen_locally()?
+        defer std.sys.Net.close_quiet(move willow)
+        let legacy = nested(std.json.encode(login_of("access-0", "refresh-0", 1.0)))
+        put_file(dir.join("willow-linux/supabase-session.json")?, legacy)?
+        let env = std.sys.EnvMap.from([("XDG_STATE_HOME", dir.path()), ("WILLOW_TRANSCRIBE_URL", ws_url(willow)?)])?
+        let gate = std.sync.WaitFlag.new()
+        provide { std.sys.Env.Fixed(move env) } {
+            let engine = Engine { auth: service_at(service)?, ..Engine.open()? }
+            scope {
+                let tokens = fork { serve_http(service, [token_answer(1)]) }
+                let server = fork { serve_session(willow, Script { on_flush: [.Text("Signed in")] }, gate) }
+                let first = try engine.transcribe(ramp(512), 16_000)
+                let seen = std.tasks.Task.join_ok(move server)
+                let again = fork { serve_session(willow, Script { on_flush: [.Text("Still signed in")] }, gate) }
+                // The service answers one refresh only, so a second one would fail.
+                let second = try engine.transcribe(ramp(512), 16_000)
+                let seen_again = std.tasks.Task.join_ok(move again)
+                let requests = std.tasks.Task.join_ok(move tokens)
+                assert first == .Ok(Transcript { text: "Signed in" })
+                assert second == .Ok(Transcript { text: "Still signed in" })
+                assert header(seen.request, "authorization") == "Bearer access-1"
+                assert header(seen_again.request, "authorization") == "Bearer access-1"
+                assert requests.len() == 1
+                assert requests[0].0.starts_with("POST /auth/v1/token?grant_type=refresh_token HTTP/1.1")
+                assert requests[0].1 == r#"{"refresh_token":"refresh-0"}"#
+            }
+        }
+    }
+}
+
+test "a refresh changes only the login in its file, and makes file and lock private" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let service = listen_locally()?
+        defer std.sys.Net.close_quiet(move service)
+        let auth = service_at(service)?
+        let path = dir.join("supabase-session.json")?
+        put_file(path, nested(LEGACY.replace("4000000000", "1")))?
+        scope {
+            let tokens = fork { serve_http(service, [token_answer(1)]) }
+            let fresh = try fresh_login(path, auth)
+            let _ = std.tasks.Task.join_ok(move tokens)
+            assert fresh == .Ok(login_of("access-1", "refresh-1", FAR_FUTURE))
+        }
+        let expected = LEGACY.replace("legacy-access", "access-1").replace("legacy-refresh", "refresh-1").replace("legacy-user", "user-123")
+        let stored = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        assert text_at(stored, "theme") == .Some("dark")
+        let inner = std.json.Value.parse(text_at(stored, "sb-db-auth-token") ?? "")?
+        assert number_at(inner, "expires_at") == .Some(FAR_FUTURE)
+        for key in ["access_token", "refresh_token", "provider_token"] {
+            assert text_at(inner, key) == text_at(std.json.Value.parse(expected)?, key)
+        }
+        assert inner.get_view("user") is .Some(user) && text_at(user, "id") == .Some("user-123") && text_at(user, "email") == .Some("private@example.com")
+        assert permissions(path)? == 0o600
+        assert permissions(dir.join(".supabase-session.json.lock")?)? == 0o600
+    }
+}
+
+// Willow replaces the refresh token at every use and revokes the login when one is used twice.
+test "processes that share a login refresh it once, and later with the token saved last" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let service = listen_locally()?
+        defer std.sys.Net.close_quiet(move service)
+        let auth = service_at(service)?
+        let path = dir.join("willow-session.json")?
+        put_file(path, std.json.encode(login_of("access-0", "refresh-0", 1.0)))?
+        scope {
+            let tokens = fork { serve_http(service, [token_answer(1), token_answer(2)]) }
+            let a = fork { try fresh_login(path, auth) }
+            let b = fork { try fresh_login(path, auth) }
+            let c = try fresh_login(path, auth)
+            let expected: Result<Login, Error> = .Ok(login_of("access-1", "refresh-1", FAR_FUTURE))
+            let a_login = std.tasks.Task.join_ok(move a)
+            let b_login = std.tasks.Task.join_ok(move b)
+            // That one ends as well.
+            let saved = try put_file(path, std.json.encode(login_of("access-1", "refresh-1", 1.0)))
+            let later = try fresh_login(path, auth)
+            let requests = std.tasks.Task.join_ok(move tokens)
+            assert a_login == expected && b_login == expected && c == expected
+            assert saved.is_ok()
+            assert later == .Ok(login_of("access-2", "refresh-2", FAR_FUTURE))
+            assert requests[0].1 == r#"{"refresh_token":"refresh-0"}"#
+            assert requests[1].1 == r#"{"refresh_token":"refresh-1"}"#
+        }
+        assert read_login(path)? == login_of("access-2", "refresh-2", FAR_FUTURE)
+    }
+}
+
+/// Answers one refresh, but only after the gate opens. `asked` is set when the request is there.
+priv fn serve_slowly(listener: std.os.Fd, asked: std.sync.WaitFlag, gate: std.sync.WaitFlag) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+    asked.notify_all()
+    let _ = gate.wait_timeout(5 * NS_PER_S)
+    let peer = Peer { fd: move fd, received: std.bytes.Bytes.new(), seen: Seen {} }
+    let _ = try answer_http(mut peer, "200 OK", token_answer(1).1)
+    let Peer { fd, .. } = move peer
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Whether a process that wants to write the login has to wait now.
+priv fn lock_is_held(path: str) -> bool needs { std.sys.Fs } {
+    let lock_path = path.replace("willow-session.json", ".willow-session.json.lock")
+    let fd = std.sys.Fs.open(lock_path, .ReadWriteNoFollow) catch { std.sys.IoError { .. } => return false }
+    let taken = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+    std.sys.Fs.close_quiet(move fd)
+    taken is .Err(e) && e.kind is .WouldBlock
+}
+
+test "a sign-in during a refresh is kept, and a cancel during a refresh does not lose the login" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let service = listen_locally()?
+        defer std.sys.Net.close_quiet(move service)
+        let path = dir.join("local-ai-dictation/willow-session.json")?
+        provide { std.sys.Env.Fixed(env_of(dir.path())?) } {
+            let engine = Engine { login: .File(path.clone()), auth: service_at(service)?, endpoint: "ws://127.0.0.1:1/" }
+            for signs_in in [false, true] {
+                put_file(path, std.json.encode(login_of("access-0", "refresh-0", 1.0)))?
+                let asked = std.sync.WaitFlag.new()
+                let gate = std.sync.WaitFlag.new()
+                let stream = engine.stream()?
+                scope {
+                    let tokens = fork { serve_slowly(service, asked, gate) }
+                    let running = fork { stream.run() }
+                    let refreshing = asked.wait_timeout(2 * NS_PER_S)
+                    stream.cancel()
+                    let outcome = try stream.finish(.None)
+                    let sign_in = fork { if signs_in { (try save_login(login_of("login-access", "login-refresh", FAR_FUTURE))).is_ok() } else { true } }
+                    let locked = lock_is_held(path)
+                    gate.notify_all()
+                    std.tasks.Task.join_ok(move running)
+                    std.tasks.Task.join_ok(move tokens)
+                    assert std.tasks.Task.join_ok(move sign_in)
+                    assert refreshing && locked && outcome == .Err(.Cancelled)
+                }
+                Stream.release(move stream)
+                let expected = if signs_in { login_of("login-access", "login-refresh", FAR_FUTURE) } else { login_of("access-1", "refresh-1", FAR_FUTURE) }
+                assert read_login(path)? == expected
+            }
+        }
+    }
+}
+
+test "a late copy of the legacy login does not replace the one that another process refreshed" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("local-ai-dictation/willow-session.json")?
+        // Both processes read the legacy file before either had the lock.
+        copy_login(login_of("access-0", "refresh-0", 1.0), path)?
+        write_login(path, login_of("access-1", "refresh-1", FAR_FUTURE))?
+        copy_login(login_of("access-0", "refresh-0", 1.0), path)?
+        assert read_login(path)? == login_of("access-1", "refresh-1", FAR_FUTURE)
+    }
+}
+
+test "a rejected refresh asks to sign in, and a failing service does not" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let service = listen_locally()?
+        defer std.sys.Net.close_quiet(move service)
+        let auth = service_at(service)?
+        let old = login_of("old", "old-refresh", 1.0)
+        scope {
+            let tokens = fork { serve_http(service, [("400 Bad Request", r#"{"error":"Invalid Refresh Token: refresh token has expired"}"#), ("503 Service Unavailable", "")]) }
+            let rejected = try refresh(old, auth)
+            let unavailable = try refresh(old, auth)
+            let _ = std.tasks.Task.join_ok(move tokens)
+            assert rejected is .Err(.SignInNeeded(text)) && text.contains("willow-session login") && text.contains("Invalid Refresh Token")
+            assert unavailable is .Err(.LoginFailed(text)) && text.contains("Could not refresh Willow login: HTTP 503")
+        }
+    }
+}
+
+test "a login without an end time ends expires_in seconds from now" {
+    provide { std.sys.Clock.Fixed } {
+        // This clock stands at 0.
+        let login = login_from_answer(r#"{"access_token":"a","refresh_token":"r","expires_in":3600,"user":{"id":"u"}}"#, "none")?
+        assert login.expires_at == .Some(3600.0)
+        assert !needs_refresh(login)
+        assert needs_refresh(login_of("a", "r", 60.0)) && !needs_refresh(login_of("a", "r", 61.0))
+    }
+}
+
+test "the Google sign-in opens a PKCE address, exchanges the code and stores the login" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        // The example of RFC 7636, appendix B.
+        let rfc = authorize_url(AuthService {}, "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        assert rfc == "https://db.willowvoice.com/auth/v1/authorize?provider=google&redirect_to=https%3A%2F%2Fwillowvoice.com%2Fsuccess-open-app&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=s256"
+
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let service = listen_locally()?
+        defer std.sys.Net.close_quiet(move service)
+        let auth = service_at(service)?
+        provide { std.sys.Env.Fixed(env_of(dir.path())?) } {
+            let sign_in = SignIn.start(auth)?
+            let owned = login_path()?
+            assert sign_in.url == authorize_url(auth, sign_in.verifier)
+            assert SignIn.start(auth)?.url != sign_in.url
+            scope {
+                let tokens = fork { serve_http(service, [token_answer(1)]) }
+                let saved = try sign_in.finish(" https://willowvoice.com/success-open-app?state=1&code=oauth%2Dcode#done\n", auth)
+                let requests = std.tasks.Task.join_ok(move tokens)
+                assert saved == .Ok(owned.clone())
+                assert requests[0].0.starts_with("POST /auth/v1/token?grant_type=pkce HTTP/1.1")
+                assert header(requests[0].0, "apikey") == auth.api_key
+                assert requests[0].1 == "{\"auth_code\":\"oauth-code\",\"code_verifier\":\"${sign_in.verifier}\"}"
+            }
+            assert read_login(owned)? == login_of("access-1", "refresh-1", FAR_FUTURE)
+        }
+    }
+}
+
+test "a callback address from elsewhere, with an error or without a code is refused" {
+    let refusals = [
+        ("https://attacker.example/success-open-app?code=stolen", "success URL from willowvoice.com"),
+        ("https://willowvoice.com.attacker.example/success-open-app?code=stolen", "success URL from willowvoice.com"),
+        ("http://willowvoice.com/success-open-app?code=c", "success URL from willowvoice.com"),
+        ("willow://login-callback?error=denied&error_description=Not+allowed", "Willow login failed: Not allowed"),
+        ("https://willowvoice.com/success-open-app?code=", "authorization code"),
+    ]
+    for refusal in refusals {
+        assert (try callback_code(refusal.0)) is .Err(.LoginFailed(text)) && text.contains(refusal.1)
+    }
+    assert callback_code("willow://login-callback?code=app-code")? == "app-code"
+}

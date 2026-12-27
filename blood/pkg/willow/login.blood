@@ -1,0 +1,442 @@
+namespace lad.willow
+
+priv const SIGN_IN_HINT: str = "Run `local-ai-dictation willow-session login`"
+
+priv const REDIRECT_URL: str = "https://willowvoice.com/success-open-app"
+
+priv const POST_TIMEOUT_MS: i64 = 8000
+
+priv const MAX_ANSWER_BYTES: u64 = 256 * 1024
+
+/// A login this close to its end is refreshed first.
+priv const REFRESH_BEFORE_S: f64 = 60.0
+
+/// The Willow account that a session uses. The login file holds it as JSON with these names.
+@derive(Eq, std.Json)
+pub struct Login {
+    pub access_token: str
+    pub refresh_token: Option<str> = .None
+    /// Unix time in seconds.
+    pub expires_at: Option<f64> = .None
+    pub user_id: Option<str> = .None
+}
+
+/// The sign-in service (Supabase). Only tests need another `url`.
+pub struct AuthService {
+    pub url: str = "https://db.willowvoice.com/auth/v1"
+    /// Public by design: it names Willow's project and is part of every client.
+    pub api_key: str = "sb_publishable_zK_SHENTsKCbRZP0-1mkeA_HUlYW4wM"
+    /// Extra certificate authorities (PEM); empty for the system's.
+    pub ca_file: str = ""
+}
+
+/// Where this app keeps its login: `$XDG_STATE_HOME/local-ai-dictation/willow-session.json`.
+pub fn login_path() -> str needs { std.sys.Env } fails { Error } {
+    std.path.join(state_home()?, "local-ai-dictation/willow-session.json")
+}
+
+/// Where the willow-linux client keeps its login.
+priv fn legacy_login_path() -> str needs { std.sys.Env } fails { Error } {
+    std.path.join(state_home()?, "willow-linux/supabase-session.json")
+}
+
+priv fn state_home() -> str needs { std.sys.Env } fails { Error } {
+    if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(dir) { return dir.clone() }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { return std.path.join(home, ".local/state") }
+    fail .LoginFailed("Neither XDG_STATE_HOME nor HOME is set, so the Willow session has no place")
+}
+
+/// The path of the stored login, after checking that there is one. A login of the willow-linux
+/// client is copied to `login_path()` first.
+pub fn find_login() -> str needs { std.sys.Env, std.sys.Fs, Native } fails { Error } {
+    let path = login_path()?
+    let legacy = legacy_login_path()?
+    if is_plain_file(path) || !is_plain_file(legacy) {
+        let _ = read_login(path)?
+        return path
+    }
+    let found = read_login(legacy)?
+    require_refresh_token(found)?
+    copy_login(found, path)?
+    path
+}
+
+/// Stores `login`, read from the legacy file, unless `path` has one by now: another process can
+/// have copied and refreshed it since, and that login is newer.
+priv fn copy_login(login: Login, path: str) needs { std.sys.Fs, Native } fails { Error } {
+    let lock = lock_login(path)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if !is_plain_file(path) { write_login(path, login)? }
+}
+
+/// Fails unless a session could start: no login, or one that ended and cannot be refreshed.
+pub fn check_login() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Native } fails { Error } {
+    if token_from_env() is .Some(_) { return }
+    let login = read_login(find_login()?)?
+    if needs_refresh(login) && login.refresh_token.is_none() { fail expired() }
+}
+
+/// Copies the login in `source`, a JSON file of another Willow client, to `login_path()` and
+/// returns that path. Only the four fields of `Login` are copied.
+pub fn import_login(source: str) -> str needs { std.sys.Env, std.sys.Fs, Native } fails { Error } {
+    save_login(read_login(source)?)?
+}
+
+/// Stores `login` for this user only, and returns the path.
+priv fn save_login(login: Login) -> str needs { std.sys.Env, std.sys.Fs, Native } fails { Error } {
+    require_refresh_token(login)?
+    let path = login_path()?
+    let lock = lock_login(path)?
+    defer std.sys.Fs.close_quiet(move lock)
+    write_login(path, login)?
+    path
+}
+
+/// `$WILLOW_ACCESS_TOKEN` as a login, which is used as it is and never stored or refreshed.
+priv fn token_from_env() -> Option<Login> needs { std.sys.Env } {
+    let token = (std.sys.Env.var("WILLOW_ACCESS_TOKEN") ?? "").trim()
+    if token.is_empty() { return .None }
+    let user = (std.sys.Env.var("WILLOW_USER_ID") ?? "").trim()
+    .Some(Login { access_token: token, user_id: non_empty(user) })
+}
+
+priv fn non_empty(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+priv fn is_plain_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(stat) => stat.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn read_login(path: str) -> Login needs { std.sys.Fs } fails { Error } {
+    let .Some(login) = find_in(read_json(path)?) else {
+        fail .SignInNeeded("Willow session at $path does not contain an access token; log in again with `local-ai-dictation willow-session login`")
+    }
+    login
+}
+
+priv fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    if !is_plain_file(path) {
+        fail .SignInNeeded("Willow session required. $SIGN_IN_HINT or import a session. Session not found at $path")
+    }
+    try { std.json.Value.parse(std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { kind, .. } => fail .LoginFailed("Could not read Willow session at $path: $kind")
+        std.Malformed { .. } => fail .LoginFailed("Could not read Willow session at $path: it is not UTF-8")
+        // The position only: the text around it could be a token.
+        std.json.Bad { .. } => fail .LoginFailed("Could not read Willow session at $path: it is not JSON")
+    }
+}
+
+/// The first login anywhere in `value`. Willow's clients nest it, also as JSON inside a string.
+priv fn find_in(value: std.json.Value) -> Option<Login> {
+    match value {
+        .Str(text) => match try std.json.Value.parse(text) {
+            .Ok(inner) => find_in(inner)
+            .Err(_) => .None
+        }
+        .List(items) => {
+            for item in items.view_of() {
+                if find_in(item) is .Some(found) { return .Some(found.clone()) }
+            }
+            .None
+        }
+        .Object { values, .. } => {
+            if text_at(value, "access_token") is .Some(token) {
+                let user = value.get_view("user")
+                let user_id = if user is .Some(u) && u.is_object() { text_at(u, "id") } else { text_at(value, "user_id") }
+                return .Some(Login {
+                    access_token: token.clone()
+                    refresh_token: text_at(value, "refresh_token")
+                    expires_at: number_at(value, "expires_at")
+                    user_id
+                })
+            }
+            for item in values.view_of() {
+                if find_in(item) is .Some(found) { return .Some(found.clone()) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn text_at(object: std.json.Value, key: str) -> Option<str> {
+    let text = object.get_view(key)?.as_str()?
+    non_empty(text)
+}
+
+priv fn number_at(object: std.json.Value, key: str) -> Option<f64> { object.get_view(key)?.as_f64() }
+
+priv fn needs_refresh(login: Login) -> bool needs { std.sys.Clock } {
+    login.expires_at is .Some(at) && at <= unix_now() + REFRESH_BEFORE_S
+}
+
+priv fn unix_now() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0 }
+
+priv fn expired() -> Error {
+    .SignInNeeded("Willow session expired. $SIGN_IN_HINT or import a fresh session.")
+}
+
+priv fn require_refresh_token(login: Login) fails { Error } {
+    if login.refresh_token.is_none() {
+        fail .SignInNeeded("Willow session does not contain a refresh token; run `local-ai-dictation willow-session login` to create a refreshable session")
+    }
+}
+
+/// Holds the lock on the login file until the descriptor is closed.
+///
+/// Several processes can share the file: the bridge, a CLI run, the Python app. Willow replaces the
+/// refresh token at every use and revokes the whole login when one is used twice, so every write
+/// (sign-in, import, copy, refresh) holds this lock, which is the one the Python app takes.
+priv fn lock_login(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let dir = std.path.parent(path) ?? "."
+    let name = std.path.file_name(path) ?? path.clone()
+    let lock_path = std.path.join(dir, ".$name.lock")
+    let taken = try {
+        make_private_dir(dir)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        fd
+    } catch { std.sys.IoError { kind, .. } => fail .LoginFailed("Could not lock the Willow session with $lock_path: $kind") }
+    taken
+}
+
+priv fn make_private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    std.sys.Fs.make_dir_all(std.path.parent(dir) ?? ".")?
+    let made = try std.sys.Fs.create_dir_mode(dir, 0o700)
+    // Another process can have made it meanwhile.
+    if made is .Err(e) && !(e.kind is .Exists) { fail e.clone() }
+}
+
+/// The caller holds the lock.
+priv fn write_login(path: str, login: Login) needs { std.sys.Fs, Native } fails { Error } {
+    let dir = std.path.parent(path) ?? "."
+    try {
+        provide { std.mem.Arena } { let _ = Native.chmod(std.ffi.CStr.from_str(dir)?, 0o700)? }
+    } catch { _ => fail .LoginFailed("Could not make $dir private") }
+    write_private(path, std.json.encode(login))?
+}
+
+priv fn json_text(text: Option<str>) -> std.json.Value {
+    match text { .Some(t) => .Str(t.clone()), .None => .Null }
+}
+
+/// Replaces `path` in one step with a file that only this user can read.
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        let file = std.sys.AtomicFile.create(path, 0o600)?
+        if (try file.write_all("$text\n")) is .Err(e) {
+            std.sys.AtomicFile.abort(move file)
+            fail e
+        }
+        std.sys.AtomicFile.commit_durable(move file, .Stable)?
+    } catch { std.sys.IoError { kind, .. } => fail .LoginFailed("Could not save the Willow session at $path: $kind") }
+}
+
+/// The login in `path`, refreshed first when it is about to end.
+priv fn fresh_login(path: str, auth: AuthService) -> Login
+    needs { std.sys.Fs, std.sys.Clock, Native } fails { Error } {
+    let login = read_login(path)?
+    if !needs_refresh(login) { return login }
+    let lock = lock_login(path)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Another process can have refreshed it, or the user signed in again, before the lock.
+    let document = read_json(path)?
+    let stored = find_in(document) ?? login
+    if !needs_refresh(stored) { return stored }
+    let fresh = refresh(stored, auth)?
+    if replace_login(document, stored.access_token, fresh) is .Some(updated) { write_private(path, updated.encode())? }
+    if fresh.user_id.is_none() { fresh.user_id = stored.user_id.clone() }
+    fresh
+}
+
+/// `value` with the login that has `old_token` replaced and everything else kept; `.None` when it
+/// holds no such login.
+priv fn replace_login(value: std.json.Value, old_token: str, fresh: Login) -> Option<std.json.Value> {
+    match value {
+        .Str(text) => match try std.json.Value.parse(text) {
+            .Ok(inner) => match replace_login(inner, old_token, fresh) {
+                .Some(updated) => .Some(.Str(updated.encode()))
+                .None => .None
+            }
+            .Err(_) => .None
+        }
+        .List(items) => {
+            let updated = items.clone()
+            let changed = replace_each(mut updated, old_token, fresh)
+            if changed { .Some(.List(updated)) } else { .None }
+        }
+        .Object { keys, values } => {
+            let names = keys.clone()
+            let updated = values.clone()
+            let changed = text_at(value, "access_token") == .Some(old_token.clone())
+            if changed {
+                set_member(mut names, mut updated, "access_token", .Str(fresh.access_token.clone()))
+                if fresh.refresh_token.is_some() {
+                    set_member(mut names, mut updated, "refresh_token", json_text(fresh.refresh_token))
+                }
+                if fresh.expires_at is .Some(at) {
+                    set_member(mut names, mut updated, "expires_at", std.json.Value.from_f64(at))
+                }
+                if fresh.user_id.is_some() {
+                    for i in 0..names.len() {
+                        if names[i] == "user" && updated[i] is .Object { keys: user_keys, values: user_values } {
+                            let user_names = user_keys.clone()
+                            let user = user_values.clone()
+                            set_member(mut user_names, mut user, "id", json_text(fresh.user_id))
+                            updated[i] = .Object { keys: user_names, values: user }
+                        }
+                    }
+                }
+            } else {
+                changed = replace_each(mut updated, old_token, fresh)
+            }
+            if changed { .Some(.Object { keys: names, values: updated }) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn replace_each(mut items: buf<std.json.Value>, old_token: str, fresh: Login) -> bool {
+    let changed = false
+    for i in 0..items.len() {
+        if replace_login(items[i], old_token, fresh) is .Some(updated) {
+            items[i] = updated.clone()
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn set_member(mut keys: buf<str>, mut values: buf<std.json.Value>, key: str, move value: std.json.Value) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            values[i] = value
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(value)
+}
+
+/// Uses up the refresh token of `login`, so the caller must store what this returns.
+priv fn refresh(login: Login, auth: AuthService) -> Login needs { std.sys.Clock, Native } fails { Error } {
+    let .Some(token) = login.refresh_token else { fail expired() }
+    let answer = post(auth, "refresh_token", std.json.encode(RefreshRequest { refresh_token: token.clone() }))
+    if answer.status == 400 || answer.status == 401 {
+        fail .SignInNeeded("Willow session expired. $SIGN_IN_HINT (${answer.problem()})")
+    }
+    if answer.status != 200 { fail .LoginFailed("Could not refresh Willow login: ${answer.problem()}") }
+    login_from_answer(answer.body, "Willow login refresh returned no session")?
+}
+
+/// An answer of the sign-in service. With status 0 there was none, and `body` says why.
+priv struct Answer {
+    status: i32
+    body: str
+}
+
+@derive(std.Json)
+priv struct RefreshRequest { refresh_token: str }
+
+@derive(std.Json)
+priv struct CodeRequest {
+    auth_code: str
+    code_verifier: str
+}
+
+priv fn post(auth: AuthService, grant: str, request: str) -> Answer needs { Native } {
+    let answer: Vec<u8> = Vec.filled(MAX_ANSWER_BYTES, 0)
+    let len: u64 = 0
+    let status = try {
+        provide { std.mem.Arena } {
+            Native.post_json(
+                std.ffi.CStr.from_str("${auth.url}/token?grant_type=$grant")?,
+                std.ffi.CStr.from_str(auth.api_key)?,
+                std.ffi.CStr.from_str(auth.ca_file)?,
+                request, POST_TIMEOUT_MS, mut answer, mut len,
+            )
+        }
+    } catch { std.Malformed { .. } => return Answer { status: 0, body: "the address holds a NUL byte" } }
+    Answer { status, body: std.text.from_utf8_lossy(answer.view_of()[0..len]) }
+}
+
+/// What went wrong, in the service's words when it gave any.
+priv fn Answer.problem(a: Answer) -> str {
+    if a.status == 0 { return a.body.clone() }
+    let payload = std.json.Value.parse(a.body) ?? std.json.Value.Null
+    for key in ["msg", "message", "error_description", "error"] {
+        if text_at(payload, key) is .Some(detail) && !detail.trim().is_empty() {
+            return "HTTP ${a.status}: ${detail.trim()}"
+        }
+    }
+    "HTTP ${a.status}"
+}
+
+priv fn login_from_answer(body: str, missing: str) -> Login needs { std.sys.Clock } fails { Error } {
+    let payload = std.json.Value.parse(body) catch { _ => fail .LoginFailed(missing.clone()) }
+    let .Some(login) = find_in(payload) else { fail .LoginFailed(missing.clone()) }
+    if login.expires_at.is_none() && number_at(payload, "expires_in") is .Some(seconds) {
+        login.expires_at = .Some(unix_now() + seconds)
+    }
+    login
+}
+
+/// A Google sign-in that waits for the browser (OAuth with PKCE).
+pub struct SignIn {
+    /// The page to open in the browser.
+    pub url: str
+    priv verifier: str
+}
+
+pub fn SignIn.start(auth: AuthService) -> SignIn needs { std.sys.Random } fails { std.os.Errno } {
+    let verifier = std.enc.base64_str(std.sys.Random.bytes(48)?, .UrlNoPad)
+    SignIn { url: authorize_url(auth, verifier), verifier }
+}
+
+priv fn authorize_url(auth: AuthService, verifier: str) -> str {
+    let redirect = ""
+    std.enc.push_percent(mut redirect, REDIRECT_URL, .Form)
+    let challenge = std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+    "${auth.url}/authorize?provider=google&redirect_to=$redirect&code_challenge=$challenge&code_challenge_method=s256"
+}
+
+/// Completes the sign-in with the address that the browser ended on, stores the login and returns
+/// its path.
+pub fn SignIn.finish(s: SignIn, callback_url: str, auth: AuthService) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Native } fails { Error } {
+    let code = callback_code(callback_url)?
+    let answer = post(auth, "pkce", std.json.encode(CodeRequest { auth_code: code, code_verifier: s.verifier.clone() }))
+    if answer.status != 200 { fail .LoginFailed("Could not complete Willow Google login: ${answer.problem()}") }
+    let login = login_from_answer(answer.body, "Willow Google login returned no session")?
+    if login.refresh_token.is_none() { fail .LoginFailed("Willow Google login returned no refreshable session") }
+    save_login(login)?
+}
+
+priv fn callback_code(callback_url: str) -> str fails { Error } {
+    let whole = callback_url.trim().split("#")[0].clone()
+    let base = whole.split("?")[0].clone()
+    if base != REDIRECT_URL && base != "willow://login-callback" && !base.starts_with("willow://login-callback/") {
+        fail .LoginFailed("Willow login callback must be the success URL from willowvoice.com")
+    }
+    let query = if whole.len() > base.len() { whole[base.len() + 1..whole.len()] } else { "" }
+    let problem = query_value(query, "error_description") ?? query_value(query, "error") ?? ""
+    if !problem.is_empty() { fail .LoginFailed("Willow login failed: $problem") }
+    let code = (query_value(query, "code") ?? "").trim()
+    if code.is_empty() { fail .LoginFailed("Willow login callback does not contain an authorization code") }
+    code
+}
+
+priv fn query_value(query: str, key: str) -> Option<str> {
+    for pair in query.split("&") {
+        if pair.starts_with("$key=") && pair.len() > key.len() + 1 {
+            let value = ""
+            std.enc.push_percent_decode_form_lossy(mut value, pair[key.len() + 1..pair.len()])
+            return .Some(value)
+        }
+    }
+    .None
+}

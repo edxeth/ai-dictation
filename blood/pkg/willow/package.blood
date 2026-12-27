@@ -1,0 +1,13 @@
+Package {
+    name: "lad.willow"
+    version: "0.1.0"
+    deps: [Dep { name: "msgpack", source: .Blood, caps: [] }]
+    ffi: Ffi {
+        symbols: ["lad_willow_*", "chmod"]
+        linux: Link {
+            c_sources: ["link.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            libs: ["curl"]
+        }
+    }
+}

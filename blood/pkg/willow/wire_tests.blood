@@ -1,0 +1,172 @@
+namespace lad.willow
+
+// Expected bytes and summaries come from Python: `WillowProtocol.encode` and `_read_result` of
+// v1.6.0, over the msgpack library.
+
+priv fn hex(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
+
+priv fn unhex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+test "outgoing messages have the bytes that the Python client sends" {
+    let out = msgpack.Writer.new()
+    begin_message(mut out, 0, "health_packet")
+    out.write_map_len(0)
+    assert hex(out.view_of()) == "82a373657100a16482a36b6579ad6865616c74685f7061636b6574a46461746180"
+
+    begin_message(mut out, 1, "audio_packet")
+    write_audio(mut out, [1, 32767])
+    assert hex(out.view_of()) == "82a373657101a16482a36b6579ac617564696f5f7061636b6574a464617461c40401 00ff7f".replace(" ", "")
+
+    begin_message(mut out, 300, "flush_packet")
+    out.write_map_len(0)
+    assert hex(out.view_of()) == "82a3736571cd012ca16482a36b6579ac666c7573685f7061636b6574a46461746180"
+}
+
+priv fn reply_of(message: str) -> Reply fails { Error } {
+    let inbox = Inbox { unfinished: [], bytes: 0 }
+    let doc = accept_message(mut inbox, unhex(message))? ?? msgpack.Doc.new()
+    read_reply(doc) ?? Reply { text: "not a result", summary: "", incomplete: false }
+}
+
+test "a result joins paste and save texts and logs types and lengths but no text" {
+    let head = "82a373657101a16482a36b6579ae726573756c745f616374696f6e73a464617461"
+    let mixed = reply_of("${head}9382a474797065a57061737465a474657874a84772c3bcc39f652082a474797065a473617665a474657874a3796f7582a474797065a86f70656e5f617070a474657874a178")?
+    assert mixed.text == "Grüße you"
+    assert mixed.summary == "paste:6, save:3, open_app:1 (skipped)"
+    assert mixed.incomplete
+
+    let nested = reply_of("${head}81a6726573756c7481a7616374696f6e739182a474797065a57061737465a474657874a66e6573746564")?
+    assert nested.text == "nested" && nested.summary == "paste:6" && !nested.incomplete
+
+    // The type "my secret words" could be dictated text.
+    let odd = reply_of("${head}9382a474797065af6d792073656372657420776f726473a474657874a361626381a474797065a5706173746505")?
+    assert odd.text == "" && odd.incomplete
+    assert odd.summary == "unknown:3 (skipped), paste:no text (skipped), unknown:no text (skipped)"
+}
+
+test "an unknown result layout is unreadable, an empty one is just empty" {
+    let head = "82a373657101a16482a36b6579ae726573756c745f616374696f6e73a464617461"
+    let unknown = reply_of("${head}81a87375727072697365a86469637461746564")?
+    assert unknown.incomplete && unknown.summary == "unknown:no text (skipped)"
+    for blank in ["90", "c0"] {
+        let empty = reply_of("$head$blank")?
+        assert !empty.incomplete && empty.summary == "no actions"
+    }
+}
+
+/// Splits `envelope` as Willow does when it is larger than a message may be.
+priv fn split_message(envelope: [u8], seq: u64, id: str, chunk_bytes: u64) -> Vec<Vec<u8>> {
+    let total = (envelope.len() + chunk_bytes - 1) / chunk_bytes
+    let out: Vec<Vec<u8>> = []
+    for index in 0..total {
+        let from = index * chunk_bytes
+        out.push(chunk_message(id, seq, index, total, envelope[from..std.num.min(from + chunk_bytes, envelope.len())]))
+    }
+    out
+}
+
+priv fn chunk_message(id: str, seq: u64, index: u64, total: u64, part: [u8]) -> Vec<u8> {
+    let w = msgpack.Writer.new()
+    w.write_map_len(5)
+    write_text(mut w, "id")
+    write_text(mut w, id)
+    write_text(mut w, "seq")
+    w.write_uint64(seq)
+    write_text(mut w, "idx")
+    w.write_uint64(index)
+    write_text(mut w, "tot")
+    w.write_uint64(total)
+    write_text(mut w, "bin")
+    w.write_bin_header(part.len().to_u32())
+    w.write_raw_bytes(part)
+    w.finish()
+}
+
+test "any audio or text survives encoding, chunking in any order and decoding" (seed: u64, mut t: std.Tape) {
+    let inbox = Inbox { unfinished: [], bytes: 0 }
+    // Two messages at once, so that their chunks mix.
+    let sent: Vec<(str, Vec<u8>)> = []
+    let wires: Vec<Vec<u8>> = []
+    for seq in 0..2 {
+        let w = msgpack.Writer.new()
+        let is_audio = t.bool()
+        let text = t.utf8(400)
+        let bytes = t.bytes(400)
+        begin_message(mut w, seq, if is_audio { "audio_packet" } else { "dictation_result" })
+        if is_audio {
+            w.write_bin_header(bytes.len().to_u32())
+            w.write_raw_bytes(bytes)
+        } else {
+            write_text(mut w, text)
+        }
+        sent.push(if is_audio { ("audio_packet", bytes) } else { ("dictation_result", std.bytes.of_str(text)) })
+        if t.bool() {
+            for wire in split_message(w.view_of(), seq, "id-$seq", t.uint_span(1, 300)) { wires.push(wire.clone()) }
+        } else {
+            wires.push(w.finish())
+        }
+    }
+    let received: Vec<(u64, str, Vec<u8>)> = []
+    while wires.len() > 0 {
+        let wire = wires.swap_remove(t.pick(wires.len()))?
+        if accept_message(mut inbox, wire)? is .Some(doc) {
+            let .Some(body) = message_body(doc) else { fail Error.EmptyResult }
+            let .Some(data) = doc.get(body, "data") else { fail Error.EmptyResult }
+            let bytes = if doc.as_bin(data) is .Some(b) { b.to_vec() } else { std.bytes.of_str(doc.as_str(data) ?? "neither") }
+            let seq = int_field(doc, doc.root(), "seq") ?? -1
+            received.push((seq.to_u64(), message_key(doc)? ?? "", bytes))
+        }
+    }
+    assert received.len() == 2
+    for got in received {
+        assert got.1 == sent[got.0].0
+        assert got.2 == sent[got.0].1
+    }
+    assert inbox.unfinished.is_empty() && inbox.bytes == 0
+}
+
+test "arbitrary bytes are accepted or refused but never trap" (seed: u64, mut t: std.Tape) {
+    let inbox = Inbox { unfinished: [], bytes: 0 }
+    // Damage real messages too: random bytes alone hardly ever get past the first check.
+    let wire = if t.bool() { t.bytes(200) } else { chunk_message(t.ascii(3), t.pick(3), t.pick(4), t.pick(4), t.bytes(40)) }
+    if wire.len() > 0 && t.bool() { wire[t.pick(wire.len())] = t.pick(256).to_u8() }
+    let outcome = try accept_message(mut inbox, wire)
+    if outcome is .Ok(.Some(doc)) {
+        assert message_body(doc).is_some()
+    }
+    assert inbox.bytes <= wire.len()
+}
+
+priv fn refusal(mut inbox: Inbox, wire: [u8]) -> str {
+    match try accept_message(mut inbox, wire) {
+        .Ok(_) => "accepted"
+        .Err(e) => e.message()
+    }
+}
+
+test "chunks that lie about their message are refused and forgotten" {
+    let inbox = Inbox { unfinished: [], bytes: 0 }
+    assert accept_message(mut inbox, chunk_message("a", 1, 0, 3, b"xx"))?.is_none()
+    assert refusal(mut inbox, chunk_message("a", 1, 0, 3, b"xx")).contains("Inconsistent or duplicate")
+    assert inbox.unfinished.is_empty() && inbox.bytes == 0
+    assert refusal(mut inbox, chunk_message("a", 1, 3, 3, b"xx")).contains("Invalid chunk metadata")
+    assert refusal(mut inbox, chunk_message("a", 1, 0, 1025, b"xx")).contains("Invalid chunk metadata")
+
+    // The chunks say sequence 1, the envelope inside says 2.
+    let w = msgpack.Writer.new()
+    begin_message(mut w, 2, "health_packet")
+    w.write_map_len(0)
+    assert refusal(mut inbox, chunk_message("b", 1, 0, 1, w.view_of())).contains("not a matching logical envelope")
+}
+
+test "unfinished chunked messages are limited in number and total size" {
+    let inbox = Inbox { unfinished: [], bytes: 0 }
+    for i in 0..16 { assert accept_message(mut inbox, chunk_message("id-$i", 1, 0, 2, b"x"))?.is_none() }
+    assert refusal(mut inbox, chunk_message("one more", 1, 0, 2, b"x")).contains("Too many incomplete")
+
+    let big = Inbox { unfinished: [], bytes: 0 }
+    let half: Vec<u8> = Vec.filled(5 * 1024 * 1024, 0)
+    assert accept_message(mut big, chunk_message("a", 1, 0, 2, half))?.is_none()
+    assert refusal(mut big, chunk_message("b", 2, 0, 2, half)).contains("exceeds safe byte limit")
+    assert big.bytes == 5 * 1024 * 1024
+}

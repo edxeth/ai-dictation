@@ -1,0 +1,234 @@
+namespace lad.willow
+
+/// The most bytes one message, or all unfinished chunked messages together, may hold.
+priv const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024
+
+priv const MAX_UNFINISHED: u64 = 16
+
+priv const MAX_CHUNKS: i64 = 1024
+
+/// Starts the message `{"seq": seq, "d": {"key": key, "data": ..}}` in `out`. The caller writes the
+/// value of "data" next, and nothing after it.
+priv fn begin_message(mut out: msgpack.Writer, seq: u64, key: str) {
+    out.clear()
+    out.write_map_len(2)
+    write_text(mut out, "seq")
+    out.write_uint64(seq)
+    write_text(mut out, "d")
+    out.write_map_len(2)
+    write_text(mut out, "key")
+    write_text(mut out, key)
+    write_text(mut out, "data")
+}
+
+priv fn write_audio(mut out: msgpack.Writer, samples: [i16]) {
+    out.write_bin_header((samples.len() * 2).to_u32())
+    for sample in samples {
+        let bits = sample.to_u16()
+        out.write_raw_bytes([(bits & 255).to_u8(), (bits >> 8).to_u8()])
+    }
+}
+
+priv fn write_text(mut out: msgpack.Writer, text: str) {
+    out.write_str_header(text.len().to_u32())
+    out.write_raw_bytes(text)
+}
+
+/// A message that Willow split into chunks, until its last chunk came.
+priv struct Unfinished {
+    id: str
+    seq: i64
+    chunks: Vec<Option<Vec<u8>>>
+    missing: u64
+    bytes: u64
+}
+
+/// Puts Willow's messages together. Chunks can come in any order and mixed with other messages.
+priv struct Inbox {
+    unfinished: Vec<Unfinished>
+    bytes: u64
+}
+
+/// Takes one WebSocket message. Returns the envelope it is or completes; its "d" is a map.
+priv fn accept_message(mut inbox: Inbox, message: [u8]) -> Option<msgpack.Doc> fails { Error } {
+    if message.len() > MAX_MESSAGE_BYTES { fail bad_message("Protocol message exceeds safe byte limit") }
+    let doc = decode_message(message)?
+    if message_body(doc) is .Some(_) { return .Some(doc) }
+
+    let root = doc.root()
+    if !(doc.kind(root) is .Map) { fail bad_message("Unknown protocol envelope") }
+    let invalid = bad_message("Invalid chunk metadata")
+    let .Some(id) = text_field(doc, root, "id") else { fail invalid }
+    let .Some(seq) = int_field(doc, root, "seq") else { fail invalid }
+    let .Some(index) = int_field(doc, root, "idx") else { fail invalid }
+    let .Some(total) = int_field(doc, root, "tot") else { fail invalid }
+    let .Some(chunk_node) = doc.get(root, "bin") else { fail invalid }
+    let .Some(chunk) = doc.as_bin(chunk_node) else { fail invalid }
+    if index < 0 || index >= total || total > MAX_CHUNKS { fail invalid }
+
+    let at: u64 = 0
+    while at < inbox.unfinished.len() && inbox.unfinished[at].id != id { at += 1 }
+    if at == inbox.unfinished.len() {
+        if at >= MAX_UNFINISHED { fail bad_message("Too many incomplete chunked messages") }
+        let chunks: Vec<Option<Vec<u8>>> = []
+        for _ in 0..total.to_u64() { chunks.push(.None) }
+        inbox.unfinished.push(Unfinished { id, seq, chunks, missing: total.to_u64(), bytes: 0 })
+    }
+    let slot = index.to_u64()
+    let known = inbox.unfinished[at].chunks.len()
+    if inbox.unfinished[at].seq != seq || known != total.to_u64() || inbox.unfinished[at].chunks[slot].is_some() {
+        drop_unfinished(mut inbox, at)
+        fail bad_message("Inconsistent or duplicate protocol chunk")
+    }
+    if inbox.bytes + chunk.len() > MAX_MESSAGE_BYTES {
+        drop_unfinished(mut inbox, at)
+        fail bad_message("Chunked message exceeds safe byte limit")
+    }
+    inbox.unfinished[at].chunks[slot] = .Some(chunk.to_vec())
+    inbox.unfinished[at].missing -= 1
+    inbox.unfinished[at].bytes += chunk.len()
+    inbox.bytes += chunk.len()
+    if inbox.unfinished[at].missing > 0 { return .None }
+
+    let joined = std.bytes.Bytes.with_capacity(inbox.unfinished[at].bytes)
+    for part in inbox.unfinished[at].chunks {
+        if part is .Some(bytes) { joined.push_bytes(bytes) }
+    }
+    drop_unfinished(mut inbox, at)
+    let envelope = decode_message(joined)?
+    if message_body(envelope).is_none() || int_field(envelope, envelope.root(), "seq") != .Some(seq) {
+        fail bad_message("Chunk payload is not a matching logical envelope")
+    }
+    .Some(envelope)
+}
+
+priv fn drop_unfinished(mut inbox: Inbox, at: u64) {
+    inbox.bytes -= inbox.unfinished[at].bytes
+    let id = inbox.unfinished[at].id.clone()
+    inbox.unfinished.retain { u => u.id != id }
+}
+
+/// The failure for a message that breaks the protocol.
+priv fn bad_message(what: str) -> Error { .Failed("Willow transcription failed: $what") }
+
+priv fn decode_message(bytes: [u8]) -> msgpack.Doc fails { Error } {
+    msgpack.decode_doc(bytes) catch { e => fail bad_message("Willow sent a message that is not MessagePack ($e)") }
+}
+
+/// The map under "d".
+priv fn message_body(doc: msgpack.Doc) -> Option<msgpack.Node> {
+    let root = doc.root()
+    if !(doc.kind(root) is .Map) { return .None }
+    let body = doc.get(root, "d")?
+    if doc.kind(body) is .Map { .Some(body) } else { .None }
+}
+
+priv fn text_field(doc: msgpack.Doc, map: msgpack.Node, key: str) -> Option<str> {
+    doc.as_str(doc.get(map, key)?)
+}
+
+priv fn int_field(doc: msgpack.Doc, map: msgpack.Node, key: str) -> Option<i64> {
+    doc.as_int64(doc.get(map, key)?)
+}
+
+/// The message's key; fails when Willow reports an error with it.
+priv fn message_key(doc: msgpack.Doc) -> Option<str> fails { Error } {
+    let .Some(body) = message_body(doc) else { return .None }
+    let key = text_field(doc, body, "key")
+    if key == .Some("error") {
+        let detail = match doc.get(body, "data") {
+            .Some(data) => doc.as_str(data) ?? "${doc.to_value(data)}"
+            .None => "no details"
+        }
+        fail .Failed("Willow protocol error: $detail")
+    }
+    key
+}
+
+/// A result that Willow sent.
+priv struct Reply {
+    text: str
+    /// Action types and text lengths, never text.
+    summary: str
+    /// Willow sent a part that this client cannot read.
+    incomplete: bool
+}
+
+/// The result in the message; `.None` when it is another message.
+priv fn read_reply(doc: msgpack.Doc) -> Option<Reply> {
+    let body = message_body(doc)?
+    let key = text_field(doc, body, "key")?
+    if key != "dictation_result" && key != "result_actions" { return .None }
+    let reply = Reply { text: "", summary: "", incomplete: false }
+    let data = doc.get(body, "data")
+    match find_actions(doc, data) {
+        .Some(actions) => {
+            let actions_left = doc.array_iter(actions)
+            while actions_left.next() is .Some(action) { read_action(doc, action, mut reply) }
+        }
+        // An unknown layout counts as one unreadable action.
+        .None => if data is .Some(node) && !is_blank_value(doc, node) { read_action(doc, node, mut reply) }
+    }
+    if reply.summary.is_empty() { reply.summary = "no actions" }
+    .Some(reply)
+}
+
+/// The list of actions: "data" itself, `data.actions` or `data.result.actions`.
+priv fn find_actions(doc: msgpack.Doc, data: Option<msgpack.Node>) -> Option<msgpack.Node> {
+    let node = data?
+    if doc.kind(node) is .Array { return .Some(node) }
+    if !(doc.kind(node) is .Map) { return .None }
+    if doc.get(node, "actions") is .Some(actions) && doc.kind(actions) is .Array { return .Some(actions) }
+    let result = doc.get(node, "result")?
+    if !(doc.kind(result) is .Map) { return .None }
+    let actions = doc.get(result, "actions")?
+    if doc.kind(actions) is .Array { .Some(actions) } else { .None }
+}
+
+priv fn is_blank_value(doc: msgpack.Doc, node: msgpack.Node) -> bool {
+    match doc.kind(node) {
+        .Nil => true
+        .Bool => doc.as_bool(node) == .Some(false)
+        .Str | .Bin | .Map => doc.len(node) == 0
+        _ => false
+    }
+}
+
+priv fn read_action(doc: msgpack.Doc, action: msgpack.Node, mut reply: Reply) {
+    let kind = "unknown"
+    let text: Option<str> = .None
+    if doc.kind(action) is .Map {
+        if text_field(doc, action, "type") is .Some(name) && is_loggable(name) { kind = name.clone() }
+        text = text_field(doc, action, "text")
+    }
+    if !reply.summary.is_empty() { reply.summary.push(", ") }
+    reply.summary.push(kind)
+    match text {
+        .Some(t) => reply.summary.push(":${count_chars(t)}")
+        .None => reply.summary.push(":no text")
+    }
+    if (kind == "paste" || kind == "save") && text is .Some(t) {
+        reply.text.push(t)
+    } else {
+        reply.summary.push(" (skipped)")
+        reply.incomplete = true
+    }
+}
+
+/// Whether an action type may be logged; anything else could hold dictated text.
+priv fn is_loggable(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len() == 0 || bytes.len() > 32 || !is_letter(bytes[0]) { return false }
+    for b in bytes {
+        if !is_letter(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn count_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}

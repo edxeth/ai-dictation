@@ -1,0 +1,25 @@
+namespace lad.willow
+
+/// The C half of this package (`link.c`) and `chmod`. A program or a test provides it, like any
+/// service: `provide { lad.willow.Native }`.
+pub shareable extern service Native {
+    fn link_new() -> Option<Link> = "lad_willow_link_new";
+    fn link_free(l: Link) = "lad_willow_link_free";
+    fn link_wake(l: Link) = "lad_willow_link_wake";
+    fn link_cancel(l: Link) = "lad_willow_link_cancel";
+    fn link_hang_up(l: Link) = "lad_willow_link_hang_up";
+    fn link_connect(l: Link, url: std.ffi.CStr, authorization: std.ffi.CStr, ca_file: std.ffi.CStr, timeout_ns: i64) -> i32 = "lad_willow_link_connect";
+    fn link_wait(l: Link, watch: u32, timeout_ns: i64) -> i32 = "lad_willow_link_wait";
+    fn link_send(l: Link, data: [u8], timeout_ns: i64) -> i32 = "lad_willow_link_send";
+    fn link_receive(l: Link, mut into: [u8], mut len: u64, mut last: u32, mut text: u32) -> i32 = "lad_willow_link_receive";
+    fn link_http_status(l: Link) -> i32 = "lad_willow_link_http_status";
+    fn link_close_code(l: Link) -> i32 = "lad_willow_link_close_code";
+    fn link_message(l: Link, mut into: [u8]) -> u64 = "lad_willow_link_message";
+    fn post_json(url: std.ffi.CStr, api_key: std.ffi.CStr, ca_file: std.ffi.CStr, body: [u8], timeout_ms: i64, mut into: [u8], mut len: u64) -> i32 = "lad_willow_post_json";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+}
+
+/// One WebSocket connection. The stream that made it frees it.
+@repr(transparent)
+@derive(Copy)
+pub struct Link { priv raw: u64 }

@@ -1,0 +1,253 @@
+namespace lad.willow
+
+// A local stand-in for Willow: a WebSocket server that follows a script, and the sign-in service.
+
+/// What the server does besides answering the handshake.
+priv struct Script {
+    /// Waits for the gate before it answers the first message.
+    hold: bool = false
+    /// Refuses the WebSocket upgrade with this status.
+    refuse: str = ""
+    /// Sends these when the first audio comes, before it reads on.
+    on_audio: Vec<Send> = []
+    /// Sends these after the flush, and then closes with 1000 "Session complete".
+    on_flush: Vec<Send> = []
+    /// Reads nothing after the handshake until the gate opens.
+    stall: bool = false
+}
+
+priv enum Send {
+    /// A "result_actions" message with one paste action.
+    Text(str)
+    /// A "result_actions" message with no actions.
+    NoActions
+    /// A "result_actions" message with an action that no client knows.
+    Riddle
+    /// The text in a "dictation_result", split into chunks that arrive in reverse order.
+    Chunked(str)
+    /// An "error" message.
+    Trouble(str)
+    Close(u16, str)
+    PauseMs(i64)
+    Ping
+}
+
+/// What the server saw of one session.
+priv struct Seen {
+    request: str = ""
+    keys: Vec<str> = []
+    audio: Vec<u8> = []
+    /// When each audio message arrived.
+    audio_at: Vec<u64> = []
+    pongs: u64 = 0
+}
+
+priv struct Peer {
+    fd: std.os.Fd
+    received: std.bytes.Bytes
+    seen: Seen
+    seq: u64 = 0
+}
+
+priv fn listen_locally() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+priv fn ws_url(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    "ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/transcribe"
+}
+
+/// Serves one session on `listener` and returns what it saw when the client is gone.
+priv fn serve_session(listener: std.os.Fd, script: Script, gate: std.sync.WaitFlag) -> Seen needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return Seen {} }
+    let peer = Peer { fd: move fd, received: std.bytes.Bytes.new(), seen: Seen {} }
+    let _ = try play(mut peer, script, gate)
+    let Peer { fd, seen, .. } = move peer
+    std.sys.Net.close_quiet(move fd)
+    seen
+}
+
+priv fn play(mut p: Peer, script: Script, gate: std.sync.WaitFlag) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let head = read_head(mut p)?
+    p.seen.request = head.clone()
+    if !script.refuse.is_empty() {
+        std.sys.Net.send(p.fd, "HTTP/1.1 ${script.refuse}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        return
+    }
+    let key = header(head, "sec-websocket-key")
+    let accept = std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
+    std.sys.Net.send(p.fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")?
+    let inbox = Inbox { unfinished: [], bytes: 0 }
+    while read_frame(mut p)? is .Some(frame) {
+        let doc = (accept_message(mut inbox, frame) ?? Option<msgpack.Doc>.None) ?? msgpack.Doc.new()
+        let key = (message_key(doc) ?? Option<str>.None) ?? "unreadable"
+        p.seen.keys.push(key.clone())
+        if key == "health_packet" {
+            if script.hold { let _ = gate.wait_timeout(5 * NS_PER_S) }
+            send_plain(mut p, "health_packet", "")?
+            if script.stall {
+                let _ = gate.wait_timeout(60 * NS_PER_S)
+                return
+            }
+        } else if key == "audio_packet" {
+            p.seen.audio_at.push(std.sys.Clock.now())
+            if message_body(doc) is .Some(body) && doc.get(body, "data") is .Some(data) && doc.as_bin(data) is .Some(bytes) {
+                for b in bytes { p.seen.audio.push(b) }
+            }
+            if p.seen.audio_at.len() == 1 {
+                for step in script.on_audio { send_step(mut p, step)? }
+            }
+        } else if key == "flush_packet" {
+            for step in script.on_flush { send_step(mut p, step)? }
+            send_step(mut p, .Close(1000, "Session complete"))?
+        }
+    }
+}
+
+priv fn send_step(mut p: Peer, step: Send) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    match step {
+        .Text(text) => send_plain(mut p, "result_actions", text)?
+        .NoActions => send_plain(mut p, "result_actions", "")?
+        .Riddle => {
+            let w = begin_reply(mut p, "result_actions")
+            w.write_array_len(1)
+            w.write_uint64(5)
+            send_frame(p, 0x82, w.view_of())?
+        }
+        .Trouble(what) => {
+            let w = begin_reply(mut p, "error")
+            write_text(mut w, what)
+            send_frame(p, 0x82, w.view_of())?
+        }
+        .Chunked(text) => {
+            let w = begin_reply(mut p, "dictation_result")
+            w.write_map_len(2)
+            write_text(mut w, "actions")
+            write_paste(mut w, text)
+            write_text(mut w, "padding")
+            write_text(mut w, "x".repeat(500))
+            let wires = split_message(w.view_of(), p.seq - 1, "chunked", 128)
+            for i in 0..wires.len() { send_frame(p, 0x82, wires[wires.len() - 1 - i])? }
+        }
+        .Close(code, reason) => {
+            let body: Vec<u8> = [(code >> 8).to_u8(), (code & 255).to_u8()]
+            for b in std.bytes.of_str(reason) { body.push(b) }
+            send_frame(p, 0x88, body)?
+        }
+        .PauseMs(ms) => std.sys.Clock.sleep(std.time.millis(ms))
+        .Ping => send_frame(p, 0x89, b"hi")?
+    }
+}
+
+priv fn begin_reply(mut p: Peer, key: str) -> msgpack.Writer {
+    let w = msgpack.Writer.new()
+    begin_message(mut w, p.seq, key)
+    p.seq += 1
+    w
+}
+
+priv fn write_paste(mut w: msgpack.Writer, text: str) {
+    w.write_array_len(if text.is_empty() { 0 } else { 1 })
+    if text.is_empty() { return }
+    w.write_map_len(2)
+    write_text(mut w, "type")
+    write_text(mut w, "paste")
+    write_text(mut w, "text")
+    write_text(mut w, text)
+}
+
+priv fn send_plain(mut p: Peer, key: str, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let w = begin_reply(mut p, key)
+    write_paste(mut w, text)
+    send_frame(p, 0x82, w.view_of())?
+}
+
+priv fn send_frame(p: Peer, first: u8, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let frame: Vec<u8> = [first]
+    if body.len() < 126 {
+        frame.push(body.len().to_u8())
+    } else {
+        frame.push(126)
+        frame.push((body.len() >> 8).to_u8())
+        frame.push((body.len() & 255).to_u8())
+    }
+    for b in body { frame.push(b) }
+    std.sys.Net.send(p.fd, frame)?
+}
+
+/// Fills `received` to at least `count` bytes; false when the client is gone.
+priv fn fill(mut p: Peer, count: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while p.received.len() < count {
+        if std.sys.Net.recv(p.fd, mut p.received)? == 0 { return false }
+    }
+    true
+}
+
+/// The body of the next binary message; `.None` when the client closed.
+priv fn read_frame(mut p: Peer) -> Option<Vec<u8>> needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        if !fill(mut p, 2)? { return .None }
+        let opcode = p.received.view_of()[0] & 15
+        let len = (p.received.view_of()[1] & 127).to_u64()
+        let at: u64 = 2
+        if len == 126 {
+            if !fill(mut p, 4)? { return .None }
+            len = p.received.view_of()[2].to_u64() * 256 + p.received.view_of()[3].to_u64()
+            at = 4
+        }
+        if !fill(mut p, at + 4 + len)? { return .None }
+        let body: Vec<u8> = []
+        {
+            let d = p.received.view_of()
+            for i in 0..len { body.push(d[at + 4 + i] ^ d[at + i % 4]) }
+        }
+        p.received.consume(at + 4 + len)
+        if opcode == 8 { return .None }
+        if opcode == 10 { p.seen.pongs += 1 }
+        if opcode == 2 { return .Some(body) }
+    }
+}
+
+/// The request line and headers.
+priv fn read_head(mut p: Peer) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let text = std.text.from_utf8_lossy(p.received.view_of())
+        if text.contains("\r\n\r\n") {
+            let head = text.split("\r\n\r\n")[0].clone()
+            p.received.consume(head.len() + 4)
+            return head
+        }
+        if !fill(mut p, p.received.len() + 1)? { return "" }
+    }
+}
+
+priv fn header(head: str, name: str) -> str {
+    for line in head.lines() {
+        let colon = line.find(":") ?? continue
+        if std.text.eq_ignore_ascii_case(line[0..colon], name) { return line[colon + 1..line.len()].trim() }
+    }
+    ""
+}
+
+/// Answers `count` HTTP requests in turn, each on its own connection, and returns their heads and
+/// bodies.
+priv fn serve_http(listener: std.os.Fd, answers: Vec<(str, str)>) -> Vec<(str, str)> needs { std.sys.Net } {
+    let requests: Vec<(str, str)> = []
+    for answer in answers {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return requests }
+        let peer = Peer { fd: move fd, received: std.bytes.Bytes.new(), seen: Seen {} }
+        if (try answer_http(mut peer, answer.0, answer.1)) is .Ok(request) { requests.push(request.clone()) }
+        let Peer { fd, .. } = move peer
+        std.sys.Net.close_quiet(move fd)
+    }
+    requests
+}
+
+priv fn answer_http(mut p: Peer, status: str, body: str) -> (str, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = read_head(mut p)?
+    let len = std.num.parse_u64(header(head, "content-length")) ?? 0
+    let _ = fill(mut p, len)?
+    let request = std.text.from_utf8_lossy(p.received.view_of()[0..len])
+    std.sys.Net.send(p.fd, "HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+    (head, request)
+}

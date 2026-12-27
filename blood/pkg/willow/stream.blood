@@ -1,0 +1,474 @@
+namespace lad.willow
+
+priv const SAMPLE_RATE: u64 = 16_000
+
+priv const PACKET_SAMPLES: u64 = 512
+
+/// The most audio per second that a session sends, in seconds of audio. Measured on 2026-12-23:
+/// Willow gave the full text at 8 (361 s of audio, 4 of 4 runs). At 16, and for more than 30 s at
+/// once, it returned text for only the start of the audio as a normal result, or closed the session.
+priv const MAX_SEND_SPEED: u64 = 8
+
+/// `Stream.send` waits while this much audio is unsent (15 s, as in the Python app), at most
+/// `BACKLOG_WAIT_NS`.
+priv const BACKLOG_SAMPLES: u64 = 15 * 16_000
+
+priv const BACKLOG_WAIT_NS: u64 = 1_000_000_000
+
+priv const NS_PER_S: u64 = 1_000_000_000
+
+/// A wait without a limit of its own; a cancel or a wake ends it.
+priv const NO_LIMIT_NS: u64 = 24 * 3600 * 1_000_000_000
+
+// The statuses and watch bits of link.c.
+priv const TIMED_OUT: i32 = 1
+
+priv const CANCELLED: i32 = 2
+
+priv const CLOSED: i32 = 3
+
+priv const FAILED: i32 = 4
+
+priv const WATCH_WAKE: u32 = 1
+
+priv const WATCH_SOCKET: u32 = 2
+
+/// How long a session needs to send this much audio at full speed, in nanoseconds.
+pub fn replay_ns(samples: u64) -> u64 { send_ns(samples, MAX_SEND_SPEED) }
+
+priv fn send_ns(samples: u64, speed: u64) -> u64 { samples * (NS_PER_S / SAMPLE_RATE) / speed }
+
+@derive(Eq)
+pub struct Transcript {
+    pub text: str
+    /// Set when the text is known to be incomplete.
+    pub warning: Option<str> = .None
+}
+
+/// One session: it sends audio while the capture still runs, and returns the text at the end.
+///
+/// `run` does the work and blocks until the session ends, so call it in a task of its own. The
+/// other functions can be called from any thread; one thread at a time sends audio. The app
+/// releases the stream when `run` has returned.
+//
+// Not `linear struct`, because tasks cannot share one. The mutex inside still makes the compiler
+// refuse a stream that nobody releases.
+pub struct Stream {
+    priv engine: Engine
+    priv link: Link
+    priv progress: std.sync.Mutex<Progress>
+    /// Set when the session is ready, or over.
+    priv started: std.sync.WaitFlag
+    /// Set when `Progress.outcome` is.
+    priv ended: std.sync.WaitFlag
+    /// Gets a permit when a waiting sender should look again.
+    priv room: std.sync.Semaphore
+}
+
+priv struct Progress {
+    /// Audio that the worker has not taken yet.
+    audio: Vec<i16>
+    /// Samples that were accepted but not sent, also those that the worker took.
+    unsent: u64
+    total: u64
+    sender_waits: bool
+    ready: bool
+    /// `finish` or `cancel` was called.
+    finishing: bool
+    outcome: Option<Result<Transcript, Error>>
+    result_log: Vec<str>
+}
+
+/// Makes a session. It connects when `Stream.run` runs; audio can be sent before that.
+pub fn Engine.stream(e: Engine) -> Stream needs { Native } fails { Error } {
+    let .Some(link) = Native.link_new() else { fail .ConnectionFailed("the system has no free file descriptors") }
+    Stream {
+        engine: e.clone()
+        link
+        progress: std.sync.Mutex.new(Progress {
+            audio: [], unsent: 0, total: 0, sender_waits: false, ready: false, finishing: false,
+            outcome: .None, result_log: [],
+        })
+        started: std.sync.WaitFlag.new()
+        ended: std.sync.WaitFlag.new()
+        room: std.sync.Semaphore.new(0)
+    }
+}
+
+pub fn Stream.release(move s: Stream) needs { Native } {
+    let Stream { link, progress, started, ended, .. } = move s
+    Native.link_free(link)
+    let _ = std.sync.Mutex.into_inner(move progress)
+    std.sync.WaitFlag.close(move started)
+    std.sync.WaitFlag.close(move ended)
+}
+
+/// Waits until Willow answered the handshake. `until` is a `Clock.now()` time that ends the wait,
+/// and with it the session, early.
+pub fn Stream.wait_ready(s: Stream, until: Option<u64>) needs { Native, std.sys.Clock } fails { Error } {
+    let limit = std.sys.Clock.now() + s.engine.connect_timeout_ns + NS_PER_S
+    if !s.started.wait_cancel(.Some(time_left(std.num.min(limit, until ?? limit)))) {
+        s.cancel()
+        fail .TimedOut("Timed out preparing Willow streaming session")
+    }
+    let failure = s.progress.with { mut p => if p.ready { Option<Error>.None } else { failure_of(p) } }
+    if failure is .Some(e) { fail e.clone() }
+}
+
+/// Queues audio (16 kHz mono) for the worker. After the session ended on its own it drops the audio
+/// quietly: `ended_early` tells, and `wait_ready` and `finish` fail with the reason.
+pub fn Stream.send(s: Stream, samples: [i16]) needs { Native, std.sys.Clock } fails { Error } {
+    if samples.len() == 0 { return }
+    let limit = std.sys.Clock.now() + BACKLOG_WAIT_NS
+    loop {
+        let refused: Option<Error> = .None
+        let full = s.progress.with { mut p =>
+            if p.finishing {
+                refused = .Some(failure_of(p) ?? Error.Failed("Cannot send Willow audio after finish"))
+                false
+            } else if p.outcome.is_some() {
+                false
+            } else if p.unsent >= BACKLOG_SAMPLES {
+                p.sender_waits = true
+                true
+            } else {
+                for sample in samples { p.audio.push(sample) }
+                p.unsent += samples.len()
+                p.total += samples.len()
+                false
+            }
+        }
+        if refused is .Some(e) { fail e.clone() }
+        if !full { break }
+        if !s.room.acquire_timeout(1, std.time.nanos(time_left(limit))) {
+            fail .TimedOut("Timed out queueing Willow audio")
+        }
+    }
+    Native.link_wake(s.link)
+}
+
+/// Sends what is left, and returns the text of the whole recording. `until` is a `Clock.now()` time
+/// that ends the wait, and with it the session, early. The session ends by itself when nothing
+/// moves, so without `until` this takes as long as the audio needs.
+pub fn Stream.finish(s: Stream, until: Option<u64>) -> Transcript needs { Native, std.sys.Clock } fails { Error } {
+    request_finish(s)
+    let limit: Option<u64> = match until { .Some(at) => .Some(time_left(at)), .None => .None }
+    if !s.ended.wait_cancel(limit) {
+        s.cancel()
+        fail .TimedOut("Timed out waiting for Willow streaming transcription")
+    }
+    let outcome = s.progress.with { mut p => p.outcome.clone() }
+    match outcome {
+        .Some(.Ok(transcript)) => transcript.clone()
+        .Some(.Err(e)) => fail e.clone()
+        .None => fail .Cancelled
+    }
+}
+
+/// Ends the session from any thread, also during a blocked send. It does not wait: `run` returns
+/// soon after, except that it completes a login refresh first (at most 8 s), because an interrupted
+/// one would lose the login.
+pub fn Stream.cancel(s: Stream) needs { Native } {
+    s.progress.with { mut p => p.finishing = true }
+    settle(s, .Err(.Cancelled))
+    Native.link_cancel(s.link)
+}
+
+/// Whether a ready session ended before `finish` or `cancel`. Willow may close a live session on its
+/// own ("Session complete"), and the network may drop it. Audio sent after that is lost, so the
+/// whole recording has to go to a new session.
+pub fn Stream.ended_early(s: Stream) -> bool {
+    s.progress.with { mut p => p.ready && !p.finishing && p.outcome.is_some() }
+}
+
+/// One line per result that Willow sent: action types and text lengths, never text.
+pub fn Stream.result_log(s: Stream) -> Vec<str> {
+    s.progress.with { mut p => p.result_log.clone() }
+}
+
+/// Runs the session until it ends. `finish` returns the outcome.
+pub fn Stream.run(s: Stream) needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if s.ended.is_set() { return }
+    let outcome = try work(s)
+    Native.link_hang_up(s.link)
+    settle(s, outcome)
+}
+
+/// Records how the session ended; the first call counts.
+priv fn settle(s: Stream, move outcome: Result<Transcript, Error>) {
+    s.progress.with { mut p => if p.outcome.is_none() { p.outcome = .Some(outcome.clone()) } }
+    s.started.notify_all()
+    s.ended.notify_all()
+    s.room.release(1)
+}
+
+priv fn failure_of(p: Progress) -> Option<Error> {
+    if p.outcome is .Some(.Err(e)) { .Some(e.clone()) } else { .None }
+}
+
+priv fn request_finish(s: Stream) needs { Native } {
+    s.progress.with { mut p => p.finishing = true }
+    Native.link_wake(s.link)
+}
+
+priv fn time_left(until: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if until > now { until - now } else { 0 }
+}
+
+/// The worker's side of the connection, with the buffers it reuses.
+priv struct Wire {
+    link: Link
+    out: msgpack.Writer
+    seq: u64 = 0
+    inbox: Inbox
+    /// The part of a WebSocket message that came so far.
+    message: std.bytes.Bytes
+    piece: Vec<u8>
+}
+
+priv fn work(s: Stream) -> Transcript needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let login = match s.engine.login {
+        .Token(login) => login.clone()
+        .File(path) => fresh_login(path, s.engine.auth)?
+    }
+    connect(s, login)?
+    let wire = Wire {
+        link: s.link, out: msgpack.Writer.with_capacity(2 * PACKET_SAMPLES + 64),
+        inbox: Inbox { unfinished: [], bytes: 0 }, message: std.bytes.Bytes.new(), piece: Vec.filled(16 * 1024, 0),
+    }
+    shake_hands(s, mut wire)?
+    s.progress.with { mut p => p.ready = true }
+    s.started.notify_all()
+    stream_audio(s, mut wire)?
+
+    let total = s.progress.with { mut p => p.total }
+    begin_message(mut wire.out, wire.seq, "flush_packet")
+    wire.out.write_map_len(0)
+    send_message(s, mut wire)?
+    // Observed: 1 to 2 s for 361 s of audio. Longer audio gets more.
+    wait_for_result(s, mut wire, std.sys.Clock.now() + s.engine.result_timeout_ns + replay_ns(total))?
+}
+
+priv fn connect(s: Stream, login: Login) needs { Native, std.sys.Random } fails { Error } {
+    let id = std.Uuid.v4() catch { e => fail .ConnectionFailed("the system gave no random numbers ($e)") }
+    let url = s.engine.endpoint.clone()
+    url.push(if url.contains("?") { "&" } else { "?" })
+    url.push("interactionID=${id.text()}&client=linux&protocol_version=3")
+    if login.user_id is .Some(user) {
+        url.push("&userID=")
+        std.enc.push_percent(mut url, user, .Form)
+    }
+    let status = try {
+        provide { std.mem.Arena } {
+            Native.link_connect(
+                s.link,
+                std.ffi.CStr.from_str(url)?,
+                std.ffi.CStr.from_str("Authorization: Bearer ${login.access_token}")?,
+                std.ffi.CStr.from_str(s.engine.auth.ca_file)?,
+                s.engine.connect_timeout_ns.to_i64(),
+            )
+        }
+    } catch { std.Malformed { .. } => fail .Failed("The Willow address or token holds a NUL byte") }
+    let http = Native.link_http_status(s.link)
+    if status == FAILED && (http == 401 || http == 403) {
+        fail .SignInNeeded("Willow session expired. $SIGN_IN_HINT (server rejected WebSocket connection: HTTP $http)")
+    }
+    check(s.link, status, "Timed out during the opening handshake with Willow")?
+}
+
+/// Fails unless `status` is that of a call that did what it should.
+priv fn check(link: Link, status: i32, timed_out: str) needs { Native } fails { Error } {
+    if status == 0 { return }
+    if status == TIMED_OUT { fail .TimedOut(timed_out.clone()) }
+    if status == CANCELLED { fail .Cancelled }
+    let bytes: Vec<u8> = Vec.filled(256, 0)
+    let len = Native.link_message(link, mut bytes)
+    let message = std.text.from_utf8_lossy(bytes.view_of()[0..len])
+    if status != CLOSED { fail .ConnectionFailed("connection failed: $message") }
+    let code = Native.link_close_code(link)
+    // Normal closure, and "going away".
+    if code == 1000 || code == 1001 { fail .ClosedWithoutResult("$code $message".trim()) }
+    fail .ConnectionFailed("connection closed with $code $message".trim())
+}
+
+/// Sends the message in `wire.out`.
+priv fn send_message(s: Stream, mut wire: Wire) needs { Native, std.sys.Clock } fails { Error } {
+    wire.seq += 1
+    let status = Native.link_send(wire.link, wire.out.view_of(), s.engine.stall_timeout_ns.to_i64())
+    let sent = try check(wire.link, status, "Timed out sending audio to Willow: the connection stalled")
+    if sent is .Err(e) {
+        // When Willow closed the session, its close message says more than the failed send.
+        if status == FAILED {
+            while next_message(mut wire, 0)?.is_some() {}
+        }
+        fail e.clone()
+    }
+}
+
+/// The next whole envelope, or `.None` when none came until `until`.
+priv fn next_message(mut wire: Wire, until: u64) -> Option<msgpack.Doc> needs { Native, std.sys.Clock } fails { Error } {
+    loop {
+        let len: u64 = 0
+        let last: u32 = 0
+        let is_text: u32 = 0
+        let status = Native.link_receive(wire.link, mut wire.piece, mut len, mut last, mut is_text)
+        if status == TIMED_OUT {
+            let left = time_left(until)
+            if left == 0 { return .None }
+            let waited = Native.link_wait(wire.link, WATCH_SOCKET, left.to_i64())
+            if waited == TIMED_OUT { return .None }
+            check(wire.link, waited, "")?
+            continue
+        }
+        check(wire.link, status, "")?
+        wire.message.push_bytes(wire.piece.view_of()[0..len])
+        if wire.message.len() > MAX_MESSAGE_BYTES { fail .ConnectionFailed("connection sent more than one message may hold") }
+        if last == 0 { continue }
+        let outcome: Result<Option<msgpack.Doc>, Error> = if is_text != 0 {
+            .Err(bad_message("Willow sent a non-binary websocket message"))
+        } else {
+            try accept_message(mut wire.inbox, wire.message)
+        }
+        wire.message.clear()
+        let envelope = outcome?
+        if envelope.is_some() { return envelope }
+    }
+}
+
+priv fn shake_hands(s: Stream, mut wire: Wire) needs { Native, std.sys.Clock } fails { Error } {
+    begin_message(mut wire.out, wire.seq, "health_packet")
+    wire.out.write_map_len(0)
+    send_message(s, mut wire)?
+    let until = std.sys.Clock.now() + s.engine.connect_timeout_ns
+    loop {
+        let .Some(doc) = next_message(mut wire, until)? else {
+            fail .TimedOut("Timed out during the handshake with Willow")
+        }
+        if message_key(doc)? == .Some("health_packet") { break }
+    }
+    for key in ["selected_languages", "glossary"] {
+        begin_message(mut wire.out, wire.seq, key)
+        wire.out.write_array_len(0)
+        send_message(s, mut wire)?
+    }
+    begin_message(mut wire.out, wire.seq, "type")
+    wire.out.write_map_len(1)
+    write_text(mut wire.out, "type")
+    write_text(mut wire.out, "realtime")
+    send_message(s, mut wire)?
+    begin_message(mut wire.out, wire.seq, "llm_type")
+    write_text(mut wire.out, "normal")
+    send_message(s, mut wire)?
+    begin_message(mut wire.out, wire.seq, "user_preferences")
+    wire.out.write_map_len(2)
+    for key in ["style_matching", "scribe_style_matching"] {
+        write_text(mut wire.out, key)
+        wire.out.write_map_len(0)
+    }
+    send_message(s, mut wire)?
+    for key in ["assistant_enabled", "force_assistant", "smart_insertion_enabled", "press_enter_enabled"] {
+        begin_message(mut wire.out, wire.seq, key)
+        wire.out.write_bool(false)
+        send_message(s, mut wire)?
+    }
+}
+
+/// Sends the audio until `finish`, at most at `MAX_SEND_SPEED`. Lost time is not caught up, so
+/// nothing that queued up, for a replay, a slow handshake or a stalled network, can reach Willow in
+/// a burst.
+priv fn stream_audio(s: Stream, mut wire: Wire) needs { Native, std.sys.Clock } fails { Error } {
+    // Reported at the end: until then the recording goes on.
+    let problem: Option<Error> = .None
+    let pending: Vec<i16> = []
+    let next_send_at: u64 = 0
+    loop {
+        let finishing = s.progress.with { mut p =>
+            if pending.is_empty() {
+                std.mem.swap(mut p.audio, mut pending)
+            } else {
+                pending.append_copy(p.audio)
+                p.audio.clear()
+            }
+            p.finishing
+        }
+        let sent: u64 = 0
+        while pending.len() - sent >= PACKET_SAMPLES || (finishing && sent < pending.len()) {
+            let count = std.num.min(pending.len() - sent, PACKET_SAMPLES)
+            let paused = Native.link_wait(wire.link, 0, time_left(next_send_at).to_i64())
+            if paused != TIMED_OUT { check(wire.link, paused, "")? }
+            read_early_messages(s, mut wire, mut problem)?
+            begin_message(mut wire.out, wire.seq, "audio_packet")
+            write_audio(mut wire.out, pending.view_of()[sent..sent + count])
+            next_send_at = std.sys.Clock.now() + send_ns(count, s.engine.send_speed)
+            send_message(s, mut wire)?
+            sent += count
+            let wake_sender = s.progress.with { mut p =>
+                p.unsent -= count
+                let wake = p.sender_waits && p.unsent < BACKLOG_SAMPLES
+                if wake { p.sender_waits = false }
+                wake
+            }
+            if wake_sender { s.room.release(1) }
+        }
+        // Less than a packet stays.
+        for i in sent..pending.len() { pending[i - sent] = pending[i] }
+        pending.truncate(pending.len() - sent)
+        if finishing { break }
+        let woken = Native.link_wait(wire.link, WATCH_WAKE | WATCH_SOCKET, NO_LIMIT_NS.to_i64())
+        if woken != TIMED_OUT { check(wire.link, woken, "")? }
+        read_early_messages(s, mut wire, mut problem)?
+    }
+    read_early_messages(s, mut wire, mut problem)?
+    if problem is .Some(e) { fail e.clone() }
+}
+
+/// Reads what came before the end of the audio. Results are dropped: they miss the last audio.
+priv fn read_early_messages(s: Stream, mut wire: Wire, mut problem: Option<Error>)
+    needs { Native, std.sys.Clock } fails { Error } {
+    loop {
+        try {
+            let .Some(doc) = next_message(mut wire, 0)? else { return }
+            let _ = message_key(doc)?
+            if read_reply(doc) is .Some(reply) {
+                s.progress.with { mut p => p.result_log.push("${reply.summary}; dropped, it came before the end") }
+            }
+        } catch {
+            Error.Failed(text) => if problem.is_none() { problem = .Some(.Failed(text)) }
+            e => fail e
+        }
+    }
+}
+
+priv fn wait_for_result(s: Stream, mut wire: Wire, until: u64) -> Transcript
+    needs { Native, std.sys.Clock } fails { Error } {
+    let seen_empty = false
+    let incomplete = false
+    loop {
+        let answer = try {
+            next_message(mut wire, until)? ?? fail .TimedOut("Timed out waiting for Willow streaming transcription")
+        } catch {
+            e => {
+                if e is .ClosedWithoutResult(_) | .TimedOut(_) {
+                    if incomplete { fail .Failed("Willow sent a result that could not be read") }
+                    if seen_empty { fail .EmptyResult }
+                }
+                fail e
+            }
+        }
+        let _ = message_key(answer)?
+        let .Some(reply) = read_reply(answer) else { continue }
+        s.progress.with { mut p => p.result_log.push(reply.summary.clone()) }
+        incomplete = incomplete || reply.incomplete
+        if reply.text.trim().is_empty() {
+            seen_empty = true
+            continue
+        }
+        let warning: Option<str> = if incomplete {
+            .Some("Willow sent a part that could not be read, so text may be missing.")
+        } else {
+            .None
+        }
+        return Transcript { text: reply.text.clone(), warning }
+    }
+}

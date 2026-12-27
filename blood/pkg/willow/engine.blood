@@ -1,0 +1,54 @@
+namespace lad.willow
+
+/// Willow Voice's cloud transcription. The wire protocol is derived from the unofficial willow-arch
+/// Linux client. Willow picks the model (Frontier Mini or Pro) by the account's plan.
+pub struct Engine {
+    pub login: LoginSource
+    pub endpoint: str = "wss://middleware.willowvoice.com/transcribe"
+    pub auth: AuthService = AuthService {}
+    pub connect_timeout_ns: u64 = 10_000_000_000
+    /// How long Willow may take for the text, plus `replay_ns` of the audio.
+    pub result_timeout_ns: u64 = 15_000_000_000
+    /// A session ends when one packet cannot be sent for this long.
+    pub stall_timeout_ns: u64 = 10_000_000_000
+    /// Tests that only want to fill the connection raise it.
+    priv send_speed: u64 = MAX_SEND_SPEED
+}
+
+pub enum LoginSource {
+    /// Used as it is.
+    Token(Login)
+    /// The path of a login file. Each session reads it, and refreshes and saves it when needed.
+    File(str)
+}
+
+/// The engine for the login in the environment or in `login_path()`; fails when there is none.
+/// It makes no connection.
+pub fn Engine.open() -> Engine needs { std.sys.Env, std.sys.Fs, Native } fails { Error } {
+    let login = match token_from_env() {
+        .Some(token) => LoginSource.Token(token.clone())
+        .None => LoginSource.File(find_login()?)
+    }
+    let engine = Engine { login, auth: AuthService.from_env() }
+    if std.sys.Env.var_non_empty("WILLOW_TRANSCRIBE_URL") is .Some(url) { engine.endpoint = url.clone() }
+    engine
+}
+
+/// The sign-in service, with the certificate authorities in `$SSL_CERT_FILE` when it is set.
+pub fn AuthService.from_env() -> AuthService needs { std.sys.Env } {
+    AuthService { ca_file: std.sys.Env.var("SSL_CERT_FILE") ?? "" }
+}
+
+/// Transcribes a whole recording and blocks until the text is there.
+pub fn Engine.transcribe(e: Engine, samples: [i16], sample_rate: u32) -> Transcript
+    needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if sample_rate.to_u64() != SAMPLE_RATE {
+        fail .Failed("Willow requires 16 kHz mono signed 16-bit PCM, not $sample_rate Hz")
+    }
+    let stream = e.stream()?
+    defer Stream.release(move stream)
+    stream.send(samples)?
+    request_finish(stream)
+    stream.run()
+    stream.finish(.None)?
+}

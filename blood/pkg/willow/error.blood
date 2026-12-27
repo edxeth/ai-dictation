@@ -1,0 +1,40 @@
+namespace lad.willow
+
+/// Why there is no text. `message()` words it for the user.
+@derive(Eq)
+pub enum Error {
+    /// The user has to sign in, for the first time or again.
+    SignInNeeded(str)
+    /// The login could not be read, saved, created or refreshed.
+    LoginFailed(str)
+    /// Nothing moved in time.
+    TimedOut(str)
+    /// The connection could not be made, broke, or was closed with an error.
+    ConnectionFailed(str)
+    /// Willow reported an error or sent something this client cannot read.
+    Failed(str)
+    /// Willow closed the session normally without a result; holds its reason.
+    ClosedWithoutResult(str)
+    /// Willow answered, but with no text. Noise is the usual cause.
+    EmptyResult
+    /// `Stream.cancel` ended the session.
+    Cancelled
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .SignInNeeded(text) => text.clone()
+        .LoginFailed(text) => text.clone()
+        .TimedOut(text) => text.clone()
+        .ConnectionFailed(text) => "Willow transcription failed: $text"
+        .Failed(text) => text.clone()
+        .ClosedWithoutResult(reason) => "Willow returned no text: it closed the session without a result ($reason)"
+        .EmptyResult => "Willow returned no text: it sent an empty result"
+        .Cancelled => "Willow streaming session was cancelled"
+    }
+}
+
+/// Whether sending the whole recording again in a new session can help.
+pub fn Error.is_retryable(e: Error) -> bool {
+    e is .TimedOut(_) | .ConnectionFailed(_) | .ClosedWithoutResult(_) | .EmptyResult
+}
