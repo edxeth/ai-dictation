@@ -1,0 +1,244 @@
+// `toggle`: what a key binding runs. It does all that
+// integrations/hyprland/local-ai-dictation-toggle.sh does around the request, in one process.
+namespace lad.cli
+
+const TITLE: str = "AI Dictation"
+const LOGIN_COMMAND: str = "local-ai-dictation willow-session login"
+/// The model can take this long to load, after which the toggle goes out in any case.
+const LOAD_WAIT_NS: u64 = 120_000_000_000
+/// Each check makes the loading bridge write its whole state.
+const LOAD_RECHECK_MS: i64 = 50
+
+/// How a request ended.
+enum Answer {
+    Accepted { body: str }
+    /// The bridge answered with an error status.
+    Refused { body: str }
+    /// Nothing listens at the address.
+    NoBridge { reason: str }
+    TooLate
+    Broken { reason: str }
+}
+
+/// How long to wait, in seconds, from the variables of the script.
+struct Limits {
+    toggle: str
+    toggle_ns: u64
+    health_ns: u64
+    start_ns: u64
+}
+
+/// The toggle goes out first: speech often starts right after the key press, and every check before
+/// it delays the recording. Only when no bridge runs or its model still loads, it waits and sends
+/// the toggle again.
+priv fn toggle() -> u8 needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio
+} fails { Problem } {
+    let pressed_at = std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+    let at = bridge_address()?
+    let limits = limits()?
+    let answer = send(at, "POST", "/session/toggle", limits.toggle_ns)
+    if answer is .NoBridge(_) || is_loading_refusal(answer) {
+        wait_for_ready_bridge(at, limits)
+        answer = send(at, "POST", "/session/toggle", limits.toggle_ns)
+    }
+    if answer is .TooLate { answer = wait_for_long_transcription(at, limits.health_ns) }
+    let (response, error) = match answer {
+        .Accepted(body) => {
+            if warning_since(body, pressed_at) is .Some(warning) { let _ = notify([TITLE, warning]) }
+            return lad.core.EXIT_OK
+        }
+        .Refused(body) => (body.trim(), error_in(body) ?? "The dictation bridge answered with an error that could not be read")
+        .TooLate => ("", "The dictation bridge did not answer within ${limits.toggle} s. ${kept_audio()}")
+        .NoBridge(reason) | .Broken(reason) => ("", "The dictation bridge did not answer ($reason). ${kept_audio()}")
+    }
+    // The answer can hold transcripts, which must not reach the log or a notification.
+    log_failure(error) ?? ()
+    std.sys.Stdio.eprintln(if response.is_empty() { error } else { response })
+    // The user pressed the key again while the bridge works on the last recording.
+    if error.contains("still transcribing") || error.contains("still winding down") { return lad.core.EXIT_ERROR }
+    let session = std.json.Value.parse(response) ?? .Null
+    if session.get_view("auth_required") is .Some(.Bool(true)) {
+        ask_for_login(error)
+    } else {
+        let _ = notify([TITLE, "The text was not pasted. ${without_code(error)}"])
+    }
+    lad.core.EXIT_ERROR
+}
+
+priv fn limits() -> Limits needs { std.sys.Env } fails { Problem } {
+    let toggle = std.sys.Env.var_non_empty("LOCAL_AI_DICTATION_TOGGLE_CURL_MAX_TIME") ?? "70"
+    Limits {
+        toggle_ns: nanoseconds(toggle, 1.0)?
+        toggle
+        health_ns: nanoseconds(std.sys.Env.var_non_empty("LOCAL_AI_DICTATION_HEALTH_CURL_MAX_TIME") ?? "2", 1.0)?
+        // The script counts its tries, four in a second.
+        start_ns: nanoseconds(std.sys.Env.var_non_empty("LOCAL_AI_DICTATION_BRIDGE_START_ATTEMPTS") ?? "40", 0.25)?
+    }
+}
+
+/// `text` times `unit` seconds.
+priv fn nanoseconds(text: str, unit: f64) -> u64 fails { Problem } {
+    let number = std.num.parse_f64(text) catch { _ => fail Problem { message: "Invalid time limit for the toggle: '$text'" } }
+    if !(number > 0.0) { fail Problem { message: "Invalid time limit for the toggle: '$text'" } }
+    (number * unit * 1_000_000_000.0).to_u64()
+}
+
+priv fn send(at: Address, method: str, path: str, limit_ns: u64) -> Answer needs { std.sys.Dns, std.sys.Net, std.sys.Poll } {
+    let reply = lad.bridge.request(at.host, at.port, method, path, limit_ns) catch {
+        lad.bridge.TimedOut { .. } => return .TooLate
+        std.sys.IoError { path: place, kind } => return match kind {
+            .TimedOut => .TooLate
+            .Other(code) if code == std.os.ECONNREFUSED => .NoBridge("$place: connection refused")
+            // Not HTTP, mostly because the bridge ended before it answered.
+            .Invalid => .Broken("no readable answer")
+            _ => .Broken("$place: $kind")
+        }
+    }
+    if reply.status < 400 { .Accepted(reply.body.clone()) } else { .Refused(reply.body.clone()) }
+}
+
+/// Whether the bridge refused only because its model still loads. The same words in a transcript or in
+/// the error of a session do not count: one key press toggles once.
+priv fn is_loading_refusal(answer: Answer) -> bool {
+    let .Refused(body) = answer else { return false }
+    let refusal = std.json.Value.parse(body) ?? .Null
+    text_of(refusal, "error") == "invalid_state" && text_of(refusal, "detail").starts_with("Model is still loading")
+}
+
+/// Starts the bridge when none answers, and waits until its model is loaded.
+priv fn wait_for_ready_bridge(at: Address, limits: Limits) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process
+} {
+    if !answers(at.host, at.port, limits.health_ns) {
+        let launcher = std.sys.Env.var_non_empty("LOCAL_AI_DICTATION_BRIDGE_LAUNCHER")
+            ?? std.path.join(std.sys.home_dir() ?? "/", ".local/bin/local-ai-dictation-bridge")
+        // Without it a service manager may be about to start the bridge.
+        start_detached(std.sys.command(launcher)) ?? ()
+        if !wait_until(limits.start_ns, { => answers(at.host, at.port, limits.health_ns) }) { return }
+    }
+    let _ = wait_until(LOAD_WAIT_NS, { => has_loaded(at, limits.health_ns) }, LOAD_RECHECK_MS)
+}
+
+priv fn has_loaded(at: Address, limit_ns: u64) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll } {
+    let .Accepted(body) = send(at, "GET", "/health", limit_ns) else { return false }
+    !is_set(member(std.json.Value.parse(body) ?? .Null, "bridge"), "model_loading")
+}
+
+/// Takes the final session as the answer to a toggle that is still transcribing. The bridge bounds
+/// that time by the length of the recording, so there is no limit here; a bridge that stops answering
+/// ends the wait after three tries.
+priv fn wait_for_long_transcription(at: Address, limit_ns: u64) -> Answer needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll
+} {
+    let failures: u64 = 0
+    while failures < 3 {
+        let .Accepted(body) = send(at, "GET", "/session", limit_ns) else {
+            failures += 1
+            continue
+        }
+        let state = text_of(std.json.Value.parse(body) ?? .Null, "state")
+        if state == "error" { return .Refused(body.clone()) }
+        if state != "transcribing" { return .Accepted(body.clone()) }
+        failures = 0
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+    .TooLate
+}
+
+/// The bridge's warning about a transcript that finished after `pressed_at`, in Unix seconds. An older
+/// transcript stays in the session.
+priv fn warning_since(body: str, pressed_at: f64) -> Option<str> {
+    let session = std.json.Value.parse(body) ?? .Null
+    let completed_at = member(session, "last_completed_at").as_f64()?
+    if completed_at < pressed_at { return .None }
+    let metadata = member(member(session, "last_transcript"), "metadata")
+    if is_set(metadata, "warning") { return .Some(text_of(metadata, "warning")) }
+    if is_set(metadata, "truncated") { return .Some("The text was cut off, so the end may be missing.") }
+    .None
+}
+
+/// The error in an answer of the bridge, on one line.
+priv fn error_in(body: str) -> Option<str> {
+    let answer = std.json.Value.parse(body) ?? .Null
+    for key in ["last_error", "detail", "error"] {
+        if !is_set(answer, key) { continue }
+        let words = [w.clone() for w in text_of(answer, key).replace("\n", " ").replace("\t", " ").split(" ") if !w.is_empty()]
+        return .Some(std.text.join(words, " "))
+    }
+    .None
+}
+
+/// Leaves out the error code, such as `MODEL_TRANSCRIBE_FAILED: `.
+priv fn without_code(error: str) -> str {
+    let end = error.find(": ") ?? 0
+    for byte in std.bytes.of_str(error[..end]) {
+        if (byte < 'A' || byte > 'Z') && byte != '_' { return error.clone() }
+    }
+    if end == 0 { error.clone() } else { error[end + 2..].clone() }
+}
+
+priv fn kept_audio() -> str needs { std.sys.Env, std.sys.Fs } {
+    "Audio that it captured stays in ${lad.recordings.directory() ?? "the temporary folder"}"
+}
+
+priv fn log_failure(error: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(state_home(), "local-ai-dictation")
+    std.sys.Fs.make_dir_all(folder)?
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now)?
+    let sign = if offset < 0 { "-" } else { "+" }
+    let minutes = offset.abs() / 60
+    let time = std.time.format_civil(std.time.at_offset(now, offset), "%Y-%m-%dT%H:%M:%S")
+    let zone = "$sign${two_digits(minutes / 60)}:${two_digits(minutes % 60)}"
+    let log = std.sys.Fs.open(std.path.join(folder, "hotkey.log"), .Append)?
+    defer std.sys.Fs.close_quiet(move log)
+    std.sys.Fs.write_all(log, "$time$zone toggle failed: $error\n")?
+}
+
+priv fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Asks for a new Willow login. A click on the button, for which this waits, copies the command.
+priv fn ask_for_login(error: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // The bridge ends its error with "Recording kept: PATH" when it has the audio.
+    let parts = error.split(". Recording ")
+    let kept = if parts.len() > 1 { ". Recording ${parts[parts.len() - 1]}" } else { "" }
+    let clicked = notify([
+        "--app-name", TITLE, "--urgency", "critical", "--expire-time", "60000", "--action", "copy=Copy sign-in command"
+        "Willow session expired", "Sign in again. Click to copy: $LOGIN_COMMAND$kept"
+    ])
+    match clicked {
+        .Some(action) => if action.trim() == "copy" { copy_login_command() }
+        // An old notify-send knows no buttons.
+        .None => { let _ = notify([TITLE, "Willow session expired. Run: $LOGIN_COMMAND$kept"]) }
+    }
+}
+
+/// Runs `notify-send`, and gives what it printed: the button that the user clicked.
+priv fn notify(arguments: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let command = std.sys.command(std.sys.which("notify-send", .BinaryOnly)?)
+    command.args = arguments.clone()
+    let done: Option<std.sys.Output> = try std.sys.Process.run_status(command)
+    if done is .Some(d) && d.status == std.sys.Exit.Code(0) { .Some(d.stdout.clone()) } else { .None }
+}
+
+/// With the first of these programs that is installed. `lad.output` also wants to know the desktop
+/// from the environment, which a key binding daemon may lack.
+priv fn copy_login_command() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for (program, options) in [("wl-copy", ""), ("xclip", "-selection clipboard"), ("xsel", "--clipboard --input")] {
+        let .Some(path) = std.sys.which(program, .BinaryOnly) else { continue }
+        let command = std.sys.command(path)
+        if !options.is_empty() { command.args = options.split(" ") }
+        feed(command, LOGIN_COMMAND) ?? ()
+        return
+    }
+}
+
+/// Runs `command` with `input`. These programs leave a process behind that keeps the output streams.
+priv fn feed(command: std.sys.Command, input: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(command, options)?
+    child.write_all(input) ?? ()
+    child.close_stdin()
+    let _ = child.wait()?
+}

@@ -2,16 +2,23 @@
 // Python's argparse words them. An option changes here and in help.blood.
 namespace lad.cli
 
-@derive(cli.Command)
 enum Command {
     Dictation(DictationArgs)
     Devices(DevicesArgs)
     Doctor(DoctorArgs)
+    Benchmark(BenchmarkArgs)
     Bridge(BridgeArgs)
     BridgeToggle(ToggleArgs)
     Backend(BackendArgs)
     WillowSession(WillowArgs)
+    Gui(GuiArgs)
+    Status
+    Toggle
 }
+
+/// Of a command that takes its settings from the environment only.
+@derive(cli.Command, Copy)
+struct NoArgs {}
 
 @derive(cli.Command)
 struct DictationArgs {
@@ -51,6 +58,19 @@ struct DoctorArgs {
     check_model_cache: bool
     @cli.Command(last_wins: true)
     backend: Option<BackendId>
+}
+
+@derive(cli.Command)
+struct BenchmarkArgs {
+    @cli.Command(last_wins: true)
+    fixture: str
+    @cli.Command(last_wins: true)
+    runs: i64 = 5
+    @cli.Command(last_wins: true)
+    backend: Option<BackendId>
+    json: bool
+    cpu: bool
+    check_expected: bool
 }
 
 @derive(cli.Command)
@@ -121,6 +141,20 @@ struct WillowArgs {
 @derive(cli.Value, Copy, Eq)
 enum WillowAction { Status, Import, Login }
 
+@derive(cli.Command)
+struct GuiArgs {
+    @cli.Command(last_wins: true)
+    backend: Option<BackendId>
+    @cli.Command(last_wins: true)
+    host: str = "127.0.0.1"
+    @cli.Command(last_wins: true)
+    port: u16 = 8765
+    @cli.Command(last_wins: true)
+    hotkey: Option<str>
+    @cli.Command(last_wins: true)
+    bridge_command: Option<str>
+}
+
 @derive(cli.Value, Copy, Eq)
 enum Format { Text, Json }
 
@@ -165,27 +199,71 @@ struct Stop {
     text: str
 }
 
-/// The command that `arguments` ask for. Without a command, options belong to `dictation`.
+/// The command that `arguments` ask for. Without a command, options belong to `dictation`. Only the
+/// options of that command are described to `cli`: describing those of all slows every start.
 priv fn parse(arguments: Vec<str>) -> Command fails { Stop } {
-    if arguments.is_empty() { fail Stop { status: 0, text: "$PROGRAM_HELP\n" } }
-    let first = arguments[0]
-    let words: Vec<str> = []
-    let without_command = first.starts_with("-") && !(first is "-h" | "--help")
-    if without_command { words.push("dictation") }
-    words.append_cloned(arguments)
-    // argparse leaves words that no command wants to the program.
-    cli.parse<Command>(words) catch { u => fail stop(u, words[0], if without_command { words[0] } else { "" }) }
+    if arguments.is_empty() || arguments[0] is "-h" | "--help" { fail Stop { status: 0, text: "$PROGRAM_HELP\n" } }
+    if arguments[0].starts_with("-") { return .Dictation(options<DictationArgs>(arguments, "dictation", "dictation")?) }
+    let command = arguments[0]
+    let words = arguments.slice(1, arguments.len())
+    match command {
+        "dictation" => .Dictation(options<DictationArgs>(words, command)?)
+        "devices" => .Devices(options<DevicesArgs>(words, command)?)
+        "doctor" => .Doctor(options<DoctorArgs>(words, command)?)
+        "benchmark" => .Benchmark(options<BenchmarkArgs>(words, command)?)
+        "bridge" => .Bridge(options<BridgeArgs>(words, command)?)
+        "bridge-toggle" => .BridgeToggle(options<ToggleArgs>(words, command)?)
+        "backend" => .Backend(options<BackendArgs>(words, command)?)
+        "willow-session" => .WillowSession(options<WillowArgs>(words, command)?)
+        "gui" => .Gui(options<GuiArgs>(words, command)?)
+        "status" => {
+            let NoArgs {} = options<NoArgs>(words, command)?
+            .Status
+        }
+        "toggle" => {
+            let NoArgs {} = options<NoArgs>(words, command)?
+            .Toggle
+        }
+        _ => fail refused("", "argument command: invalid choice: '$command' (choose from $COMMANDS)")
+    }
 }
 
-/// `outer` is the command, or "" for the program, whose parser refuses words that `command` does not take.
+/// Reads the options of `command`. `outer` is the command, or "" for the program, whose parser refuses
+/// words that `command` does not take: argparse leaves those to the program.
+///
+/// argparse reads from the left and stops at the first wrong value or `--help`. It never takes an
+/// option as the value of the option before it. `cli` does, and lets `--help` win over a wrong value.
+priv fn options<T: cli.Command>(words: Vec<str>, command: str, outer: str = "") -> T fails { Stop } {
+    for n in 1..words.len() {
+        let .Err(usage) = try cli.parse<T>(words.slice(0, n)) else { continue }
+        let ends_here = match usage.kind {
+            .Help { .. } | .Error(.InvalidValue { .. }) => true
+            .Error(.MissingValue { .. }) => is_option(words[n])
+            _ => false
+        }
+        if ends_here { fail stop(usage, command, outer) }
+    }
+    cli.parse<T>(words) catch { u => fail stop(u, command, outer) }
+}
+
+/// Whether argparse takes `word` for an option: not a lone `-`, a negative number or a text with spaces.
+priv fn is_option(word: str) -> bool {
+    if !word.starts_with("-") || word == "-" || word.contains(" ") { return false }
+    for byte in std.bytes.of_str(word[1..]) {
+        if (byte < '0' || byte > '9') && byte != '.' { return true }
+    }
+    false
+}
+
 priv fn stop(usage: cli.Usage, command: str, outer: str) -> Stop {
-    let .Error(e) = usage.kind else { return Stop { status: 0, text: "${help_page(command)}\n" } }
+    let .Error(e) = usage.kind else {
+        let page = if outer.is_empty() { help_page(command) } else { "${synopsis(command)}\n\n$DICTATION_DETAILS" }
+        return Stop { status: 0, text: "$page\n" }
+    }
     let problem = match e {
         .UnknownFlag { flag, .. } => "unrecognized arguments: $flag"
         .UnexpectedArgument { token, .. } => "unrecognized arguments: $token"
-        .UnknownSubcommand { name, .. } if name is "benchmark" | "gui" => "argument command: '$name' is not part of this program yet; use the Python app for it"
-        .UnknownSubcommand { name, .. } => "argument command: invalid choice: '$name' (choose from $COMMANDS)"
-        .MissingRequired { .. } => "the following arguments are required: action"
+        .MissingRequired { .. } => "the following arguments are required: ${if command == "benchmark" { "--fixture" } else { "action" }}"
         .MissingValue { flag, .. } => "argument $flag: expected one argument"
         .UnexpectedValue { flag, value, .. } => "argument ${spellings(command, flag)}: ignored explicit argument '$value'"
         .InvalidValue { flag, raw, expected, .. } => {
@@ -196,26 +274,38 @@ priv fn stop(usage: cli.Usage, command: str, outer: str) -> Stop {
     }
     let scope = match e {
         .UnknownFlag { .. } | .UnexpectedArgument { .. } => outer
-        .UnknownSubcommand { .. } => ""
         _ => command
     }
-    let page = help_page(scope)
-    let synopsis = page[..page.find("\n\n") ?? page.len()]
-    let name = "local-ai-dictation $scope".trim()
-    Stop { status: 2, text: "$synopsis\n$name: error: $problem\n" }
+    refused(scope, problem)
 }
 
-const COMMANDS: str = "dictation, devices, doctor, bridge, bridge-toggle, backend, willow-session"
+/// `command` is "" for the program.
+priv fn refused(command: str, problem: str) -> Stop {
+    let name = "local-ai-dictation $command".trim()
+    Stop { status: 2, text: "${synopsis(command)}\n$name: error: $problem\n" }
+}
+
+const COMMANDS: str = "dictation, devices, doctor, benchmark, bridge, bridge-toggle, backend, willow-session, gui, status, toggle"
+
+/// The usage at the start of a help page.
+priv fn synopsis(command: str) -> str {
+    let page = help_page(command)
+    page[..page.find("\n\n") ?? page.len()].clone()
+}
 
 priv fn help_page(command: str) -> str {
     match command {
         "dictation" => DICTATION_HELP
         "devices" => DEVICES_HELP
         "doctor" => DOCTOR_HELP
+        "benchmark" => BENCHMARK_HELP
         "bridge" => BRIDGE_HELP
         "bridge-toggle" => BRIDGE_TOGGLE_HELP
         "backend" => BACKEND_HELP
         "willow-session" => WILLOW_SESSION_HELP
+        "gui" => GUI_HELP
+        "status" => STATUS_HELP
+        "toggle" => TOGGLE_HELP
         _ => PROGRAM_HELP
     }
 }

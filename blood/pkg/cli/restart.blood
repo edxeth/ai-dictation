@@ -32,6 +32,11 @@ priv fn bridge_pids(host: str, port: u16) -> Vec<u64> needs { std.sys.Env, std.s
         "-m local_ai_dictation.cli bridge .*--host $host --port $port",
     ]
     if launcher(host, port) is .Some(path) { patterns.push(path) }
+    pids_of(patterns)
+}
+
+/// The other processes whose command line matches one of the regular expressions `patterns`.
+priv fn pids_of(patterns: Vec<str>) -> Vec<u64> needs { std.sys.Process } {
     let pids: Vec<u64> = []
     for pattern in patterns {
         let command = std.sys.command("pgrep")
@@ -84,17 +89,17 @@ priv fn send_signal(pid: u64, signal: i32) needs { std.sys.Process } {
 
 priv fn is_alive(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)).is_ok() }
 
-priv fn answers(host: str, port: u16) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll } {
-    let reply: Option<lad.bridge.Reply> = try lad.bridge.request(host, port, "GET", "/health", 1_000_000_000)
+priv fn answers(host: str, port: u16, limit_ns: u64 = HEALTH_WAIT_NS) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll } {
+    let reply: Option<lad.bridge.Reply> = try lad.bridge.request(host, port, "GET", "/health", limit_ns)
     reply is .Some(r) && r.status == 200
 }
 
 /// Neither another process's end nor its first `listen` is an event that can be waited for.
-priv fn wait_until(limit_ns: u64, done: () -> bool) -> bool needs { std.sys.Clock } {
+priv fn wait_until(limit_ns: u64, done: () -> bool, recheck_ms: i64 = RECHECK_MS) -> bool needs { std.sys.Clock } {
     let deadline = std.sys.Clock.now() + limit_ns
     while !done() {
         if std.sys.Clock.now() >= deadline { return false }
-        std.sys.Clock.sleep(std.time.millis(RECHECK_MS))
+        std.sys.Clock.sleep(std.time.millis(recheck_ms))
     }
     true
 }

@@ -1,0 +1,69 @@
+// `gui`: finds or starts the bridge, then runs the window. The window is a program of its own
+// (`lad.gui.main`), because its font and drawing libraries would slow the start of every command.
+namespace lad.cli
+
+const WINDOW_ENV: str = "LOCAL_AI_DICTATION_WINDOW"
+/// The Electrobun window of the Python app, which shows a second tray icon and plays the same sounds.
+const PYTHON_WINDOW: str = "local-ai-dictation-desktop-dev/bin/(launcher|bun)"
+
+/// Returns when the user closes the window, with the window's exit status.
+priv fn gui(args: GuiArgs) -> u8 needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process
+} fails { Problem, std.sys.IoError, lad.core.InvalidValue } {
+    let window = window_path()?
+    if !std.sys.Fs.exists(window)? {
+        fail Problem { message: "The window program $window does not exist. Set $WINDOW_ENV to its path, or build it there with 'blood build lad.gui.main'." }
+    }
+    let bridge = gui_bridge_arguments(args)?
+    if !answers(args.host, args.port) && args.host is "127.0.0.1" | "localhost" | "::1" {
+        let command = std.sys.command(std.sys.Process.self_path()?)
+        command.args = bridge.clone()
+        start_detached(command)?
+        if !wait_until(READY_WAIT_NS, { => answers(args.host, args.port) }) {
+            fail Problem { message: "AI Dictation bridge did not become ready at http://${args.host}:${args.port}." }
+        }
+    }
+    for pid in pids_of(["^$window( |$)", PYTHON_WINDOW]) { send_signal(pid, SIGTERM) }
+    let command = std.sys.command(window)
+    command.env = .Some(window_environment(args, "local-ai-dictation ${std.text.join(bridge, " ")}"))
+    let inherit = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, inherit)?
+    match child.wait()? {
+        .Code(code) => code
+        // Another `gui` replaced this window, or it crashed.
+        .Signal(_) | .Unknown => lad.core.EXIT_ERROR
+    }
+}
+
+/// `$LOCAL_AI_DICTATION_WINDOW`, else `local-ai-dictation-window` in the folder of this program.
+priv fn window_path() -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    if std.sys.Env.var_non_empty(WINDOW_ENV) is .Some(path) { return path }
+    std.path.join(std.path.parent(std.sys.Process.self_path()?) ?? "/", "local-ai-dictation-window")
+}
+
+/// The command that starts the bridge, which the window also shows. The bridge finds the saved backend
+/// by itself, but Python names every one except Parakeet Ultra.
+priv fn gui_bridge_arguments(args: GuiArgs) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { lad.core.InvalidValue } {
+    let words: Vec<str> = ["bridge", "--host", args.host.clone(), "--port", "${args.port}"]
+    let backend = selected(args.backend)?
+    if args.backend.is_some() || backend != .Parakeet {
+        words.push("--backend")
+        words.push(backend.id())
+    }
+    words
+}
+
+/// This program's environment with what `lad.gui` reads.
+priv fn window_environment(args: GuiArgs, move bridge_command: str) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    let set: Vec<(str, str)> = [
+        (URL_ENV, "http://${args.host}:${args.port}")
+        ("LOCAL_AI_DICTATION_BRIDGE_COMMAND", args.bridge_command.clone() ?? bridge_command)
+    ]
+    if args.hotkey is .Some(keys) && !keys.is_empty() { set.push(("LOCAL_AI_DICTATION_HOTKEY", keys.clone())) }
+    for (name, value) in std.sys.Env.vars() {
+        if !set.any({ s => s.0 == name }) { entries.push("$name=$value") }
+    }
+    for (name, value) in set { entries.push("$name=$value") }
+    entries
+}

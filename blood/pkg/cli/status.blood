@@ -1,0 +1,165 @@
+// `status`: one line of JSON for a status bar, as integrations/waybar/local-ai-dictation-status.py
+// prints it. Like the script it also plays the sounds of a session, and pastes a new transcript that
+// the bridge left in the clipboard. Both share the files that remember what the last run saw.
+namespace lad.cli
+
+const HEALTH_WAIT_NS: u64 = 1_000_000_000
+
+@derive(std.Json)
+struct BarStatus {
+    text: str
+    alt: str
+    tooltip: str
+    class: str
+}
+
+priv fn status() -> u8 needs {
+    std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio
+} fails { Problem, std.sys.IoError } {
+    let at = bridge_address()?
+    let reply: Option<lad.bridge.Reply> = try lad.bridge.request(at.host, at.port, "GET", "/health", HEALTH_WAIT_NS)
+    let health = if reply is .Some(r) && r.status == 200 { std.json.Value.parse(r.body) ?? .Null } else { std.json.Value.Null }
+    let shown = classify(health, lad.core.get_backend() ?? lad.core.DEFAULT_BACKEND)
+    let folder = std.path.join(state_home(), "local-ai-dictation-waybar")
+    std.sys.Fs.make_dir_all(folder)?
+    play_changes(folder, shown.class)?
+    paste_new_transcript(folder, member(health, "session"))?
+    print_json(shown)?
+    lad.core.EXIT_OK
+}
+
+priv fn state_home() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? std.path.join(std.sys.home_dir() ?? "/", ".local/state")
+}
+
+/// What the bar shows for an answer of `GET /health`; `.Null` when there was none, which an empty
+/// answer counts as.
+priv fn classify(health: std.json.Value, preferred: lad.core.Backend) -> BarStatus {
+    let saved = preferred.label()
+    if health.len() == 0 {
+        return BarStatus { text: "󰍬 $saved", alt: "$saved offline", tooltip: "Bridge offline\nPreferred model: $saved", class: "offline" }
+    }
+    let session = member(health, "session")
+    if !member(health, "bridge").is_object() || !session.is_object() {
+        return BarStatus { text: "󰍬 $saved", alt: "AI Dictation error", tooltip: "Unexpected bridge payload", class: "error" }
+    }
+    let running = preferred
+    for b in lad.core.BACKENDS {
+        if b.id() == text_of(member(session, "config"), "backend") { running = b }
+    }
+    let name = running.label()
+    let loaded = is_set(member(health, "bridge"), "model_loaded")
+    let state = text_of(session, "state")
+    let (class, alt, tooltip) = if state == "recording" {
+        (state, "$name recording", "Recording with $name…\nLeft click to stop\nRight click to switch model")
+    } else if state == "starting" || is_set(session, "model_loading") {
+        let message = if loaded { "Preparing to record…" } else { "Loading model and preparing to record…" }
+        ("starting", "$name starting", "$message\nLeft click: start/stop\nRight click: switch model")
+    } else if state == "transcribing" {
+        (state, "$name transcribing", "Transcribing with $name…")
+    } else if state == "error" {
+        let error = text_of(session, "last_error")
+        (state, "$name error", if error.is_empty() { "Bridge error" } else { error })
+    } else if loaded {
+        ("idle", "$name ready", "$name ready\n${last_result(member(session, "last_transcript"))}")
+    } else {
+        let first = if preferred == .Willow { "connect to Willow Voice cloud" } else { "load $saved" }
+        ("idle", "$saved ready", "Ready. First recording will $first.\nLeft click: record\nRight click: switch model")
+    }
+    BarStatus { text: "󰍬 $name", alt, tooltip, class }
+}
+
+/// The last transcript with what the user should know about it, else how to record.
+priv fn last_result(transcript: std.json.Value) -> str {
+    let text = text_of(transcript, "transcript").trim()
+    if text.is_empty() { return "Left click: record\nRight click: switch model" }
+    let metadata = member(transcript, "metadata")
+    let notes = if is_set(metadata, "warning") {
+        "Warning: ${text_of(metadata, "warning")}\n"
+    } else if is_set(metadata, "truncated") {
+        "Warning: the text was cut off, so the end may be missing.\n"
+    } else {
+        ""
+    }
+    // Set by Cohere when the NVIDIA GPU was too full to load it.
+    if text_of(metadata, "device_fallback") == "nvidia-out-of-memory" {
+        let device = if text_of(transcript, "device") == "igpu" { "Radeon" } else { "CPU" }
+        notes.push("Ran on the $device: the NVIDIA card did not have enough free memory.\n")
+    }
+    "${notes}Last transcript:\n$text"
+}
+
+/// Plays a sound when a recording starts and when a session ends, once for each.
+priv fn play_changes(folder: str, state: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let file = std.path.join(folder, "last-state")
+    let previous = remembered(file)
+    if previous == state { return }
+    if state == "recording" {
+        play("session-start.wav")
+    } else if state == "idle" && previous is "starting" | "recording" | "transcribing" {
+        play("session-complete.wav")
+    }
+    remember(file, state)?
+}
+
+/// Starts a player and does not wait for it. Without a sound file or a player it stays silent.
+priv fn play(name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(assets) = std.sys.Env.var_non_empty("LOCAL_AI_DICTATION_ASSET_DIR") else { return }
+    let sound = std.path.join(assets, name)
+    if !(std.sys.Fs.exists(sound) ?? false) { return }
+    for (player, options) in [("paplay", ""), ("pw-play", ""), ("ffplay", "-v quiet -nodisp -autoexit")] {
+        let .Some(path) = std.sys.which(player, .BinaryOnly) else { continue }
+        let command = std.sys.command(path)
+        if !options.is_empty() { command.args = options.split(" ") }
+        std.sys.arg(mut command, sound)
+        start_detached(command) ?? ()
+        return
+    }
+}
+
+/// Pastes the transcript of a session that ended since the last run, unless the bridge did. The first
+/// run only remembers, so an old transcript is never pasted.
+priv fn paste_new_transcript(folder: str, session: std.json.Value) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process
+} fails { Problem, std.sys.IoError } {
+    let completed = text_of(session, "last_completed_at")
+    let file = std.path.join(folder, "last-completed-at")
+    let previous = remembered(file)
+    if completed.is_empty() || completed == previous { return }
+    remember(file, completed)?
+    let text = text_of(member(session, "last_transcript"), "transcript").trim()
+    if previous.is_empty() || text.is_empty() || !member(session, "paste_dispatched_at").is_null() { return }
+    if paster()? is .Some(p) { let _ = p.paste() }
+}
+
+/// The bridge's paster. Its switch only says whether the bridge pastes.
+priv fn paster() -> Option<lad.output.Paster> needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let switched_on = std.sys.EnvPatch.new().set("LOCAL_AI_DICTATION_HYPRLAND_PASTE", "1") ?? std.sys.EnvPatch.new()
+    provide { std.sys.Env.Overlay(move switched_on) } {
+        lad.output.Paster.from_env() catch { e => fail Problem { message: "$e" } }
+    }
+}
+
+/// What an earlier run wrote to `file`, or "".
+priv fn remembered(file: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text(file) ?? "").trim() }
+
+/// Without waiting for the disk, unlike `std.sys.write_text`: a bar runs this for every change.
+priv fn remember(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// The member `key`, `.Null` without one.
+priv fn member(object: std.json.Value, key: str) -> std.json.Value { object.get(key) ?? .Null }
+
+/// The member `key` as text; "" when it is missing, null, false or empty.
+priv fn text_of(object: std.json.Value, key: str) -> str {
+    match member(object, key) {
+        .Null | .Bool(false) => ""
+        .Str(text) => text.clone()
+        other => other.encode()
+    }
+}
+
+priv fn is_set(object: std.json.Value, key: str) -> bool { !text_of(object, key).is_empty() }

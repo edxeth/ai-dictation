@@ -4,16 +4,17 @@ namespace lad.cli
 
 const PROGRAM_HELP: str = """
 usage: local-ai-dictation [-h]
-                          {dictation,devices,doctor,bridge,bridge-toggle,backend,willow-session}
+                          {dictation,devices,doctor,benchmark,bridge,bridge-toggle,backend,willow-session,gui,status,toggle}
                           ...
 
 AI Dictation.
 
 positional arguments:
-  {dictation,devices,doctor,bridge,bridge-toggle,backend,willow-session}
+  {dictation,devices,doctor,benchmark,bridge,bridge-toggle,backend,willow-session,gui,status,toggle}
     dictation           Run one interactive dictation session.
     devices             List available input devices.
     doctor              Diagnose environment readiness for dictation.
+    benchmark           Benchmark prerecorded WAV fixtures deterministically.
     bridge              Run an opt-in localhost control bridge for a desktop
                         app.
     bridge-toggle       Toggle the current bridge recording session over
@@ -21,6 +22,10 @@ positional arguments:
     backend             Get, set, or toggle the persisted backend selection.
     willow-session      Log in, import, or inspect the private Willow cloud
                         session.
+    gui                 Run the desktop app.
+    status              Print the state of the bridge as JSON for a status bar.
+    toggle              Toggle the recording from a key binding, starting the
+                        bridge when needed.
 
 options:
   -h, --help            show this help message and exit
@@ -68,6 +73,41 @@ options:
                         PyAudio input device index or exact device name
 """
 
+/// What follows the usage on the page for `--help` after an option without a command.
+const DICTATION_DETAILS: str = """
+AI Dictation with selectable Whisper, Parakeet, Bark, or Willow backends.
+
+options:
+  -h, --help            show this help message and exit
+  --backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
+                        Select the transcription backend
+  -d, --debug           Verbose diagnostics: device, timings, GPU memory (logs to file unless --log-file=-)
+  --cpu                 Force CPU inference
+  --vad                 Enable VAD-driven auto-stop when supported by the runtime
+  --max-silence-ms MAX_SILENCE_MS
+                        Silence duration required before VAD auto-stop becomes eligible
+  --min-speech-ms MIN_SPEECH_MS
+                        Minimum cumulative voiced duration before VAD stop can trigger
+  --vad-mode {0,1,2,3}  WebRTC-VAD aggressiveness
+  --format {text,json}  Transcript output format
+  --output-file OUTPUT_FILE
+                        Optional transcript output file path
+  --clipboard, --no-clipboard
+                        Enable or disable clipboard copy
+  --log-file LOG_FILE   Debug log file (use '-' for stderr)
+  --list-devices        List audio input devices and exit
+  --input-device INPUT_DEVICE
+                        PyAudio input device index or exact device name
+
+Examples:
+  local-ai-dictation dictation
+  local-ai-dictation dictation --backend whisper
+  local-ai-dictation dictation --debug
+  local-ai-dictation dictation --cpu
+  local-ai-dictation dictation --list-devices
+  local-ai-dictation dictation --input-device 2
+"""
+
 const DEVICES_HELP: str = """
 usage: local-ai-dictation devices [-h] [--json]
 
@@ -92,6 +132,24 @@ options:
   --backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
                         Backend readiness to diagnose (defaults to the
                         persisted selection).
+"""
+
+const BENCHMARK_HELP: str = """
+usage: local-ai-dictation benchmark [-h] --fixture FIXTURE [--runs RUNS]
+                                    [--backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
+                                    [--json] [--cpu] [--check-expected]
+
+Benchmark prerecorded WAV fixtures deterministically.
+
+options:
+  -h, --help            show this help message and exit
+  --fixture FIXTURE     Local WAV fixture path.
+  --runs RUNS           Number of warm transcription runs to execute.
+  --backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
+                        Transcription backend to benchmark.
+  --json                Emit machine-readable JSON.
+  --cpu                 Force CPU inference.
+  --check-expected      Require and compare the expected transcript sidecar.
 """
 
 const BRIDGE_HELP: str = """
@@ -191,4 +249,63 @@ options:
                         login.
   --port PORT           Running bridge port to reload after a successful
                         login.
+"""
+
+const GUI_HELP: str = """
+usage: local-ai-dictation gui [-h]
+                              [--backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
+                              [--host HOST] [--port PORT] [--hotkey HOTKEY]
+                              [--bridge-command BRIDGE_COMMAND]
+
+Run the desktop app.
+
+options:
+  -h, --help            show this help message and exit
+  --backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
+                        Backend name used when generating the default bridge
+                        startup command.
+  --host HOST           Bridge host the desktop app should connect to.
+  --port PORT           Bridge port the desktop app should connect to.
+  --hotkey HOTKEY       Optional global hotkey override for the desktop app.
+  --bridge-command BRIDGE_COMMAND
+                        Optional command string shown in the UI for starting
+                        the bridge.
+"""
+
+const STATUS_HELP: str = """
+usage: local-ai-dictation status [-h]
+
+Print the state of the bridge as JSON for a status bar such as Waybar. It also
+plays the start and end sounds, and pastes a new transcript that the bridge did
+not paste itself.
+
+options:
+  -h, --help  show this help message and exit
+
+environment:
+  LOCAL_AI_DICTATION_BRIDGE_URL       Bridge address (http://127.0.0.1:8765).
+  LOCAL_AI_DICTATION_ASSET_DIR        Folder with session-start.wav and
+                                      session-complete.wav.
+  LOCAL_AI_DICTATION_PASTE_SHORTCUTS  Paste shortcuts, CLASS=MODS+KEY,...
+"""
+
+const TOGGLE_HELP: str = """
+usage: local-ai-dictation toggle [-h]
+
+Toggle the recording from a key binding. It starts the bridge when none runs,
+waits while the model loads, and shows problems as desktop notifications.
+
+options:
+  -h, --help  show this help message and exit
+
+environment:
+  LOCAL_AI_DICTATION_BRIDGE_URL             Bridge address
+                                            (http://127.0.0.1:8765).
+  LOCAL_AI_DICTATION_BRIDGE_LAUNCHER        Program that starts the bridge
+                                            (~/.local/bin/local-ai-dictation-bridge).
+  LOCAL_AI_DICTATION_BRIDGE_START_ATTEMPTS  Quarters of a second to wait for a
+                                            started bridge (40).
+  LOCAL_AI_DICTATION_HEALTH_CURL_MAX_TIME   Seconds to wait for a health check
+                                            (2).
+  LOCAL_AI_DICTATION_TOGGLE_CURL_MAX_TIME   Seconds to wait for the toggle (70).
 """

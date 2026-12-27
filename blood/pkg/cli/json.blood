@@ -11,3 +11,9 @@ priv fn print_json_text(json: str) needs { std.sys.Stdio } fails { std.sys.IoErr
     line.push_byte('\n')
     std.sys.Stdio.write_out(line)?
 }
+
+/// For a package that prints JSON in std's compact form: each write is one JSON text.
+layer Stdio.PythonJson: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { print_json_text(std.text.from_utf8_lossy(bytes))? }
+    ..
+}

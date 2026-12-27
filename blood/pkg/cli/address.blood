@@ -1,0 +1,14 @@
+// The bridge that `status` and `toggle` talk to. A bar or a key binding starts them without options.
+namespace lad.cli
+
+const URL_ENV: str = "LOCAL_AI_DICTATION_BRIDGE_URL"
+
+struct Address { host: str, port: u16 }
+
+/// `$LOCAL_AI_DICTATION_BRIDGE_URL`, else the bridge's default address.
+priv fn bridge_address() -> Address needs { std.sys.Env } fails { Problem } {
+    let .Some(text) = std.sys.Env.var_non_empty(URL_ENV) else { return Address { host: "127.0.0.1", port: 8765 } }
+    let url = std.url.parse(text) catch { _ => fail Problem { message: "Invalid $URL_ENV: '$text'" } }
+    if url.scheme != "http" { fail Problem { message: "Invalid $URL_ENV: '$text' does not start with http://" } }
+    Address { host: url.host.replace("[", "").replace("]", ""), port: url.port ?? 80 }
+}

@@ -30,6 +30,10 @@ priv fn willow_session(args: WillowArgs) -> u8 needs {
 priv fn login_status(args: WillowArgs) -> LoginStatus needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, lad.willow.Native
 } fails { Problem, std.sys.IoError, std.os.Errno, lad.willow.Error } {
+    if args.action == .Status && !(std.sys.Env.var("WILLOW_ACCESS_TOKEN") ?? "").trim().is_empty() {
+        // The backend uses this token instead of a stored login, and nothing can refresh it.
+        return LoginStatus { ready: false, session_path: lad.willow.login_path()?, source_path: stored_login()?, expires_at: .None, refreshable: false }
+    }
     let path = match args.action {
         .Status => lad.willow.find_login()?
         .Import => {
@@ -41,6 +45,17 @@ priv fn login_status(args: WillowArgs) -> LoginStatus needs {
     let login = lad.willow.read_login(path)?
     let refreshable = login.refresh_token.is_some()
     LoginStatus { ready: refreshable, session_path: lad.willow.login_path()?, source_path: path, expires_at: login.expires_at, refreshable }
+}
+
+/// Where `find_login` would look, without reading or copying a login, and also when there is none.
+priv fn stored_login() -> str needs { std.sys.Env, std.sys.Fs } fails { lad.willow.Error } {
+    let path = lad.willow.login_path()?
+    let legacy = std.path.join(state_home(), "willow-linux/supabase-session.json")
+    if !is_plain_file(path) && is_plain_file(legacy) { legacy } else { path }
+}
+
+priv fn is_plain_file(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)) is .Ok(found) && found.kind is .File
 }
 
 priv fn expand_home(path: str) -> str needs { std.sys.Env } {

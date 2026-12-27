@@ -29,8 +29,14 @@ test "a refused command line says why in argparse's words, with status 2" {
         ("bridge --port x", "local-ai-dictation bridge: error: argument --port: invalid int value: 'x'")
         ("bridge --vad-mode 7", "local-ai-dictation bridge: error: argument --vad-mode: invalid choice: '7' (choose from 0, 1, 2, 3)")
         ("bridge --host", "local-ai-dictation bridge: error: argument --host: expected one argument")
+        ("bridge --host --vad", "local-ai-dictation bridge: error: argument --host: expected one argument")
+        ("bridge --host -- x", "local-ai-dictation bridge: error: argument --host: expected one argument")
+        ("willow-session --port --json status", "local-ai-dictation willow-session: error: argument --port: expected one argument")
+        ("bridge --port x --host --vad", "local-ai-dictation bridge: error: argument --port: invalid int value: 'x'")
+        ("bridge --backend nope --help", "local-ai-dictation bridge: error: argument --backend: invalid choice: 'nope' (choose from $ids)")
         ("bridge --clipboard=1", "local-ai-dictation bridge: error: argument --clipboard/--no-clipboard: ignored explicit argument '1'")
         ("backend", "local-ai-dictation backend: error: the following arguments are required: action")
+        ("benchmark --json", "local-ai-dictation benchmark: error: the following arguments are required: --fixture")
         ("bridge a", "local-ai-dictation: error: unrecognized arguments: a")
         ("--foo", "local-ai-dictation dictation: error: unrecognized arguments: --foo")
     ] {
@@ -41,11 +47,26 @@ test "a refused command line says why in argparse's words, with status 2" {
 }
 
 test "a command that is not ported is refused" {
-    for name in ["benchmark", "gui", "gui-stage", "gui-package"] {
+    for name in ["gui-stage", "gui-package"] {
         let stop = refusal([name.clone(), "--json"])
         assert stop.status == 2
         assert last_line(stop).contains("'$name'")
     }
+}
+
+test "words that look like options but are values are accepted" {
+    assert parse(["bridge", "--max-silence-ms", "-5", "--log-file", "-", "--input-device", "-my mic", "--vad"])? is .Bridge(a)
+        && a.max_silence_ms == -5 && a.log_file == .Some("-") && a.input_device == .Some("-my mic") && a.vad
+}
+
+// Python's parser for a line without a command has a page of its own, with examples.
+test "--help after an option without a command shows the page with examples" {
+    let own = refusal(["--debug", "--help"])
+    assert own.status == 0
+    assert own.text.starts_with("usage: local-ai-dictation dictation [-h]\n")
+    assert own.text.contains("\n\nAI Dictation with selectable Whisper, Parakeet, Bark, or Willow backends.\n\noptions:\n")
+    assert last_line(own).trim() == "local-ai-dictation dictation --input-device 2"
+    assert !refusal(["dictation", "--debug", "--help"]).text.contains("Examples:")
 }
 
 // test_cli_overrides_environment, and the environment where the command line says nothing.
@@ -159,6 +180,14 @@ test "JSON lines are those of json.dumps" {
     }
 }
 
+// As json.dumps writes the same value.
+test "the JSON of the benchmark is that of json.dumps too" {
+    provide { std.sys.Stdio.Capture } {
+        provide { Stdio.PythonJson } { std.sys.Stdio.write_out("{\"run_ms\":[1.5,2.0],\"transcript\":\"é\"}\n")? }
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"run_ms\": [1.5, 2.0], \"transcript\": \"\\u00e9\"}\n"
+    }
+}
+
 /// `willow-session` with a home folder and no desktop, and what it prints.
 priv fn run_willow(home: str, arguments: Vec<str>, typed: str) -> Result<str, Problem> needs {
     std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, lad.willow.Native
@@ -187,6 +216,25 @@ test "willow-session import stores the login and tells about it without the toke
         let told = "{\"ready\": true, \"session_path\": \"$stored\", \"source_path\": \"$stored\", \"expires_at\": 4000000000.0, \"refreshable\": true}\n"
         assert run_willow(home, ["willow-session", "import", "~/official.json", "--json"], "")? is .Ok(text) && text == told
         assert run_willow(home, ["willow-session", "status", "--json"], "")? is .Ok(text) && text == told
+    }
+}
+
+// Python's answer for the same environment.
+test "willow-session status with a token in the environment is not ready, and needs no login file" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, lad.willow.Native } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        std.sys.Env.Test.set("WILLOW_ACCESS_TOKEN", "token")
+        let own = "/state/local-ai-dictation/willow-session.json"
+        let old = "/state/willow-linux/supabase-session.json"
+        let .WillowSession(args) = parse(["willow-session", "status"])? else { fail std.NotFound {} }
+        let status = login_status(args)?
+        assert !status.ready && !status.refreshable && status.expires_at.is_none()
+        assert status.session_path == own && status.source_path == own
+        // It names the login of the older client, and does not copy it.
+        std.sys.Fs.make_dir_all("/state/willow-linux")?
+        std.sys.write_text(old, "{\"access_token\": \"a\", \"refresh_token\": \"r\"}")?
+        assert login_status(args)?.source_path == old
+        assert !std.sys.Fs.exists(own)?
     }
 }
 
