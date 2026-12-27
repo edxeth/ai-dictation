@@ -1,0 +1,252 @@
+// The interactive `dictation` command: Enter starts a recording, Enter ends it, and the text goes to
+// standard output, the output file and the clipboard. Then it waits for the next one.
+namespace lad.dictation
+
+/// Holds back the signals that end the app, for `run`. Call it before anything starts a thread,
+/// such as `std.tasks.PoolTasks` or an engine: a thread that is older still dies of them, and the app
+/// with it.
+pub fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open([.Int, .Term])?
+}
+
+/// Runs the command until the user ends it, and returns the exit status. `signals` is from
+/// `watch_signals`. It reads standard input. With `list_devices` set, call `list_devices` instead.
+pub fn run(config: lad.core.DictationConfig, signals: std.sys.SignalWatcher) -> u8 needs {
+    lad.core.Engine, lad.session.Microphone, std.sys.Signals, std.sys.Poll, std.sys.Clock, std.sys.Stdio,
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let .Some(fd) = std.sys.Signals.poll_fd(signals) else {
+        fail std.sys.IoError { path: "<signals>", kind: .Invalid }
+    }
+    let terminal = open_terminal(fd)?
+    provide { Keyboard.Terminal(move terminal) } { dictate(config) }
+}
+
+/// Prints the input devices, for `--list-devices`, and returns the exit status.
+pub fn list_devices(config: lad.core.DictationConfig) -> u8 needs { lad.mic.Native, std.sys.Stdio, std.sys.Fs } {
+    if !greet(config) { return lad.core.EXIT_ERROR }
+    print_devices(try lad.mic.list_devices())
+}
+
+priv fn print_devices(found: Result<Vec<lad.mic.Device>, lad.mic.Error>) -> u8 needs { std.sys.Stdio } {
+    let screen = Screen { to_stderr: false }
+    match found {
+        .Ok(devices) => {
+            say(screen, "Input devices:")
+            for d in devices {
+                let mark = if d.is_default_candidate { " default" } else { "" }
+                say(screen, "- id=${d.id} name='${d.name}' rate=${d.default_sample_rate}Hz host_api=${d.host_api}$mark")
+            }
+            lad.core.EXIT_OK
+        }
+        .Err(e) => {
+            say(screen, "Error listing devices: ${lad.session.audio_error(e)}")
+            lad.core.EXIT_ERROR
+        }
+    }
+}
+
+priv fn screen_for(config: lad.core.DictationConfig) -> Screen { Screen { to_stderr: config.format == .Json } }
+
+/// The first lines. False when the debug log cannot be written, which it tells.
+priv fn greet(config: lad.core.DictationConfig) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    let screen = screen_for(config)
+    if config.debug && config.log_file != "-" {
+        // Python's libraries logged to this file. Nothing here does, but a log of an earlier version
+        // must not stay and mislead.
+        if (try std.sys.Fs.write(config.log_file, [])) is .Err(e) {
+            say(screen, "❌ Error: Could not write the debug log ${config.log_file}: ${e.kind.message()}")
+            return false
+        }
+        say(screen, "Debug logs -> ${config.log_file}")
+    }
+    say(screen, "Starting...")
+    true
+}
+
+priv fn dictate(config: lad.core.DictationConfig) -> u8 needs {
+    Keyboard, lad.core.Engine, lad.session.Microphone, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env,
+    std.sys.Process, std.tasks.Tasks
+} {
+    let controls = new_controls()
+    let status = lad.core.EXIT_OK
+    scope {
+        let listening = fork { listen(controls) }
+        status = converse(controls, config)
+        quit(controls)
+        Keyboard.wake()
+        std.tasks.Task.join_ok(move listening)
+    }
+    release_controls(move controls)
+    status
+}
+
+priv fn converse(c: Controls, config: lad.core.DictationConfig) -> u8 needs {
+    Keyboard, lad.core.Engine, lad.session.Microphone, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env,
+    std.sys.Process, std.tasks.Tasks
+} {
+    let screen = screen_for(config)
+    if !greet(config) { return lad.core.EXIT_ERROR }
+    let start = std.sys.Clock.now()
+    let loaded = with_spinner(c, screen, "⏳ Loading model") { => try lad.core.Engine.load() }
+    if is_quitting(c) { return lad.core.EXIT_OK }
+    if loaded is .Err(e) {
+        say(screen, "❌ Error: $e")
+        return lad.core.EXIT_ERROR
+    }
+    print_banner(screen, config, std.sys.Clock.now() - start)
+    while wait_for_press(c) {
+        if dictate_once(c, screen, config) is .Some(status) { return status }
+        say(screen, "Press ENTER to start recording (Ctrl+C to exit)...")
+    }
+    lad.core.EXIT_OK
+}
+
+priv fn print_banner(screen: Screen, config: lad.core.DictationConfig, load_ns: u64) needs {
+    lad.core.Engine, std.sys.Stdio, std.sys.Fs
+} {
+    let title = match config.backend {
+        .Whisper => "🚀 LOCAL AI DICTATION · WHISPER DISTIL LARGE V3.5"
+        .Willow => "☁️ LOCAL AI DICTATION · WILLOW VOICE FRONTIER (SERVER-SELECTED)"
+        _ => "🚀 LOCAL AI DICTATION · ${std.text.upper(config.backend.label())}"
+    }
+    let rule = "============================================================"
+    let device = lad.core.Engine.device()
+    say(screen, title)
+    if device is .Some("cuda" | "dgpu") && nvidia_gpu() is .Some(name) { say(screen, "✅ GPU: $name") }
+    say(screen, rule)
+    say(screen, "📝 Press ENTER to start → Speak → Press ENTER to stop")
+    say(screen, "   Ctrl+C to exit")
+    say(screen, "$rule\n")
+    if !config.debug { return }
+    say(screen, "Backend: ${config.backend.id()}")
+    say(screen, "Model device: ${if config.backend == .Willow { "Willow Voice cloud" } else { device ?? "unknown" }}")
+    if config.backend == .Whisper {
+        // What the Python helper loads on each device.
+        let compute = match device {
+            .Some("cuda") => "float16"
+            .Some(_) => "int8"
+            .None => "unknown"
+        }
+        say(screen, "Compute type: $compute")
+    }
+    say(screen, "Model load time: ${seconds(load_ns, 3)}s")
+}
+
+/// The name of the first NVIDIA GPU, from the driver. Only for an engine that runs on it: the card
+/// is awake then.
+priv fn nvidia_gpu() -> Option<str> needs { std.sys.Fs } {
+    let folder = "/proc/driver/nvidia/gpus"
+    for gpu in std.sys.Fs.list(folder) ?? [] {
+        let facts = std.sys.Fs.read_text("$folder/${gpu.name}/information") ?? ""
+        for line in facts.lines() {
+            if line.starts_with("Model:") { return .Some(line[6..].trim()) }
+        }
+    }
+    .None
+}
+
+/// One recording and its text. `.Some` ends the command with that exit status.
+priv fn dictate_once(c: Controls, screen: Screen, config: lad.core.DictationConfig) -> Option<u8> needs {
+    Keyboard, lad.core.Engine, lad.session.Microphone, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env,
+    std.sys.Process, std.tasks.Tasks
+} {
+    let record_start = std.sys.Clock.now()
+    let audio: Vec<i16> = []
+    if (try record(c, screen, config, mut audio)) is .Err(e) {
+        if !is_quitting(c) {
+            if e is .Interrupted(reason) {
+                say(screen, "❌ Error: The microphone stopped during the recording: $reason")
+                return .Some(lad.core.EXIT_ERROR)
+            }
+            say(screen, "❌ Audio error: ${lad.session.audio_error(e)}")
+        }
+        return .Some(lad.core.EXIT_OK)
+    }
+    let record_ns = std.sys.Clock.now() - record_start
+    if audio.is_empty() || is_quitting(c) { return .Some(lad.core.EXIT_OK) }
+
+    let infer_start = std.sys.Clock.now()
+    let answer = try transcribe(c, screen, config, audio)
+    if is_quitting(c) { return .Some(lad.core.EXIT_OK) }
+    let result = match move answer {
+        .Ok(result) => result
+        .Err(e) => {
+            say(screen, "❌ Error: $e")
+            return .None
+        }
+    }
+    let infer_ns = std.sys.Clock.now() - infer_start
+    deliver(screen, config, result) catch {
+        e => {
+            say(screen, "❌ Error: Could not write the transcript to ${e.path}: ${e.kind.message()}")
+            return .Some(lad.core.EXIT_ERROR)
+        }
+    }
+    if config.debug {
+        let length = audio.len() * 1_000_000_000 / lad.session.SAMPLE_RATE.to_u64()
+        say(screen, "Audio length: ${seconds(length, 2)}s | Record: ${seconds(record_ns, 3)}s | Infer: ${seconds(infer_ns, 3)}s")
+    }
+    .None
+}
+
+/// Records until Enter and the rest of a word, or with `vad` also until the speech is over.
+priv fn record(c: Controls, screen: Screen, config: lad.core.DictationConfig, mut audio: Vec<i16>) needs {
+    Keyboard, lad.session.Microphone, std.sys.Clock, std.sys.Stdio
+} fails { lad.mic.Error } {
+    let voice_stop = Option<lad.session.VoiceStop>.None
+    if config.vad {
+        voice_stop = .Some(lad.session.VoiceStop.new(config.vad_mode, config.min_speech_ms, config.max_silence_ms) catch {
+            lad.vad.Error.InvalidMode(mode) => fail .Unavailable("WebRTC VAD unavailable: $mode is an invalid mode, must be 0-3")
+            e => fail .Unavailable("WebRTC VAD unavailable: $e")
+        })
+    }
+    begin_capture(c)
+    defer end_capture(c)
+    let recording = false
+    lad.session.capture(config.input_device, move voice_stop, mut audio, { => asked(c) }) { _ =>
+        if !recording {
+            recording = true
+            say(screen, "🎤 Recording...")
+        }
+        true
+    }?
+}
+
+/// The text of `audio`. Audio without speech gives an empty one and never reaches the engine.
+priv fn transcribe(c: Controls, screen: Screen, config: lad.core.DictationConfig, audio: Vec<i16>) -> lad.core.TranscriptionResult needs {
+    lad.core.Engine, std.sys.Stdio, std.tasks.Tasks
+} fails { lad.core.AppError } {
+    let metadata: Map<str, std.json.Value> = Map.new()
+    metadata.insert("backend", .Str(config.backend.id()))
+    if !(lad.vad.has_probable_speech(audio, lad.session.SAMPLE_RATE, config.vad_mode, lad.session.MIN_VOICED_MS) ?? true) {
+        metadata.insert("silence_filtered", .Bool(true))
+        return lad.core.TranscriptionResult { text: "", metadata }
+    }
+    let result = with_spinner(c, screen, "🤖 Generating...") { =>
+        try lad.core.Engine.transcribe(audio, lad.session.SAMPLE_RATE)
+    }?
+    result.metadata.for_each { key, value => metadata.insert(key.clone(), value.clone()) }
+    if metadata.get_view("truncated") is .Some(reason) {
+        say(screen, "⚠️ Transcript cut short (${reason.as_str() ?? "$reason"}); kept the text decoded so far")
+    }
+    lad.core.TranscriptionResult { metadata, ..result }
+}
+
+priv fn deliver(screen: Screen, config: lad.core.DictationConfig, result: lad.core.TranscriptionResult) needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process
+} fails { std.sys.IoError } {
+    let metadata = std.json.object()
+    result.metadata.for_each { key, value => metadata.push(key, value) }
+    let transcript = lad.output.Transcript { text: result.text.clone(), device: result.device.clone(), metadata: metadata.finish() }
+    let warning = lad.output.emit(transcript, lad.output.Options {
+        format: if config.format == .Json { .Json } else { .Text }
+        output_file: config.output_file.clone()
+        clipboard: config.clipboard
+    })?
+    // Not by `emit`, which only knows standard error.
+    if config.debug && warning is .Some(e) { say(screen, "Clipboard warning: $e") }
+}
+
+/// As Python's `f"{x:.3f}"`.
+priv fn seconds(ns: u64, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(ns.to_f64() / 1e9, decimals) }

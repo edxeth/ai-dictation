@@ -1,0 +1,141 @@
+// What the user asked for, between the task that hears it and the dictation that acts on it.
+namespace lad.dictation
+
+/// A microphone that delivers nothing cannot end the recording itself. The slack keeps the
+/// capture's own limit first.
+const CAPTURE_END_WAIT_NS: u64 = lad.session.MAX_TAIL_NS + 50_000_000
+
+struct Controls {
+    priv wishes: std.sync.Mutex<Wishes>
+    /// Released when a task that waits for a press should look again.
+    priv news: std.sync.Semaphore
+}
+
+@derive(Copy)
+struct Wishes {
+    /// Presses of Enter that nothing used yet. One typed ahead starts or ends the next recording.
+    priv presses: u64
+    /// No press will follow.
+    priv closed: bool
+    priv quitting: bool
+    priv capture: Capture
+}
+
+@derive(Copy)
+enum Capture {
+    Off
+    Running
+    /// The user ended it. At `limit` the microphone is stopped, unless that was done.
+    Finishing { limit: Option<u64> }
+}
+
+priv fn new_controls() -> Controls {
+    Controls {
+        wishes: std.sync.Mutex.new(Wishes { presses: 0, closed: false, quitting: false, capture: .Off })
+        news: std.sync.Semaphore.new(0)
+    }
+}
+
+priv fn release_controls(move c: Controls) {
+    let Controls { wishes, .. } = move c
+    let _ = std.sync.Mutex.into_inner(move wishes)
+}
+
+/// Turns events into wishes until `quit`.
+priv fn listen(c: Controls) needs { Keyboard, lad.core.Engine, lad.session.Microphone, std.sys.Clock } {
+    while !is_quitting(c) {
+        match Keyboard.next(capture_limit(c)) {
+            .Enter => press(c)
+            .Closed => close(c)
+            .Quit => quit(c)
+            .Nothing => stop_overdue(c)
+        }
+    }
+}
+
+priv fn press(c: Controls) needs { std.sys.Clock } {
+    c.wishes.with { mut w =>
+        if w.capture is .Running { w.capture = finishing() } else { w.presses += 1 }
+    }
+    c.news.release(1)
+}
+
+/// The end of the input also ends a recording.
+priv fn close(c: Controls) needs { std.sys.Clock } {
+    c.wishes.with { mut w =>
+        w.closed = true
+        if w.capture is .Running { w.capture = finishing() }
+    }
+    c.news.release(1)
+}
+
+priv fn finishing() -> Capture needs { std.sys.Clock } {
+    .Finishing { limit: .Some(std.sys.Clock.now() + CAPTURE_END_WAIT_NS) }
+}
+
+/// Ends whatever runs. Only the first call counts.
+priv fn quit(c: Controls) needs { lad.core.Engine, lad.session.Microphone } {
+    let first = c.wishes.with { mut w => !std.mem.replace(mut w.quitting, true) }
+    if !first { return }
+    c.news.release(1)
+    lad.session.Microphone.stop()
+    lad.core.Engine.abort()
+}
+
+priv fn is_quitting(c: Controls) -> bool { c.wishes.with { mut w => w.quitting } }
+
+/// Blocks until the next press; false when the app should end instead.
+priv fn wait_for_press(c: Controls) -> bool {
+    while true {
+        let answer: Option<bool> = c.wishes.with { mut w =>
+            if w.quitting {
+                .Some(false)
+            } else if w.presses > 0 {
+                w.presses -= 1
+                .Some(true)
+            } else if w.closed {
+                .Some(false)
+            } else {
+                .None
+            }
+        }
+        if answer is .Some(pressed) { return pressed }
+        c.news.acquire(1)
+    }
+    false
+}
+
+/// From now on a press ends the recording. One that was typed ahead does so at once.
+priv fn begin_capture(c: Controls) needs { Keyboard, std.sys.Clock } {
+    let ended = c.wishes.with { mut w =>
+        let ended = w.presses > 0 || w.closed
+        if w.presses > 0 { w.presses -= 1 }
+        w.capture = if ended { finishing() } else { .Running }
+        ended
+    }
+    // So that `listen` learns the limit.
+    if ended { Keyboard.wake() }
+}
+
+priv fn end_capture(c: Controls) { c.wishes.with { mut w => w.capture = .Off } }
+
+priv fn asked(c: Controls) -> lad.session.Press {
+    c.wishes.with { mut w =>
+        if w.quitting { return .Now }
+        if w.capture is .Finishing { .. } { .Finish } else { .None }
+    }
+}
+
+priv fn capture_limit(c: Controls) -> Option<u64> {
+    c.wishes.with { mut w => if w.capture is .Finishing(limit) { limit } else { .None } }
+}
+
+priv fn stop_overdue(c: Controls) needs { lad.session.Microphone, std.sys.Clock } {
+    c.wishes.with { mut w =>
+        if w.capture is .Finishing(.Some(limit)) && std.sys.Clock.now() >= limit {
+            // Under the lock, so that it cannot hit the next recording.
+            lad.session.Microphone.stop()
+            w.capture = .Finishing { limit: .None }
+        }
+    }
+}

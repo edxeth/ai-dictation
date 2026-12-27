@@ -1,0 +1,45 @@
+// The messages around the transcript.
+namespace lad.dictation
+
+const FRAMES: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+const FRAME_NS: u64 = 100_000_000
+const CLEAR_LINE: str = "\u{1b}[2K\r"
+
+/// Standard output, or standard error when the transcript is JSON for another program.
+@derive(Copy)
+struct Screen {
+    priv to_stderr: bool
+}
+
+/// Messages that cannot be shown do not stop the dictation.
+priv fn show(s: Screen, text: str) needs { std.sys.Stdio } {
+    if s.to_stderr { std.sys.Stdio.write_err_bytes(text) ?? () } else { std.sys.Stdio.write_out(text) ?? () }
+}
+
+priv fn say(s: Screen, line: str) needs { std.sys.Stdio } { show(s, "$line\n") }
+
+/// Does `work` with a moving sign behind `label`, which disappears at the end or when the user quits.
+@inline
+priv fn with_spinner<T>(c: Controls, s: Screen, label: str, work: () -> T from { work }) -> T needs {
+    std.sys.Stdio, std.tasks.Tasks
+} {
+    let done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done)
+    scope {
+        let spinning = fork { spin(c, s, label, done) }
+        let result = work()
+        done.notify_all()
+        std.tasks.Task.join_ok(move spinning)
+        result
+    }
+}
+
+priv fn spin(c: Controls, s: Screen, label: str, done: std.sync.WaitFlag) needs { std.sys.Stdio } {
+    let i: u64 = 0
+    while !is_quitting(c) {
+        show(s, "\r$label ${FRAMES[i % FRAMES.len()]}")
+        if done.wait_timeout(FRAME_NS) { break }
+        i += 1
+    }
+    show(s, CLEAR_LINE)
+}

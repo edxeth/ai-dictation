@@ -1,0 +1,186 @@
+// The expected messages, statuses and files are what Python's dictation.py gave for the same script,
+// except where a test says otherwise.
+namespace lad.dictation
+
+const BANNER: str = """
+    Starting...
+    🚀 LOCAL AI DICTATION · PARAKEET ULTRA
+    ============================================================
+    📝 Press ENTER to start → Speak → Press ENTER to stop
+       Ctrl+C to exit
+    ============================================================
+
+
+    """
+const AGAIN: str = "Press ENTER to start recording (Ctrl+C to exit)...\n"
+
+test "a dictation gives its text to the screen and the file, and the next Enter records again" {
+    provide { Machine } {
+        let config = lad.core.DictationConfig { output_file: .Some("/out.txt"), ..quiet_config() }
+        let played = perform(config, [
+            Take { heard: speech(300), after: .Enter }
+            Take { heard: speech(300) }
+        ], Plan { answers: [.Text("first"), .Text("second")] })?
+        assert played.status == 0
+        assert played.out == "${BANNER}🎤 Recording...\nfirst\n${AGAIN}🎤 Recording...\nsecond\n$AGAIN"
+        assert played.err == ""
+        assert std.sys.Fs.read_text("/out.txt")? == "second\n"
+        // The engine gets all that was said before the press.
+        assert played.work.heard[0].view_of()[..300 * SAMPLES_PER_MS] == speech(300).view_of()
+    }
+}
+
+test "silence never reaches the engine, and as JSON only the transcript is on standard output" {
+    provide { Machine } {
+        let config = lad.core.DictationConfig { format: .Json, output_file: .Some("/out.json"), ..quiet_config() }
+        let played = perform(config, [Take { heard: [] }], Plan {})?
+        let transcript = "{\"schema_version\": 1, \"transcript\": \"\", \"metadata\": {\"backend\": \"parakeet\", \"silence_filtered\": true}}\n"
+        assert played.status == 0
+        assert played.out == transcript
+        assert played.err == "${BANNER}🎤 Recording...\n$AGAIN"
+        assert std.sys.Fs.read_text("/out.json")? == transcript
+        assert played.work.heard.is_empty()
+    }
+}
+
+test "a failed transcription is told with its code once, writes no file, and the next Enter records again" {
+    provide { Machine } {
+        let config = lad.core.DictationConfig { output_file: .Some("/out.txt"), ..quiet_config() }
+        let error = lad.core.AppError { code: .ModelTranscribeFailed, message: "the engine broke" }
+        let played = perform(config, [
+            Take { heard: speech(300), after: .Enter }
+            Take { heard: speech(300), then: .UserDoes(.Quit) }
+        ], Plan { answers: [.Fails(error)] })?
+        assert played.status == 0
+        assert played.out == "${BANNER}🎤 Recording...\n❌ Error: MODEL_TRANSCRIBE_FAILED: the engine broke\n${AGAIN}🎤 Recording...\n"
+        // Python kept the recording of a failed run in a temporary file once.
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "a model that cannot load ends the command with status 1" {
+    provide { Machine } {
+        let error = lad.core.AppError { code: .ModelCacheMissing, message: "not downloaded" }
+        let played = perform(quiet_config(), [], Plan { load_error: .Some(error) })?
+        assert played.status == 1
+        assert played.out == "Starting...\n❌ Error: MODEL_CACHE_MISSING: not downloaded\n"
+    }
+}
+
+test "a text that was cut off is delivered with the reason, which the user also sees" {
+    provide { Machine } {
+        let config = lad.core.DictationConfig { format: .Json, ..quiet_config() }
+        let metadata: Map<str, std.json.Value> = Map.new()
+        metadata.insert("truncated", .Str("output truncated (status 18)"))
+        let result = lad.core.TranscriptionResult { text: "The words before the cut", device: .Some("cpu"), metadata }
+        let played = perform(config, [Take { heard: speech(300) }], Plan { answers: [.Result(result)] })?
+        assert played.out == "{\"schema_version\": 1, \"transcript\": \"The words before the cut\", \"device\": \"cpu\", \"metadata\": {\"backend\": \"parakeet\", \"truncated\": \"output truncated (status 18)\"}}\n"
+        assert played.err == "${BANNER}🎤 Recording...\n⚠️ Transcript cut short (output truncated (status 18)); kept the text decoded so far\n$AGAIN"
+    }
+}
+
+test "without a recording the command ends, with status 1 only when the microphone broke off" {
+    provide { Machine } {
+        let refused = perform(quiet_config(), [Take { heard: [], then: .Refused(.Unavailable("no server")) }], Plan {})?
+        assert refused.status == 0
+        assert refused.out == "${BANNER}❌ Audio error: AUDIO_BACKEND_UNREACHABLE: no server\n"
+
+        let bad_mode = lad.core.DictationConfig { vad: true, vad_mode: 7, ..quiet_config() }
+        let unavailable = perform(bad_mode, [Take { heard: speech(300) }], Plan {})?
+        assert unavailable.status == 0
+        assert unavailable.out == "${BANNER}❌ Audio error: AUDIO_BACKEND_UNREACHABLE: WebRTC VAD unavailable: 7 is an invalid mode, must be 0-3\n"
+
+        // Python ends with a traceback here, also with status 1.
+        let broken = perform(quiet_config(), [Take { heard: speech(300), then: .Fails(.Interrupted("unplugged")) }], Plan {})?
+        assert broken.status == 1
+        assert broken.out == "${BANNER}🎤 Recording...\n❌ Error: The microphone stopped during the recording: unplugged\n"
+    }
+}
+
+test "an output file that cannot be written ends the command with status 1 after the text is shown" {
+    provide { Machine } {
+        let config = lad.core.DictationConfig { output_file: .Some("/no/out.txt"), ..quiet_config() }
+        let played = perform(config, [Take { heard: speech(300) }], Plan { answers: [.Text("hello")] })?
+        assert played.status == 1
+        // Python shows a traceback instead of the last line.
+        assert played.out.starts_with("${BANNER}🎤 Recording...\nhello\n❌ Error: Could not write the transcript to /no/out.txt: ")
+    }
+}
+
+test "with voice detection the recording ends without a press" {
+    provide { Machine } {
+        let config = lad.core.DictationConfig { vad: true, max_silence_ms: 300, ..quiet_config() }
+        let played = perform(config, [Take { heard: speech(600), then: .Silence }], Plan { answers: [.Text("hands free")] })?
+        assert played.out == "${BANNER}🎤 Recording...\nhands free\n$AGAIN"
+    }
+}
+
+test "a microphone that hangs does not hold up the stop" {
+    provide { Machine } {
+        let played = perform(
+            quiet_config(), [Take { heard: speech(300), then: .UserDoesAndMicHangs(.Enter) }], Plan { answers: [.Text("saved")] },
+        )?
+        assert played.out == "${BANNER}🎤 Recording...\nsaved\n$AGAIN"
+    }
+}
+
+test "Ctrl+C ends a recording and a transcription with status 0, delivers nothing and aborts the engine once" {
+    provide { Machine } {
+        let recording = perform(quiet_config(), [Take { heard: speech(300), then: .UserDoesAndMicHangs(.Quit) }], Plan {})?
+        assert recording.status == 0
+        assert recording.out == "${BANNER}🎤 Recording...\n"
+        assert recording.work.heard.is_empty()
+        assert recording.work.aborts == 1
+
+        let take = Take { heard: speech(300), after: .Nothing }
+        let transcribing = perform(quiet_config(), [take], Plan { answers: [.Interrupted] })?
+        assert transcribing.status == 0
+        assert transcribing.out == "${BANNER}🎤 Recording...\n"
+        assert transcribing.work.aborts == 1
+    }
+}
+
+test "debug tells the device, the GPU, the times and a clipboard failure" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/proc/driver/nvidia/gpus/0000:01:00.0")?
+        std.sys.write_text("/proc/driver/nvidia/gpus/0000:01:00.0/information", "Model: \t\t NVIDIA GeForce RTX 4090\nIRQ:   \t\t 150\n")?
+        std.sys.write_text("/debug.log", "of an earlier run")?
+        let config = lad.core.DictationConfig { backend: .Whisper, debug: true, log_file: "/debug.log" }
+        let played = perform(config, [Take { heard: speech(300) }], Plan { device: .Some("cuda"), answers: [.Text("hello")] })?
+        let lines = played.out.lines()
+        assert lines[..4] == ["Debug logs -> /debug.log", "Starting...", "🚀 LOCAL AI DICTATION · WHISPER DISTIL LARGE V3.5", "✅ GPU: NVIDIA GeForce RTX 4090"]
+        assert lines[9..12] == ["Backend: whisper", "Model device: cuda", "Compute type: float16"]
+        assert lines[12].starts_with("Model load time: 0.")
+        assert lines[13..15] == ["🎤 Recording...", "hello"]
+        assert lines[15].starts_with("Clipboard warning: CLIPBOARD_UNAVAILABLE: ")
+        assert lines[16].starts_with("Audio length: ")
+        assert std.sys.Fs.read_text("/debug.log")? == ""
+    }
+}
+
+test "the device list names each device and marks the default" {
+    provide { std.sys.Stdio.Capture } {
+        let device = lad.mic.Device { id: 2, name: "Desk mic", default_sample_rate: 48000, max_input_channels: 2, host_api: "ALSA", is_default_candidate: false }
+        assert print_devices(.Ok([device.clone(), lad.mic.Device { id: 5, name: "pipewire", is_default_candidate: true, ..device }])) == 0
+        assert print_devices(.Err(.Unavailable("no host"))) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == """
+            Input devices:
+            - id=2 name='Desk mic' rate=48000Hz host_api=ALSA
+            - id=5 name='pipewire' rate=48000Hz host_api=ALSA default
+            Error listing devices: AUDIO_BACKEND_UNREACHABLE: no host
+
+            """
+    }
+}
+
+test "each line of the input is one press, and its end is told once" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Fixed } {
+        std.sys.Stdio.Capture.feed_text("\nstop\nno line end")
+        let t = Terminal { poller: std.sys.Poll.open()?, ready: [], typed: std.bytes.Bytes.new(), lines: 0, input: .File }
+        assert next_event(mut t, .None) is .Enter
+        assert next_event(mut t, .None) is .Enter
+        assert next_event(mut t, .None) is .Closed
+        assert next_event(mut t, .Some(0)) is .Nothing
+        std.sys.Poll.close(mut t.poller)?
+    }
+}

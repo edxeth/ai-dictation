@@ -1,0 +1,212 @@
+// A user, a microphone and an engine that follow a script, and the command that runs on them.
+namespace lad.dictation
+
+const MS: u64 = 1_000_000
+const SAMPLES_PER_MS: u64 = 16
+
+/// What the user does at some moment of the script.
+shareable service User {
+    fn does(event: Event);
+}
+
+layer FakeKeyboard: Keyboard, User needs { std.sys.Clock } {
+    let events: std.sync.Mutex<Vec<Event>> = new_events()
+    let news: std.sync.Semaphore = std.sync.Semaphore.new(0)
+
+    fn next(until: Option<u64>) -> Event {
+        if until is .Some(time) {
+            let left = time.saturating_sub(std.sys.Clock.now())
+            let _ = news.acquire_timeout(1, std.time.nanos(left))
+        } else {
+            news.acquire(1)
+        }
+        events.with { mut e => if e.is_empty() { .Nothing } else { e.remove(0) ?? .Nothing } }
+    }
+    fn wake() { news.release(1) }
+    fn does(event: Event) {
+        events.with { mut e => e.push(event) }
+        news.release(1)
+    }
+}
+
+priv fn new_events() -> std.sync.Mutex<Vec<Event>> { std.sync.Mutex.new([]) }
+
+/// One recording.
+struct Take {
+    /// What the microphone hears.
+    priv heard: Vec<i16>
+    priv then: Then = .UserDoes(.Enter)
+    /// What the user does when the microphone is closed. The end of the input ends the command
+    /// after this recording.
+    priv after: Event = .Closed
+}
+
+/// What happens when `heard` is used up.
+enum Then {
+    /// Silence follows.
+    UserDoes(Event)
+    /// No audio follows, and only `stop` ends the read.
+    UserDoesAndMicHangs(Event)
+    Silence
+    Fails(lad.mic.Error)
+    /// The recording cannot even start.
+    Refused(lad.mic.Error)
+}
+
+struct Tape {
+    priv takes: Vec<Take>
+    priv take: u64
+    priv from: u64
+    priv used_up: bool
+}
+
+layer FakeMic(move takes: Vec<Take>): lad.session.Microphone needs { User, std.sys.Clock } {
+    let tape: std.sync.Mutex<Tape> = new_tape(move takes)
+    let stopped: std.sync.Semaphore = std.sync.Semaphore.new(0)
+
+    fn start(device: Option<lad.core.InputDevice>, sample_rate: u32) fails { lad.mic.Error } {
+        tape.with { mut t => if t.takes[t.take].then is .Refused(e) { fail e.clone() } }
+    }
+    fn read(mut frame: [i16]) -> u64 fails { lad.mic.Error } {
+        let (samples, then) = tape.with { mut t => play(mut t, frame.len()) }
+        for i in 0..samples.len() { frame[i] = samples[i] }
+        match then {
+            .Some(.UserDoes(event)) => User.does(event)
+            .Some(.UserDoesAndMicHangs(event)) => {
+                User.does(event)
+                stopped.acquire(1)
+                return 0
+            }
+            .Some(.Fails(e)) => fail e
+            _ => {}
+        }
+        // Ten times as fast as a real microphone, but never without a pause.
+        std.sys.Clock.sleep(std.time.millis(1))
+        frame.len()
+    }
+    fn stop() { stopped.release(1) }
+    fn close() {
+        let after = tape.with { mut t =>
+            let after = t.takes[t.take].after
+            t.take += 1
+            t.from = 0
+            t.used_up = false
+            after
+        }
+        User.does(after)
+    }
+}
+
+priv fn new_tape(move takes: Vec<Take>) -> std.sync.Mutex<Tape> {
+    std.sync.Mutex.new(Tape { takes, take: 0, from: 0, used_up: false })
+}
+
+/// The next samples, silence after the end of the take. It tells once what happens there.
+priv fn play(mut t: Tape, count: u64) -> (Vec<i16>, Option<Then>) {
+    let heard = t.takes[t.take].heard
+    let samples: Vec<i16> = [if t.from + i < heard.len() { heard[t.from + i] } else { 0 } for i in 0..count]
+    if t.from < heard.len() {
+        t.from += count
+        return (samples, .None)
+    }
+    if t.used_up { return (samples, .None) }
+    t.used_up = true
+    (samples, .Some(t.takes[t.take].then.clone()))
+}
+
+enum Answer {
+    Text(str)
+    Result(lad.core.TranscriptionResult)
+    Fails(lad.core.AppError)
+    /// The user presses Ctrl+C meanwhile, and the engine fails when it is aborted.
+    Interrupted
+}
+
+struct Plan {
+    priv load_error: Option<lad.core.AppError> = .None
+    priv device: Option<str> = .Some("cpu")
+    /// One for each transcription.
+    priv answers: Vec<Answer> = []
+}
+
+struct Work {
+    priv heard: Vec<Vec<i16>>
+    priv aborts: u64
+}
+
+shareable service EngineReport {
+    fn report() -> Work;
+}
+
+layer FakeEngine(move plan: Plan): lad.core.Engine, EngineReport needs { User } {
+    let work: std.sync.Mutex<Work> = new_work()
+    let aborted: std.sync.Semaphore = std.sync.Semaphore.new(0)
+
+    fn load() fails { lad.core.AppError } { if plan.load_error is .Some(e) { fail e.clone() } }
+    fn device() -> Option<str> { plan.device.clone() }
+    fn transcribe(samples: [i16], sample_rate: u32) -> lad.core.TranscriptionResult fails { lad.core.AppError } {
+        let i = work.with { mut w =>
+            w.heard.push([x for x in samples])
+            w.heard.len() - 1
+        }
+        match plan.answers[i] {
+            .Text(text) => lad.core.TranscriptionResult { text: text.clone(), device: .Some("cpu") }
+            .Result(result) => result.clone()
+            .Fails(e) => fail e.clone()
+            .Interrupted => {
+                User.does(.Quit)
+                aborted.acquire(1)
+                fail lad.core.AppError { code: .ModelTranscribeFailed, message: "aborted" }
+            }
+        }
+    }
+    fn abort() {
+        work.with { mut w => w.aborts += 1 }
+        aborted.release(1)
+    }
+    fn report() -> Work { work.with { mut w => w.clone() } }
+}
+
+priv fn new_work() -> std.sync.Mutex<Work> { std.sync.Mutex.new(Work { heard: [], aborts: 0 }) }
+
+struct Played {
+    priv status: u8
+    priv out: str
+    priv err: str
+    priv work: Work
+}
+
+/// The machine around the command. No program is on its `PATH`, and the disk is in memory.
+bundle Machine = {
+    std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test, std.tasks.PoolTasks,
+}
+
+/// Runs the whole command. The user presses Enter at once for the first recording.
+priv fn perform(config: lad.core.DictationConfig, move takes: Vec<Take>, move plan: Plan) -> Played needs {
+    std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks
+} fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture, FakeKeyboard, FakeMic(move takes), FakeEngine(move plan) } {
+        User.does(.Enter)
+        let status = dictate(config)
+        Played {
+            status
+            out: without_spinner(std.sys.Stdio.Capture.stdout_text()?)
+            err: without_spinner(std.sys.Stdio.Capture.stderr_text()?)
+            work: EngineReport.report()
+        }
+    }
+}
+
+/// How many signs a spinner shows depends on the machine.
+priv fn without_spinner(text: str) -> str {
+    let plain = text.clone()
+    for label in ["⏳ Loading model", "🤖 Generating..."] {
+        for sign in FRAMES { plain = plain.replace("\r$label $sign", "") }
+    }
+    plain.replace(CLEAR_LINE, "")
+}
+
+/// A 200 Hz square wave at half of full scale. The voice detection takes it for speech.
+priv fn speech(ms: u64) -> Vec<i16> { [if (i / 40) % 2 == 0 { 0x4000 } else { -0x4000 } for i in 0..ms * SAMPLES_PER_MS] }
+
+priv fn quiet_config() -> lad.core.DictationConfig { lad.core.DictationConfig { backend: .Parakeet, clipboard: false } }

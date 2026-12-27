@@ -1,0 +1,126 @@
+// What comes from the user while the app works or waits: Enter, the end of the input, Ctrl+C.
+namespace lad.dictation
+
+@derive(Copy)
+enum Event {
+    Enter
+    /// No Enter can come any more.
+    Closed
+    /// Ctrl+C, or another request to end the app.
+    Quit
+    /// Woken, or the time is up.
+    Nothing
+}
+
+shareable service Keyboard {
+    /// Blocks until the next event, `wake` or `until`, a `Clock.now()` time. Only one task calls it.
+    fn next(until: Option<u64>) -> Event;
+    /// Ends the running or the next `next`.
+    fn wake();
+}
+
+const STDIN: i32 = 0
+const FROM_STDIN: std.sys.Token = std.sys.Token { raw: 0 }
+const FROM_SIGNALS: std.sys.Token = std.sys.Token { raw: 1 }
+const FROM_WAKER: std.sys.Token = std.sys.Token { raw: 2 }
+
+/// `terminal` is from `open_terminal`.
+layer Keyboard.Terminal(move terminal: std.sync.Mutex<Terminal>): Keyboard needs { std.sys.Poll, std.sys.Stdio, std.sys.Clock } fails {
+    std.sys.IoError
+} {
+    defer close_terminal(move terminal)
+    let waker: std.sys.Waker = new_waker(terminal)?
+    defer std.sys.Waker.release(move waker)
+
+    fn next(until: Option<u64>) -> Event { terminal.with { mut t => next_event(mut t, until) } }
+    fn wake() { waker.wake() }
+}
+
+struct Terminal {
+    priv poller: std.sys.Poller
+    priv ready: Vec<std.sys.PollEvent>
+    priv typed: std.bytes.Bytes
+    /// Lines that were read and not yet told.
+    priv lines: u64
+    priv input: Input
+}
+
+@derive(Copy, Eq)
+enum Input {
+    /// A terminal or a pipe: read when it is ready.
+    Waited
+    /// A file, which the kernel cannot wait for and which is always ready.
+    File
+    Ended
+    /// Ended, and `next` told so.
+    Told
+}
+
+/// Standard input, and the signals that `signals` reads.
+priv fn open_terminal(signals: std.os.BorrowedFd) -> std.sync.Mutex<Terminal> needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, signals, FROM_SIGNALS, std.sys.Interest.of(.Readable))?
+    let input = try { std.sys.Poll.register(mut poller, STDIN, FROM_STDIN, std.sys.Interest.of(.Readable))?; Input.Waited } catch {
+        std.sys.IoError { kind: .NotPermitted, .. } => Input.File
+        _ => ?
+    }
+    std.sync.Mutex.new(Terminal { poller, ready: [], typed: std.bytes.Bytes.new(), lines: 0, input })
+}
+
+priv fn new_waker(terminal: std.sync.Mutex<Terminal>) -> std.sys.Waker fails { std.sys.IoError } {
+    terminal.with { mut t => t.poller.waker(FROM_WAKER)? }
+}
+
+priv fn close_terminal(move terminal: std.sync.Mutex<Terminal>) needs { std.sys.Poll } {
+    let t = std.sync.Mutex.into_inner(move terminal)
+    std.sys.Poll.close(mut t.poller) ?? ()
+}
+
+priv fn next_event(mut t: Terminal, until: Option<u64>) -> Event needs { std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    while true {
+        if t.lines > 0 {
+            t.lines -= 1
+            return .Enter
+        }
+        if t.input == .Ended {
+            t.input = .Told
+            return .Closed
+        }
+        if t.input == .File {
+            read_lines(mut t)
+            continue
+        }
+        let left: Option<u64> = match until {
+            .Some(time) => .Some(time.saturating_sub(std.sys.Clock.now()))
+            .None => .None
+        }
+        // Without the queue nobody could end the app from the keyboard.
+        if (try std.sys.Poll.wait(mut t.poller, mut t.ready, left)).is_err() { return .Quit }
+        if t.ready.is_empty() && !t.poller.was_interrupted() { return .Nothing }
+        let woken = false
+        let typed = false
+        for event in t.ready {
+            // The signal stays unread: any one of them ends the app.
+            if event.token.raw == FROM_SIGNALS.raw { return .Quit }
+            if event.token.raw == FROM_WAKER.raw { woken = true }
+            if event.token.raw == FROM_STDIN.raw { typed = true }
+        }
+        if typed { read_lines(mut t) }
+        if woken { return .Nothing }
+    }
+    .Quit
+}
+
+/// Reads once, and counts the lines that ended.
+priv fn read_lines(mut t: Terminal) needs { std.sys.Poll, std.sys.Stdio } {
+    t.typed.clear()
+    let read = try std.sys.Stdio.read_in(mut t.typed)
+    if read is .Err(e) && e.kind is .WouldBlock { return }
+    for byte in t.typed.view_of() {
+        if byte == '\n' { t.lines += 1 }
+    }
+    if (read.ok() ?? 0) == 0 {
+        if t.input == .Waited { std.sys.Poll.deregister(mut t.poller, STDIN) ?? () }
+        t.input = .Ended
+    }
+}
