@@ -1,6 +1,8 @@
 /// The work beside the window: requests to the bridge, the model switch and the clipboard.
 namespace lad.gui
 
+const PROGRAM: str = "local-ai-dictation"
+
 /// The bridge route of a job.
 fn Job.route(job: Job) -> Option<str> {
     match job {
@@ -20,7 +22,7 @@ fn work(at: Endpoint, jobs: std.sync.Channel<Job>, events: std.sync.Channel<Even
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         let error: Option<str> = try {
             match job {
-                .SwitchModel => switch_model(at)?
+                .SwitchModel => switch_model(at, window_folder()?)?
                 .Copy { text, .. } => lad.output.copy_to_clipboard(text)?
                 _ => if job.route() is .Some(path) { post(at, path)? }
             }
@@ -38,19 +40,38 @@ fn switch_arguments(at: Endpoint) -> Vec<str> {
     ["backend", "toggle", "--restart-bridge", "--host", at.host.clone(), "--port", "${at.port}"]
 }
 
-/// Runs `local-ai-dictation`, which can take as long as the bridge needs to restart. The copy in
-/// `~/.local/bin` goes first, as in the Electrobun app: a desktop session may not have it on `PATH`.
-fn switch_model(at: Endpoint) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RequestError } {
-    let name = "local-ai-dictation"
-    let program = std.sys.which(name, .BinaryOnly)
-    let path = std.sys.Env.var("PATH") ?? ""
-    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
-        let bin = std.path.join(home, ".local/bin")
-        path = "$bin:$path"
-        let own = std.path.join(bin, name)
-        if std.sys.Fs.exists(own) ?? false { program = .Some(own) }
+/// The folder of this window's own file.
+priv fn window_folder() -> str needs { std.sys.Process } fails { RequestError } {
+    let file = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => fail RequestError { message: "Could not switch the model: the window cannot find its own file: $kind" }
     }
-    let .Some(found) = program else { fail RequestError { message: "Could not switch the model: $name is not installed" } }
+    std.path.parent(file) ?? "/"
+}
+
+/// `~/.local/bin`, which a desktop session may not have on `PATH`.
+priv fn user_bin() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+    .Some(std.path.join(home, ".local/bin"))
+}
+
+/// The `local-ai-dictation` that the window runs: the one in `folder`, the window's own, because it was
+/// built with the window; else the one in `~/.local/bin`; else the one on `PATH`.
+priv fn find_program(folder: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let folders: Vec<str> = [folder.clone()]
+    if user_bin() is .Some(bin) { folders.push(bin.clone()) }
+    for place in folders {
+        let program = std.path.join(place, PROGRAM)
+        if std.sys.Fs.exists(program) ?? false { return .Some(program) }
+    }
+    std.sys.which(PROGRAM, .BinaryOnly)
+}
+
+/// Runs the program that `find_program` finds for a window in `folder`. It can take as long as the
+/// bridge needs to restart.
+fn switch_model(at: Endpoint, folder: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RequestError } {
+    let .Some(found) = find_program(folder) else { fail RequestError { message: "Could not switch the model: $PROGRAM is not installed" } }
+    let path = std.sys.Env.var("PATH") ?? ""
+    if user_bin() is .Some(bin) { path = "$bin:$path" }
     let command = std.sys.command(found)
     command.args = switch_arguments(at)
     let env: Vec<str> = ["PATH=$path"]

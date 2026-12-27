@@ -10,6 +10,8 @@ AI voice dictation with local and cloud transcription for Linux, plus a desktop 
 - a native Electrobun control GUI
 - Hyprland hotkeys and a push-updated Waybar module
 
+A port to a compiled language is in progress on a branch; see [Blood port](#blood-port).
+
 The factory default is Whisper. After you select a backend, the choice is
 persisted in `~/.local/state/local-ai-dictation/backend.json`. That persisted
 choice becomes the effective default for the bridge, GUI, Hyprland shortcut,
@@ -731,3 +733,132 @@ local-ai-dictation willow-session status --json
 local-ai-dictation doctor --backend willow --check-model-cache --json
 curl -fsS http://127.0.0.1:8765/health | python -m json.tool
 ```
+
+## Blood port
+
+`blood/` holds a port of this app to [Blood](https://github.com/anomalyco/blood), a compiled language. It is on the branch `blood-migration`, is **not released**, and nothing installs it. The Python app stays the released app, and the scripts in `integrations/` still call it.
+
+The port builds two programs: `local-ai-dictation`, with the commands of the Python app, and `local-ai-dictation-window`, the desktop window. All nine backends are there. It uses the same config file, saved backend, Willow login, model caches, recordings folder and bridge API as the Python app. It targets Linux and macOS; Windows and WSL are not ported. [blood/ARCHITECTURE.md](blood/ARCHITECTURE.md) describes the design.
+
+### What it needs to build
+
+- **Blood 0.0.25** in `~/.blood/bin`
+- **For the speech library** (transcribe.cpp): bash, curl, CMake, Ninja, a C++ compiler, and the shader compiler `glslc`. The build downloads 58 MB of pinned sources.
+- **For the main program:** Clang, and the headers of PipeWire (with SPA), PortAudio and libcurl
+- **For the window also:** the headers of D-Bus, FriBidi, Fontconfig, FreeType, HarfBuzz, Wayland, XCB and xkbcommon, and `wgpu-native` 29. Blood UI treats Wayland, XCB, xkbcommon and `wgpu-native` as optional: without them the window builds but cannot open.
+- **For the tests also:** WirePlumber, `pw-play`, `pw-dump`, `pw-cli`, `setpriv`, `dbus-daemon`, `dbus-monitor`, `dbus-test-tool`, `busctl`, `openssl` and `python3`
+
+The Arch packages on the machine that builds it: `clang cmake ninja shaderc libpipewire portaudio curl dbus fribidi fontconfig freetype2 harfbuzz wayland libxcb libxkbcommon`, and for the tests `pipewire pipewire-audio wireplumber`. `wgpu-native` is not in Arch's own repositories. The PipeWire, FreeType, HarfBuzz and D-Bus headers must be under `/usr/include`, because the manifests name those folders.
+
+### Build and check
+
+```bash
+export PATH="$HOME/.blood/bin:$PATH"
+make blood-check
+make blood-build
+```
+
+- `make blood-check` runs `blood check`, `blood lint` and `blood test`. `make check` and the commit hook do not run it.
+- `make blood-build` writes both programs to `blood/build/`, which Git ignores. Keep them side by side under these names.
+- Both first build the speech library when `blood/pkg/tcpp/native/` does not have it. That takes 5 to 10 minutes, once per checkout. `make blood-native` does only this step.
+
+### Run
+
+```bash
+blood/build/local-ai-dictation --help
+blood/build/local-ai-dictation dictation
+# Beside a running Python bridge, use another port:
+blood/build/local-ai-dictation bridge --port 8766
+blood/build/local-ai-dictation bridge-toggle --port 8766
+```
+
+- `gui` starts a bridge when none answers, closes an open window of this app (also the Electrobun one), and opens the new window.
+- `status` and `toggle` are new. They do the work of `local-ai-dictation-status.py` and `local-ai-dictation-toggle.sh` for any bar or key binding.
+- The model button of the window runs the `local-ai-dictation` in the window's own folder, else `~/.local/bin/local-ai-dictation`, else the one on `PATH`. At `127.0.0.1:8765` that program restarts the bridge with `~/.local/bin/local-ai-dictation-bridge` if this script exists. The script runs `~/.local/bin/local-ai-dictation`, or `$LOCAL_AI_DICTATION_CLI` if set. While that is the Python app, the button still replaces a Blood bridge with a Python bridge at this address.
+
+### Python for the PyTorch backends
+
+Whisper, Parakeet Redux, Bark 3.0 and Bark 3.0 Pro still run in Python, and so does Parakeet Ultra on CUDA. For them the program starts `local_ai_dictation.helper` with the Python at `$LOCAL_AI_DICTATION_PYTHON`, else at `~/.local/share/local-ai-dictation/venv/bin/python` (or under `$XDG_DATA_HOME`). This Python needs the package from [Install](#install). For a checkout, one link is enough:
+
+```bash
+mkdir -p ~/.local/share/local-ai-dictation
+ln -s "$PWD/.venv" ~/.local/share/local-ai-dictation/venv
+```
+
+The other backends need no Python: Cohere 2, Cohere 2 Nano, tstt, Willow, and Parakeet Ultra without CUDA.
+
+### Measured against Python
+
+Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was busy** (load 19 to 70 on 16 threads). Compare the two columns; do not read the values as a baseline.
+
+| | Blood | Python | How it was measured |
+| --- | --- | --- | --- |
+| `--help` | 4.3 ms | 154 ms | 30 runs. Another series of 40, at a higher load: 10.1 and 282 ms |
+| `backend get` | 4.4 ms | 155 ms | 30 runs. The other series: 11.7 and 173 ms |
+| `bridge-toggle`, whole command | 14.2 ms | 300 ms | median of 40, same running bridge |
+| Bridge answers a toggle that starts | 0.2 to 0.3 ms | 0.7 to 0.9 ms | medians of 100 HTTP requests, two rounds, test mode without microphone and model |
+| `toggle` against the hotkey script | 6.5 to 7.9 ms | 38 to 41 ms | median of 30, two rounds |
+| `status` against the Waybar script | 6.9 to 7.2 ms | 65 to 78 ms | median of 30, two rounds |
+| Microphone start to first sample | 55 ms | 81 ms | mean of 10 alternating runs, against `pw-record`, with the PipeWire connection already open as in the bridge |
+| Stop to text in `dictation` | 0.16 to 0.18 s | 0.25 to 0.33 s | scripted engine that answers at once; 0.15 s of it is the extra audio after a stop |
+| Bridge start to a warm tstt model | 0.10 s | 2.96 s | one run |
+| Idle bridge with tstt, resident memory | 26.5 MB | 701 MB | one bridge each |
+| Idle bridge with Cohere 2 Nano | 364 MB | 935 MB | one bridge each |
+| Idle bridge with Whisper | 1313 MB | 1290 MB | one bridge each, with the Python helper |
+
+- **The models are not faster.** Both apps run the same ones. transcribe.cpp on the CPU showed no clear difference.
+- The time from the key press to the pasted text with a real model has not been measured.
+- The window used 191 MB of resident memory and no measurable CPU time while idle. The Electrobun window was not measured.
+
+### What was tested
+
+- The 394 tests of the port run without a real microphone, model, clipboard or Willow account. The microphone and tray tests use a private PipeWire and a private D-Bus.
+- Python and Blood were compared on the same input: 115 command lines, 22 bridge requests, 21 scripted `dictation` runs, 60 recordings, 471,564 voice decisions, and 1,000 bar and 27 hotkey cases. What differed on purpose is listed below.
+- With real models, Whisper, Parakeet Ultra, Bark 3.0 Pro, Cohere 2, Cohere 2 Nano and tstt gave Python's text for the same audio, on the devices of the test machine.
+- Whole dictations through the bridge ran with tstt, Cohere 2 Nano and Whisper, with a private microphone and a fake clipboard. For tstt and Whisper one comma differed from Python's text. For tstt the reason is that each run records the clip at a slightly different moment.
+- The window was compared with the Electrobun window in pictures, and opened briefly on Hyprland.
+
+### What was not tested
+
+- **The real Willow service.** Sign-in, refresh and streaming ran only against local servers.
+- **macOS.** The code for it was never linked or run on a Mac.
+- **Parakeet Redux and Bark 3.0** with their real models.
+- **A real keyboard and mouse in the window.** Keys and clicks were simulated. Nobody has clicked the real tray icon or tried a screen reader.
+- The real clipboard and a real paste through Hyprland; recording without PipeWire; desktops other than Hyprland.
+- GPU memory running out during a real Cohere load.
+- One test failed once in an early run of the whole suite. Its name was not recorded, and later runs passed.
+
+### Known differences from the Python app
+
+**Commands**
+
+- Shortened options such as `--jso` are refused. Errors are one line instead of a traceback. The Windows packaging commands do not exist.
+- `benchmark` warms the model up before the first run, accepts only mono 16-bit WAV files, and also reports memory and the time from stop to text.
+- `doctor` does not ask CUDA for backends that do not use it. It reports a missing clipboard program, which Python does not, so it can end with status 3 instead of 0.
+- `dictation` ends when its input ends (Ctrl+D). It names the GPU only when the model runs on it.
+- `gui --backend NAME` always passes the backend to the bridge that it starts.
+
+**Bridge and models**
+
+- The first model start after an installation or an NVIDIA driver update takes longer (16 to 18 s for the Cohere models on the NVIDIA GPU), because the warm-up also compiles the shaders. Otherwise the first dictation would wait for them.
+- If Whisper's live stream breaks, recording goes on, and the whole recording is transcribed at the stop.
+- When `/devices` or `/doctor` fails, the bridge answers with status 500 instead of closing the connection. JSON answers are compact and keep non-ASCII letters.
+- Model downloads always show their progress and send no Hugging Face token.
+- PulseAudio's `parec` is not used. Without PipeWire, the app records through PortAudio.
+
+**Willow**
+
+- Each session reads the login file again, so a new sign-in counts without a restart of the bridge.
+- The connection uses no message compression, sends no `User-Agent`, and does not ping the server. It notices a dead connection when sending stalls for 10 seconds or the result does not come.
+
+**Window**
+
+- Text can be selected within one transcript or log only, by dragging: no double-click and no Ctrl+A.
+- There is no blur behind panels, and the background grid and hover movement are missing. Fonts can differ.
+- The tray's "Open" hides and shows a covered window to bring it to the front, so it can blink or move.
+- If the desktop also passes its own Ctrl+Alt+R shortcut on to the window, one press may toggle twice (untested).
+
+**Kept from Python**
+
+- Listing microphones opens every sound card, also the HDMI audio of an NVIDIA card. Whether this wakes a sleeping GPU is untested.
+- A failing `wl-copy` is not reported, so the paste can insert the old clipboard.

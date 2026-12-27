@@ -12,7 +12,7 @@ priv fn install(folder: str, script: str) needs { std.sys.Fs } fails { std.sys.I
 // The expected arguments are those of desktop/electrobun/src/bun/backend-command.ts.
 const SWITCH: str = "backend toggle --restart-bridge --host localhost --port 9001"
 
-test "the model switch runs the command on PATH, and the one in ~/.local/bin before it" {
+test "the model switch runs the command on PATH, the one in ~/.local/bin before it, and the one beside the window before both" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("lad-gui")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -21,12 +21,16 @@ test "the model switch runs the command on PATH, and the one in ~/.local/bin bef
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("HOME", home)
             std.sys.Env.Test.set("PATH", "$home/bin:/usr/bin:/bin")
+            let folder = "$home/build"
             install("$home/bin", "echo \"path $$*\" > \"$$HOME/ran\"")?
-            switch_model(at)?
+            switch_model(at, folder)?
             assert std.sys.Fs.read_text("$home/ran")? == "path $SWITCH\n"
             install("$home/.local/bin", "echo \"home $$*\" > \"$$HOME/ran\"")?
-            switch_model(at)?
+            switch_model(at, folder)?
             assert std.sys.Fs.read_text("$home/ran")? == "home $SWITCH\n"
+            install(folder, "echo \"window $$*\" > \"$$HOME/ran\"")?
+            switch_model(at, folder)?
+            assert std.sys.Fs.read_text("$home/ran")? == "window $SWITCH\n"
         }
     }
 }
@@ -39,7 +43,7 @@ test "a model switch that fails tells what the command wrote to its error output
             std.sys.Env.Test.set("HOME", temp.path())
             std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
             install("${temp.path()}/.local/bin", "echo 'bridge restart failed' >&2; exit 1")?
-            assert (try switch_model(Endpoint.parse(""))).err() == .Some(RequestError { message: "Could not switch the model: bridge restart failed" })
+            assert (try switch_model(Endpoint.parse(""), temp.path())).err() == .Some(RequestError { message: "Could not switch the model: bridge restart failed" })
         }
     }
 }
