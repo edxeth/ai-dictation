@@ -4,11 +4,17 @@
 // One thread drives a link. Other threads may only call lad_willow_link_wake() and
 // lad_willow_link_cancel(). Every wait also watches the cancel event, so a cancel ends a blocked
 // connect, send or wait at once.
+//
+// libcurl is loaded on first use: it brings about 20 other libraries, and most commands of the app
+// need none of them.
 
 #define _GNU_SOURCE
 #include <curl/curl.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +46,44 @@ static void clear_event(struct event event) {
 }
 
 static void close_event(struct event event) { close(event.fd); }
+
+static const char *const LIBCURL[] = {"libcurl.so.4"};
 #endif
+
+// Macros of the header that would not work on the fields of `lib`.
+#undef curl_easy_setopt
+#undef curl_easy_getinfo
+#undef curl_multi_setopt
+
+#define FUNCTIONS(X)                                                                               \
+    X(curl_easy_init) X(curl_easy_cleanup) X(curl_easy_setopt) X(curl_easy_getinfo)                \
+    X(curl_easy_perform) X(curl_easy_strerror) X(curl_multi_init) X(curl_multi_cleanup)            \
+    X(curl_multi_setopt) X(curl_multi_add_handle) X(curl_multi_remove_handle)                      \
+    X(curl_multi_perform) X(curl_multi_poll) X(curl_multi_info_read) X(curl_multi_strerror)        \
+    X(curl_slist_append) X(curl_slist_free_all) X(curl_ws_send) X(curl_ws_recv)
+
+#define FIELD(name) __typeof__(name) *name;
+#define LOAD(name) ok = ok && (*(void **)&lib.name = dlsym(handle, #name));
+
+static struct { FUNCTIONS(FIELD) } lib;
+static bool lib_loaded;
+static char lib_error[256];  // Why it is not loaded.
+static pthread_once_t lib_once = PTHREAD_ONCE_INIT;
+
+static void load_first_libcurl(void) {
+    for (size_t i = 0; i < sizeof LIBCURL / sizeof *LIBCURL && !lib_loaded; i++) {
+        void *handle = dlopen(LIBCURL[i], RTLD_NOW | RTLD_LOCAL);
+        bool ok = handle != NULL;
+        FUNCTIONS(LOAD)
+        if (!ok) snprintf(lib_error, sizeof lib_error, "no usable libcurl: %s", dlerror());
+        lib_loaded = ok;
+    }
+}
+
+static bool load_libcurl(void) {
+    pthread_once(&lib_once, load_first_libcurl);
+    return lib_loaded;
+}
 
 // Keep in step with the constants in link.blood.
 enum status { DONE = 0, TIMED_OUT = 1, CANCELLED = 2, CLOSED = 3, FAILED = 4 };
@@ -69,7 +112,7 @@ static int64_t now_ns(void) {
 }
 
 static int fail(struct link *l, CURLcode code) {
-    if (l->message[0] == 0) snprintf(l->message, sizeof l->message, "%s", curl_easy_strerror(code));
+    if (l->message[0] == 0) snprintf(l->message, sizeof l->message, "%s", lib.curl_easy_strerror(code));
     return FAILED;
 }
 
@@ -97,12 +140,13 @@ void lad_willow_link_hang_up(struct link *l) {
     if (l->socket != CURL_SOCKET_BAD) {
         size_t sent;
         const char normal_closure[2] = {0x03, (char)0xE8};  // 1000
-        curl_ws_send(l->easy, normal_closure, sizeof normal_closure, &sent, 0, CURLWS_CLOSE);
+        lib.curl_ws_send(l->easy, normal_closure, sizeof normal_closure, &sent, 0, CURLWS_CLOSE);
     }
-    if (l->multi != NULL && l->easy != NULL) curl_multi_remove_handle(l->multi, l->easy);
-    curl_easy_cleanup(l->easy);
-    curl_multi_cleanup(l->multi);
-    curl_slist_free_all(l->headers);
+    // A link that never connected may have no libcurl.
+    if (l->multi != NULL && l->easy != NULL) lib.curl_multi_remove_handle(l->multi, l->easy);
+    if (l->easy != NULL) lib.curl_easy_cleanup(l->easy);
+    if (l->multi != NULL) lib.curl_multi_cleanup(l->multi);
+    if (l->headers != NULL) lib.curl_slist_free_all(l->headers);
     l->easy = NULL;
     l->multi = NULL;
     l->headers = NULL;
@@ -121,42 +165,52 @@ void lad_willow_link_free(struct link *l) {
 int32_t lad_willow_link_connect(struct link *l, const char *url, const char *authorization,
                                 const char *ca_file, int64_t timeout_ns) {
     int64_t deadline = now_ns() + timeout_ns;
-    l->easy = curl_easy_init();
-    l->multi = curl_multi_init();
-    l->headers = curl_slist_append(NULL, authorization);
+    if (!load_libcurl()) {
+        snprintf(l->message, sizeof l->message, "%s", lib_error);
+        return FAILED;
+    }
+    l->easy = lib.curl_easy_init();
+    l->multi = lib.curl_multi_init();
+    l->headers = lib.curl_slist_append(NULL, authorization);
     if (l->easy == NULL || l->multi == NULL || l->headers == NULL) return fail(l, CURLE_OUT_OF_MEMORY);
-    curl_easy_setopt(l->easy, CURLOPT_ERRORBUFFER, l->message);
-    curl_easy_setopt(l->easy, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(l->easy, CURLOPT_PROTOCOLS_STR, "ws,wss");
-    curl_easy_setopt(l->easy, CURLOPT_URL, url);
-    curl_easy_setopt(l->easy, CURLOPT_HTTPHEADER, l->headers);
-    curl_easy_setopt(l->easy, CURLOPT_CONNECT_ONLY, 2L);  // Stop after the WebSocket upgrade.
-    if (ca_file[0] != 0) curl_easy_setopt(l->easy, CURLOPT_CAINFO, ca_file);
-    curl_multi_add_handle(l->multi, l->easy);
+    lib.curl_easy_setopt(l->easy, CURLOPT_ERRORBUFFER, l->message);
+    lib.curl_easy_setopt(l->easy, CURLOPT_NOSIGNAL, 1L);
+    // libcurl waits for a name lookup that got no answer, up to 10 s and more, when it is cleaned up.
+    // Before 8.20 the option of the easy handle prevents it, since then that of the multi handle.
+    lib.curl_easy_setopt(l->easy, CURLOPT_QUICK_EXIT, 1L);
+#if LIBCURL_VERSION_NUM >= 0x081400
+    lib.curl_multi_setopt(l->multi, CURLMOPT_QUICK_EXIT, 1L);
+#endif
+    lib.curl_easy_setopt(l->easy, CURLOPT_PROTOCOLS_STR, "ws,wss");
+    lib.curl_easy_setopt(l->easy, CURLOPT_URL, url);
+    lib.curl_easy_setopt(l->easy, CURLOPT_HTTPHEADER, l->headers);
+    lib.curl_easy_setopt(l->easy, CURLOPT_CONNECT_ONLY, 2L);  // Stop after the WebSocket upgrade.
+    if (ca_file[0] != 0) lib.curl_easy_setopt(l->easy, CURLOPT_CAINFO, ca_file);
+    lib.curl_multi_add_handle(l->multi, l->easy);
 
     for (int running = 1;;) {
-        CURLMcode code = curl_multi_perform(l->multi, &running);
+        CURLMcode code = lib.curl_multi_perform(l->multi, &running);
         if (code != CURLM_OK) {
-            snprintf(l->message, sizeof l->message, "%s", curl_multi_strerror(code));
+            snprintf(l->message, sizeof l->message, "%s", lib.curl_multi_strerror(code));
             return FAILED;
         }
         if (running == 0) break;
         int64_t left_ms = (deadline - now_ns()) / 1000000;
         if (left_ms <= 0) return TIMED_OUT;
         struct curl_waitfd cancel = {.fd = l->cancel_event.fd, .events = CURL_WAIT_POLLIN};
-        curl_multi_poll(l->multi, &cancel, 1, left_ms > 60000 ? 60000 : (int)left_ms, NULL);
+        lib.curl_multi_poll(l->multi, &cancel, 1, left_ms > 60000 ? 60000 : (int)left_ms, NULL);
         if (cancel.revents != 0) return CANCELLED;
     }
     int queued;
-    CURLMsg *done = curl_multi_info_read(l->multi, &queued);
+    CURLMsg *done = lib.curl_multi_info_read(l->multi, &queued);
     CURLcode result = done == NULL ? CURLE_FAILED_INIT : done->data.result;
-    curl_easy_getinfo(l->easy, CURLINFO_RESPONSE_CODE, &l->http_status);
+    lib.curl_easy_getinfo(l->easy, CURLINFO_RESPONSE_CODE, &l->http_status);
 #ifdef __APPLE__
     if (result == CURLE_UNSUPPORTED_PROTOCOL)
         snprintf(l->message, sizeof l->message, "%s", NO_WEBSOCKET);
 #endif
     if (result != CURLE_OK) return fail(l, result);
-    curl_easy_getinfo(l->easy, CURLINFO_ACTIVESOCKET, &l->socket);
+    lib.curl_easy_getinfo(l->easy, CURLINFO_ACTIVESOCKET, &l->socket);
     setsockopt(l->socket, SOL_SOCKET, SO_SNDBUF, &SEND_BUFFER_BYTES, sizeof SEND_BUFFER_BYTES);
     return DONE;
 }
@@ -197,7 +251,7 @@ int32_t lad_willow_link_send(struct link *l, const uint8_t *data, size_t len, in
     l->message[0] = 0;
     while (len > 0) {
         size_t sent = 0;
-        CURLcode code = curl_ws_send(l->easy, data, len, &sent, 0, CURLWS_BINARY);
+        CURLcode code = lib.curl_ws_send(l->easy, data, len, &sent, 0, CURLWS_BINARY);
         data += sent;
         len -= sent;
         if (code == CURLE_OK) continue;
@@ -215,7 +269,7 @@ int32_t lad_willow_link_receive(struct link *l, uint8_t *into, size_t cap, uint6
     const struct curl_ws_frame *frame = NULL;
     size_t got = 0;
     l->message[0] = 0;
-    CURLcode code = curl_ws_recv(l->easy, into, cap, &got, &frame);
+    CURLcode code = lib.curl_ws_recv(l->easy, into, cap, &got, &frame);
     if (code == CURLE_AGAIN) return TIMED_OUT;
     if (code != CURLE_OK) return fail(l, code);
     *len = got;
@@ -271,34 +325,39 @@ int32_t lad_willow_post_json(const char *url, const char *api_key, const char *c
     char line[512];
     long status = 0;
     struct sink sink = {.into = into, .cap = cap};
-    CURL *easy = curl_easy_init();
-    struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
+    if (!load_libcurl()) {
+        *len = copy_message(lib_error, into, cap);
+        return 0;
+    }
+    CURL *easy = lib.curl_easy_init();
+    struct curl_slist *headers = lib.curl_slist_append(NULL, "Content-Type: application/json");
     snprintf(line, sizeof line, "apikey: %s", api_key);
-    headers = curl_slist_append(headers, line);
+    headers = lib.curl_slist_append(headers, line);
     snprintf(line, sizeof line, "Authorization: Bearer %s", api_key);
-    headers = curl_slist_append(headers, line);
+    headers = lib.curl_slist_append(headers, line);
     CURLcode code = CURLE_OUT_OF_MEMORY;
     if (easy != NULL && headers != NULL) {
-        curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, error);
-        curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https");
-        curl_easy_setopt(easy, CURLOPT_URL, url);
-        curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
-        curl_easy_setopt(easy, CURLOPT_POSTFIELDS, body);
-        curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len);
-        curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, (long)timeout_ms);
-        curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, collect);
-        curl_easy_setopt(easy, CURLOPT_WRITEDATA, &sink);
-        if (ca_file[0] != 0) curl_easy_setopt(easy, CURLOPT_CAINFO, ca_file);
-        code = curl_easy_perform(easy);
-        curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
+        lib.curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, error);
+        lib.curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
+        lib.curl_easy_setopt(easy, CURLOPT_QUICK_EXIT, 1L);  // As in lad_willow_link_connect.
+        lib.curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https");
+        lib.curl_easy_setopt(easy, CURLOPT_URL, url);
+        lib.curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
+        lib.curl_easy_setopt(easy, CURLOPT_POSTFIELDS, body);
+        lib.curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len);
+        lib.curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, (long)timeout_ms);
+        lib.curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, collect);
+        lib.curl_easy_setopt(easy, CURLOPT_WRITEDATA, &sink);
+        if (ca_file[0] != 0) lib.curl_easy_setopt(easy, CURLOPT_CAINFO, ca_file);
+        code = lib.curl_easy_perform(easy);
+        lib.curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
     }
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(easy);
+    lib.curl_slist_free_all(headers);
+    lib.curl_easy_cleanup(easy);
     if (code == CURLE_OK) {
         *len = sink.len;
         return (int32_t)status;
     }
-    *len = copy_message(error[0] != 0 ? error : curl_easy_strerror(code), into, cap);
+    *len = copy_message(error[0] != 0 ? error : lib.curl_easy_strerror(code), into, cap);
     return 0;
 }

@@ -84,56 +84,48 @@ static uint32_t input_channels(AudioObjectID device) {
     return channels;
 }
 
-struct device_info {
+// Same layout as RawDevice in devices.blood.
+struct device {
     uint32_t input_channels;
     uint32_t sample_rate;
+    char name[256];
+    char host_api[256];
 };
 
-// The list between lad_mic_devices_begin and lad_mic_devices_end, which hold the lock.
-static pthread_mutex_t listed_lock = PTHREAD_MUTEX_INITIALIZER;
-static AudioObjectID *listed;
+static void describe(AudioObjectID id, struct device *out) {
+    Float64 rate = 0;
+    get_property(id, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, &rate,
+                 sizeof rate);
+    out->input_channels = input_channels(id);
+    out->sample_rate = (uint32_t)rate;
+    CFStringRef text = NULL; // the caller of this property releases it
+    get_property(id, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, &text, sizeof text);
+    if (!text || !CFStringGetCString(text, out->name, sizeof out->name, kCFStringEncodingUTF8))
+        set_text(out->name, sizeof out->name, "unknown");
+    if (text) CFRelease(text);
+    set_text(out->host_api, sizeof out->host_api, "Core Audio");
+}
 
-// Returns the number of devices, or -1 and the reason. A result of 0 or more must be followed by
-// lad_mic_devices_end. A device's id is its place in Core Audio's list. PortAudio, which the Python
-// app uses, seems to number them in the same way; compare both lists before relying on it.
-int32_t lad_mic_devices_begin(int32_t *default_index, char *reason, size_t reason_cap) {
-    pthread_mutex_lock(&listed_lock);
+// Fills in the devices that fit. Returns the number of all devices, or -1 and the reason. A device's
+// id is its place in Core Audio's list. PortAudio, which the Python app uses, seems to number them in
+// the same way; compare both lists before relying on it.
+int32_t lad_mic_devices(struct device *devices, size_t cap, int32_t *default_index, char *reason,
+                        size_t reason_cap) {
     UInt32 count = 0;
     OSStatus error;
-    listed = copy_devices(&count, &error);
-    if (!listed) {
-        pthread_mutex_unlock(&listed_lock);
+    AudioObjectID *ids = copy_devices(&count, &error);
+    if (!ids) {
         set_error(reason, reason_cap, "cannot list the audio devices", error);
         return -1;
     }
     AudioObjectID chosen = default_input();
     *default_index = -1;
-    for (UInt32 i = 0; i < count; i++)
-        if (listed[i] == chosen) *default_index = (int32_t)i;
+    for (UInt32 i = 0; i < count; i++) {
+        if (ids[i] == chosen) *default_index = (int32_t)i;
+        if (i < cap) describe(ids[i], &devices[i]);
+    }
+    free(ids);
     return (int32_t)count;
-}
-
-void lad_mic_device(int32_t index, struct device_info *info, char *name, size_t name_cap,
-                    char *host_api, size_t host_api_cap) {
-    AudioObjectID device = listed[index];
-    Float64 rate = 0;
-    get_property(device, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal,
-                 &rate, sizeof rate);
-    info->input_channels = input_channels(device);
-    info->sample_rate = (uint32_t)rate;
-    CFStringRef text = NULL; // the caller of this property releases it
-    get_property(device, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, &text,
-                 sizeof text);
-    if (!text || !CFStringGetCString(text, name, (CFIndex)name_cap, kCFStringEncodingUTF8))
-        set_text(name, name_cap, "unknown");
-    if (text) CFRelease(text);
-    set_text(host_api, host_api_cap, "Core Audio");
-}
-
-void lad_mic_devices_end(void) {
-    free(listed);
-    listed = NULL;
-    pthread_mutex_unlock(&listed_lock);
 }
 
 // --- Capture ---------------------------------------------------------------------------------

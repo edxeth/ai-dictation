@@ -11,32 +11,39 @@ pub struct Device {
     pub is_default_candidate: bool = false
 }
 
-@repr(C) @derive(Copy)
-priv struct DeviceInfo {
-    input_channels: u32
-    sample_rate: u32
+/// A device as the C half gives it. The texts end with a NUL byte.
+@repr(C)
+priv struct RawDevice {
+    input_channels: u32 = 0
+    sample_rate: u32 = 0
+    name: [u8; 256] = [0; 256]
+    host_api: [u8; 256] = [0; 256]
 }
 
 /// Every device that can record, sorted by id. Slow (about 0.2 s): it probes the audio hardware.
 pub fn list_devices() -> Vec<Device> needs { Native } fails { Error } {
     let default_input: i32 = -1
-    let name: [u8; 256] = [0; 256]
-    let host_api: [u8; 256] = [0; 256]
-    let count = Native.devices_begin(mut default_input, mut name)
-    if count < 0 { fail .Unavailable(text_of(name)) }
+    let reason: [u8; 256] = [0; 256]
+    let found: Vec<RawDevice> = Vec.filled(64, RawDevice {})
+    loop {
+        let count = Native.devices(mut found, mut default_input, mut reason)
+        if count < 0 { fail .Unavailable(text_of(reason)) }
+        if count.to_u64() <= found.len() {
+            found.truncate(count.to_u64())
+            break
+        }
+        found = Vec.filled(count.to_u64(), RawDevice {})
+    }
     let devices: Vec<Device> = []
-    for id in 0..count {
-        let info = DeviceInfo { input_channels: 0, sample_rate: 0 }
-        Native.device(id, mut info, mut name, mut host_api)
+    for d in found {
         devices.push(Device {
-            id
-            name: text_of(name)
-            default_sample_rate: info.sample_rate
-            max_input_channels: info.input_channels
-            host_api: text_of(host_api)
+            id: devices.len().to_i32()
+            name: text_of(d.name)
+            default_sample_rate: d.sample_rate
+            max_input_channels: d.input_channels
+            host_api: text_of(d.host_api)
         })
     }
-    Native.devices_end()
     input_devices(move devices, default_input)
 }
 

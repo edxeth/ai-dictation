@@ -15,9 +15,7 @@ pub shareable extern service Native {
     priv fn id(capture: u64) -> u64 = "lad_mic_id";
     priv fn stop_id(id: u64) = "lad_mic_stop_id";
     priv fn capture_close(capture: u64) = "lad_mic_capture_close";
-    priv fn devices_begin(mut default_input: i32, mut reason: [u8]) -> i32 = "lad_mic_devices_begin";
-    priv fn device(index: i32, mut info: DeviceInfo, mut name: [u8], mut host_api: [u8]) = "lad_mic_device";
-    priv fn devices_end() = "lad_mic_devices_end";
+    priv fn devices(mut devices: [RawDevice], mut default_input: i32, mut reason: [u8]) -> i32 = "lad_mic_devices";
     priv fn retry_delay_s(connected_s: f64, mut failures: u32) -> u32 = "lad_mic_retry_delay_s";
     priv fn resample(in_rate: u32, out_rate: u32, block: u64, samples: [i16], mut out: [i16]) -> u64 = "lad_mic_resample";
 }
@@ -107,7 +105,7 @@ pub fn Capture.stopper(c: Capture) -> Stopper needs { Native } {
     Stopper { id: Native.id(c.raw) }
 }
 
-/// Like `Capture.stop`.
+/// Like `Capture.stop`, but it does not wait: a PortAudio device closes only with its `Capture`.
 pub fn Stopper.stop(s: Stopper) needs { Native } {
     Native.stop_id(s.id)
 }

@@ -273,6 +273,20 @@ test "cancel ends a session that still connects, and everyone who waits for it" 
     }
 }
 
+// The program in slow_lookup_test.c answers name lookups after 3 s.
+@target(os: "linux")
+test "a name lookup without an answer holds up neither a cancelled connection nor a login refresh" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = dir.join("slow_lookup")?
+        let build = std.sys.command("clang")
+        build.args = ["-std=c23", "-rdynamic", "pkg/willow/slow_lookup_test.c", "-o", program.clone()]
+        let _ = std.sys.Process.run(build)?
+        assert std.sys.Process.run(std.sys.command(program))?.stdout == "connect $CANCELLED in time\npost 0 in time\n"
+    }
+}
+
 priv fn failure_at_deadline(engine: Engine, until: u64, wait_for_text: bool) -> Option<Error>
     needs { Native, std.sys.Host, std.tasks.Tasks } fails { Error } {
     let stream = engine.stream()?

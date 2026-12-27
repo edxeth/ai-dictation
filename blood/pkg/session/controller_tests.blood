@@ -699,19 +699,6 @@ test "without hands-free recording an unknown vad_mode does not matter" {
     }
 }
 
-// In bridge.py a stop press ends every delay of the E2E mode, and this delay begins after the press.
-test "the stop delay of the E2E mode holds up no stop" {
-    provide { Machine } {
-        with_controller(Options { e2e: .Some(E2e { stop_delay_ms: 60_000 }), ..test_options(.Whisper) }) { c =>
-            let _ = try c.start()
-            assert await_state(c, .Recording)
-            let began = std.sys.Clock.now()
-            assert text_of(c.stop() ?? c.health_payload().session) == .Some(DEFAULT_E2E_TRANSCRIPT)
-            assert std.sys.Clock.now() - began < PATIENCE_NS
-        }?
-    }
-}
-
 test "a stop in the start delay of the E2E mode cancels" {
     provide { Machine } {
         with_controller(Options { e2e: .Some(E2e { start_delay_ms: 60_000 }), ..test_options(.Whisper) }) { c =>
@@ -772,7 +759,9 @@ test "the environment turns on the E2E mode and the retained audio" {
         let set = Options.from_env(config)?
         assert set.retain_audio
         let .Some(e2e) = set.e2e else { fail std.NotFound {} }
-        assert e2e.transcript == "custom transcript" && e2e.start_delay_ms == 15 && e2e.stop_delay_ms == 0
+        assert e2e.transcript == "custom transcript" && e2e.start_delay_ms == 15
+        std.sys.Env.Test.set("LOCAL_AI_DICTATION_E2E_START_DELAY_MS", "-25")
+        assert Options.from_env(config)?.e2e is .Some(negative) && negative.start_delay_ms == 0
     }
 }
 

@@ -517,11 +517,14 @@ void lad_mic_stop(uint64_t capture) {
 
 uint64_t lad_mic_id(uint64_t capture) { return ((struct capture *)(uintptr_t)capture)->id; }
 
+// Returns at once. PortAudio can be busy with a device list, so its capture only ends here, and its
+// owner closes the device.
 void lad_mic_stop_id(uint64_t id) {
     pthread_mutex_lock(&live_lock);
     struct capture *c = live;
     while (c && c->id != id) c = c->next;
-    if (c) lad_mic_stop((uintptr_t)c);
+    if (c && c->mic) lad_mic_stop((uintptr_t)c);
+    if (c && !c->mic) end_capture(c, NULL);
     pthread_mutex_unlock(&live_lock);
 }
 
@@ -539,14 +542,18 @@ void lad_mic_capture_close(uint64_t capture) {
 
 // --- Devices ---------------------------------------------------------------------------------
 
-struct device_info {
+// Same layout as RawDevice in devices.blood.
+struct device {
     uint32_t input_channels;
     uint32_t sample_rate;
+    char name[256];
+    char host_api[256];
 };
 
-// Returns the number of PortAudio devices, or -1 and the reason. A result of 0 or more must be
-// followed by lad_mic_devices_end; no other PortAudio call can run in between.
-int32_t lad_mic_devices_begin(int32_t *default_input, char *reason, size_t reason_cap) {
+// Fills in the PortAudio devices that fit; a device's id is its place. Returns the number of all
+// devices, or -1 and the reason.
+int32_t lad_mic_devices(struct device *devices, size_t cap, int32_t *default_input, char *reason,
+                        size_t reason_cap) {
     pthread_once(&pa_once, load_portaudio);
     if (!pa_loaded) {
         set_text(reason, reason_cap, "libportaudio.so.2 is not available");
@@ -554,30 +561,21 @@ int32_t lad_mic_devices_begin(int32_t *default_input, char *reason, size_t reaso
     }
     pthread_mutex_lock(&pa_lock);
     PaError result = pa.Pa_Initialize();
-    if (result == paNoError) {
+    bool initialized = result == paNoError;
+    if (initialized) {
         result = pa.Pa_GetDeviceCount();
-        if (result >= 0) {
-            *default_input = pa.Pa_GetDefaultInputDevice();
-            return result;
+        *default_input = pa.Pa_GetDefaultInputDevice();
+        for (int32_t i = 0; i < result && (size_t)i < cap; i++) {
+            const PaDeviceInfo *d = pa.Pa_GetDeviceInfo(i);
+            const PaHostApiInfo *host = pa.Pa_GetHostApiInfo(d->hostApi);
+            devices[i].input_channels = (uint32_t)d->maxInputChannels;
+            devices[i].sample_rate = (uint32_t)d->defaultSampleRate;
+            set_text(devices[i].name, sizeof devices[i].name, d->name);
+            set_text(devices[i].host_api, sizeof devices[i].host_api, host ? host->name : "unknown");
         }
-        pa.Pa_Terminate();
     }
-    set_text(reason, reason_cap, pa.Pa_GetErrorText(result));
+    if (result < 0) set_text(reason, reason_cap, pa.Pa_GetErrorText(result));
+    if (initialized) pa.Pa_Terminate();
     pthread_mutex_unlock(&pa_lock);
-    return -1;
-}
-
-void lad_mic_device(int32_t index, struct device_info *info, char *name, size_t name_cap,
-                    char *host_api, size_t host_api_cap) {
-    const PaDeviceInfo *d = pa.Pa_GetDeviceInfo(index);
-    const PaHostApiInfo *host = pa.Pa_GetHostApiInfo(d->hostApi);
-    info->input_channels = (uint32_t)d->maxInputChannels;
-    info->sample_rate = (uint32_t)d->defaultSampleRate;
-    set_text(name, name_cap, d->name);
-    set_text(host_api, host_api_cap, host ? host->name : "unknown");
-}
-
-void lad_mic_devices_end(void) {
-    pa.Pa_Terminate();
-    pthread_mutex_unlock(&pa_lock);
+    return result < 0 ? -1 : result;
 }

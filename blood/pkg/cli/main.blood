@@ -165,6 +165,8 @@ priv fn bridge(args: BridgeArgs, signals: std.sys.SignalWatcher) -> u8 needs {
 } fails {
     Problem, std.sys.IoError, lad.core.InvalidValue
 } {
+    // A dictation goes on without the reader of the output. The microphone's own thread writes there too.
+    std.sys.Process.ignore_sigpipe()
     let config = bridge_config(args)?
     let options = lad.session.Options.from_env(config) catch {
         std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind }

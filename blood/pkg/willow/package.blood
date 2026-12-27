@@ -7,12 +7,10 @@ Package {
         linux: Link {
             c_sources: ["link.c"]
             c_flags: ["-std=c23", "-Wall", "-Wextra"]
-            libs: ["curl"]
         }
-        // UNTESTED: never linked on a Mac. The SDK has the headers of libcurl; curl_macos.c opens the
-        // library itself, because Apple's has no WebSocket support.
+        // UNTESTED: never compiled or linked on a Mac. The SDK has the headers of libcurl.
         macos: Link {
-            c_sources: ["link.c", "curl_macos.c"]
+            c_sources: ["link.c"]
             c_flags: ["-std=c23", "-Wall", "-Wextra"]
         }
     }

@@ -114,6 +114,36 @@ test "the bridge takes its options and the saved backend, but not the settings o
     }
 }
 
+test "the bridge survives a write to a pipe that nobody reads" {
+    provide { std.sys.Host, std.os.Libc, lad.mic.Native, lad.tcpp.Live, lad.willow.Native, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("lad-cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let pipe = temp.join("pipe")?
+        let make = std.sys.command("mkfifo")
+        make.args = [pipe.clone()]
+        let _ = std.sys.Process.run(make)?
+        // The bridge gives up at once, because its port is taken.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let signals = watch_signals()?
+        defer std.sys.Signals.close(move signals) ?? ()
+        provide { std.sys.Env.Test } {
+            for name in ["HOME", "XDG_STATE_HOME", "TMPDIR"] { std.sys.Env.Test.set(name, temp.path()) }
+            std.sys.Env.Test.set("LOCAL_AI_DICTATION_E2E_MODE", "1")
+            let .Bridge(args) = parse(["bridge", "--port", "${std.sys.Net.local_port(listener)?}"])? else { fail std.NotFound {} }
+            let served: Option<u8> = try bridge(args, signals)
+            assert served.is_none()
+        }
+        let writer = {
+            let reader = std.sys.Fs.open(pipe, .ReadNonBlock)?
+            defer std.sys.Fs.close(move reader) ?? ()
+            std.sys.Fs.open(pipe, .WriteOnly)?
+        }
+        defer std.sys.Fs.close(move writer) ?? ()
+        assert (try std.sys.Fs.write_all(writer, "x")).is_err()
+    }
+}
+
 priv fn run_backend(arguments: Vec<str>) -> str needs {
     std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process
 } fails { Stop, Problem, std.sys.IoError, lad.core.InvalidValue, std.Malformed, std.NotFound } {

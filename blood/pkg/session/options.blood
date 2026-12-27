@@ -29,7 +29,6 @@ pub struct Options {
 pub struct E2e {
     pub transcript: str = DEFAULT_E2E_TRANSCRIPT
     pub start_delay_ms: u64 = 0
-    pub stop_delay_ms: u64 = 0
 }
 
 /// How long the controller waits. The defaults are those of the Python app; tests shorten them.
@@ -60,10 +59,11 @@ pub fn Options.from_env(config: lad.core.DictationConfig) -> Options needs { std
 } {
     let e2e: Option<E2e> = .None
     if is_on("LOCAL_AI_DICTATION_E2E_MODE") {
+        // Read only to refuse what Python refuses: there a stop press ends this delay at once.
+        let _ = delay("LOCAL_AI_DICTATION_E2E_STOP_DELAY_MS")?
         e2e = .Some(E2e {
             transcript: std.sys.Env.var("LOCAL_AI_DICTATION_E2E_TRANSCRIPT") ?? DEFAULT_E2E_TRANSCRIPT
             start_delay_ms: delay("LOCAL_AI_DICTATION_E2E_START_DELAY_MS")?
-            stop_delay_ms: delay("LOCAL_AI_DICTATION_E2E_STOP_DELAY_MS")?
         })
     }
     Options {

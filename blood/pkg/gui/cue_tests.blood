@@ -1,0 +1,105 @@
+// The tones on a private PipeWire with a silent sink. No test plays on a real device.
+namespace lad.gui
+
+extern service CueRemote {
+    fn open(remote: std.ffi.CStr) -> u64 = "lad_gui_cue_open_remote";
+}
+
+// The one of the lad.mic tests: its sink "test-mic" can be recorded.
+const PIPEWIRE_CONF: str = """
+    context.properties = {
+        core.daemon = true
+        core.name = pipewire-0
+        support.dbus = false
+        default.clock.rate = 16000
+        default.clock.allowed-rates = [ 16000 ]
+        default.clock.quantum = 1024
+        default.clock.min-quantum = 1024
+    }
+    context.spa-libs = {
+        audio.convert.* = audioconvert/libspa-audioconvert
+        support.* = support/libspa-support
+    }
+    context.modules = [
+        { name = libpipewire-module-protocol-native }
+        { name = libpipewire-module-metadata }
+        { name = libpipewire-module-spa-node-factory }
+        { name = libpipewire-module-client-node }
+        { name = libpipewire-module-adapter }
+        { name = libpipewire-module-link-factory }
+        { name = libpipewire-module-access }
+        { name = libpipewire-module-session-manager }
+    ]
+    context.objects = [
+        { factory = spa-node-factory
+          args = { factory.name = support.node.driver node.name = Dummy-Driver priority.driver = 20000 } }
+        { factory = adapter
+          args = { factory.name = support.null-audio-sink node.name = test-mic
+                   media.class = Audio/Duplex audio.position = [ MONO ] audio.rate = 16000 } }
+    ]
+    """
+
+/// A command that sees only the PipeWire of `dir`.
+priv fn in_private_session(dir: str, argv: Vec<str>) -> std.sys.Command {
+    let command = std.sys.argv_command(argv)
+    command.stdout = .Capture
+    command.env = .Some([
+        "PATH=/usr/bin:/bin"
+        "HOME=$dir"
+        "XDG_RUNTIME_DIR=$dir"
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=$dir/none"
+        "DBUS_SYSTEM_BUS_ADDRESS=unix:path=$dir/none"
+    ])
+    command
+}
+
+/// The kernel stops the program when the test ends early.
+priv fn start(dir: str, argv: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let guarded: Vec<str> = ["setpriv", "--pdeathsig", "KILL", "--"]
+    guarded.append_cloned(argv)
+    std.sys.spawn_io(in_private_session(dir, guarded), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+}
+
+/// Waits until `done` holds, at most 10 s.
+priv fn soon(done: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..500 {
+        if done() { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// Whether a tone reaches the sink of a PipeWire that starts now and ends after it.
+priv fn sounds_on_new_pipewire(dir: str, cue: u64) -> bool needs { Native, std.sys.Host } fails { std.sys.IoError } {
+    let daemon = start(dir, ["pipewire", "-c", "$dir/pipewire.conf"])?
+    // The daemon is killed, so it leaves its socket behind.
+    defer std.sys.Fs.remove("$dir/pipewire-0") ?? ()
+    defer std.sys.IoChild.abort(move daemon)
+    assert soon() { std.sys.Fs.exists("$dir/pipewire-0") ?? false }
+    let manager = start(dir, ["wireplumber", "-p", "policy"])?
+    defer std.sys.IoChild.abort(move manager)
+    assert soon() { (std.sys.Process.run(in_private_session(dir, ["pw-dump"])) ?? return false).stdout.contains("\"key\": \"default.audio.sink\"") }
+    let recorder = start(dir, ["pw-record", "--raw", "--format", "s16", "--rate", "16000", "--channels", "1", "--target", "test-mic", "$dir/heard"])?
+    defer std.sys.IoChild.abort(move recorder)
+    defer std.sys.Fs.remove("$dir/heard") ?? ()
+    assert soon() { !(std.sys.Fs.read("$dir/heard") ?? []).is_empty() }
+    Native.cue_play(cue, 740.0, 0.56)
+    soon() {
+        for byte in std.sys.Fs.read("$dir/heard") ?? [] { if byte != 0 { return true } }
+        false
+    }
+}
+
+@target(os: "linux")
+test "the tones sound when PipeWire starts after the window, and again after it restarts" {
+    provide { std.sys.Host, Native, CueRemote, std.mem.Arena } {
+        let temp = std.r#test.TempDir.with_prefix("lad-gui")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        std.sys.write_text("$dir/pipewire.conf", PIPEWIRE_CONF)?
+        let cue = CueRemote.open(std.ffi.CStr.from_str("$dir/pipewire-0")?)
+        defer Native.cue_close(cue)
+        assert sounds_on_new_pipewire(dir, cue)?
+        assert sounds_on_new_pipewire(dir, cue)?
+    }
+}

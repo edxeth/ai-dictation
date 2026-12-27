@@ -1,9 +1,19 @@
 // UNTESTED on a Mac. What link.c takes from Linux and macOS lacks: eventfd and ppoll.
 //
-// To test it there, with Homebrew's curl installed, from blood/: `blood test pkg/willow`. The tests
-// about cancel, wake and timeouts use this file.
+// To test it there, from blood/: `blood test pkg/willow` with and without Homebrew's curl, then one
+// Willow dictation. The tests about cancel, wake and timeouts use this file. An app that is signed
+// with the hardened runtime also needs the entitlement
+// com.apple.security.cs.disable-library-validation, or macOS refuses Homebrew's library.
 #include <fcntl.h>
 #include <limits.h>
+
+// Apple's libcurl is built without WebSocket support (8.7.1, USE_WEBSOCKETS unset in the
+// config_mac/curl_config.h that Apple publishes), so Willow needs Homebrew's. With Apple's, everything
+// but the WebSocket works.
+static const char *const LIBCURL[] = {
+    "/opt/homebrew/opt/curl/lib/libcurl.4.dylib",
+    "/usr/lib/libcurl.4.dylib",
+};
 
 static const char NO_WEBSOCKET[] =
     "the libcurl of macOS cannot open a WebSocket; install Homebrew's with: brew install curl";
