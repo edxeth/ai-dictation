@@ -58,8 +58,9 @@ priv fn push_text(mut out: std.bytes.Bytes, text: str) {
     std.json.push_str_with(mut out, text, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
 }
 
-/// std writes compact JSON; Python puts a space after `,` and `:`.
-priv fn push_value(mut out: std.bytes.Bytes, value: std.json.Value) {
+/// Appends `value` as Python's `json.dumps` writes it: std writes compact JSON; Python puts a
+/// space after `,` and `:`.
+pub fn push_value(mut out: std.bytes.Bytes, value: std.json.Value) {
     match value {
         .List { items } => {
             out.push_byte('[')

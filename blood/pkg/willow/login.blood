@@ -109,7 +109,8 @@ priv fn is_plain_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn read_login(path: str) -> Login needs { std.sys.Fs } fails { Error } {
+/// Reads the login stored at `path`, as `find_login` and `import_login` return it.
+pub fn read_login(path: str) -> Login needs { std.sys.Fs } fails { Error } {
     let .Some(login) = find_in(read_json(path)?) else {
         fail .SignInNeeded("Willow session at $path does not contain an access token; log in again with `local-ai-dictation willow-session login`")
     }
