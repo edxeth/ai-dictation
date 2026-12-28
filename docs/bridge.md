@@ -1,0 +1,45 @@
+# Bridge
+
+`local-ai-dictation bridge` keeps the model loaded and serves the hotkey, Waybar, and the desktop window. It listens on `127.0.0.1:8765`.
+
+## Recover a dictation
+
+The bridge writes each recording to `/tmp/local-ai-dictation-<your user ID>/`, or under `$TMPDIR`. **Recordings stay there after a successful dictation**, because a transcript can miss text without an error. The bridge deletes a recording only if it heard no speech.
+
+| Folder | Recordings, newest 20 of each |
+| --- | --- |
+| The folder itself | Failed, interrupted, or known to be incomplete |
+| `blank/` | The model returned no text |
+| `delivered/` | Text delivered |
+
+To transcribe a recording again, pass its path and any backend:
+
+```bash
+local-ai-dictation benchmark --backend willow --runs 1 --fixture /path/to/recording.wav
+```
+
+The text is on the `transcript:` line.
+
+A minute of audio takes about 2 MB, and only you can read the files. A reboot usually clears `/tmp`, so copy a recording that you want to keep. To remove them all, delete the folder.
+
+## Long recordings
+
+If the connection to Willow drops, recording continues. When you stop, the bridge sends the whole recording again, at up to 8 seconds of audio per second. Six minutes of audio take about 50 seconds.
+
+A local model gets 30 seconds plus 3 seconds for each recorded second. After that, the bridge reports an error and keeps the audio.
+
+## API
+
+| Request | Purpose |
+| --- | --- |
+| `GET /health` | Bridge and model status |
+| `GET /session` | Current session and last transcript |
+| `GET /events` | State changes, as Server-Sent Events |
+| `GET /devices` | Microphones |
+| `GET /doctor` | Setup report |
+| `POST /session/start` | Start a recording |
+| `POST /session/stop` | Stop and transcribe |
+| `POST /session/toggle` | Start or stop |
+| `POST /session/clear-history` | Clear the transcript history |
+
+The API has no login. Do not expose it to a network.

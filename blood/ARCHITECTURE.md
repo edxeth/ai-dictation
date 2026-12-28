@@ -1,6 +1,6 @@
 # Blood port: architecture
 
-The Python app in `src/` is ported to [Blood](https://github.com/anomalyco/blood) in this folder: 19 packages, built into two programs. Python stays untouched and releasable, and it is the behavior reference: its source and its tests say what is right, except where the root `README.md` lists a deliberate difference, such as the stop rule in `pkg/session/tail.blood`. That README section ("Blood port") also tells how to build the port and what was tested.
+The Python app in `src/` is ported to [Blood](https://github.com/anomalyco/blood) in this folder: 19 packages, built into two programs. Python stays untouched and releasable, and it is the behavior reference: its source and its tests say what is right, except where `README.md` lists a deliberate difference, such as the stop rule in `pkg/session/tail.blood`. `README.md` also tells how to build the port and what was tested.
 
 ## Decisions of the user (2026-12-27)
 

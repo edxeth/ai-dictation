@@ -17,7 +17,7 @@ install-hooks:
 	sh .githooks/install
 
 # The Blood port (blood/). Not part of `check`: every commit runs that, also on
-# machines without Blood. README.md lists what these targets need.
+# machines without Blood. blood/README.md lists what these targets need.
 BLOOD ?= blood
 BLOOD_NATIVE := blood/pkg/tcpp/native/lib/libtranscribe.a
 

@@ -11,7 +11,7 @@ Refs: `0ffa94c`…`1832428`
 
 Added a port of the app to Blood, a compiled language, in `blood/`. It has all nine backends, the bridge, the commands and a new desktop window. Commands start in a few milliseconds instead of 150 or more, and the idle bridge needs much less memory with backends that do not use PyTorch. Models that need PyTorch still run in Python, through a small helper process.
 
-Nothing changes for the installed app: the Python app stays the released one, and the integration scripts still call it. The port differs from the Python app on purpose in a few places: it ends a recording sooner after a stop press, its bridge refuses requests from web pages, and Willow refuses an unencrypted address on another machine. The port has not been tried on macOS. See [Blood port](README.md#blood-port) for how to build it, what was tested and every difference.
+Nothing changes for the installed app: the Python app stays the released one, and the integration scripts still call it. The port differs from the Python app on purpose in a few places: it ends a recording sooner after a stop press, its bridge refuses requests from web pages, and Willow refuses an unencrypted address on another machine. The port has not been tried on macOS. See [Blood port](blood/README.md) for how to build it, what was tested and every difference.
 
 ## [1.6.0] - 2026-12-24
 
