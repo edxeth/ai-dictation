@@ -358,12 +358,20 @@ Supported environment variables:
 - `LOCAL_AI_DICTATION_DEBUG`
 - `LOCAL_AI_DICTATION_BRIDGE_URL`
 - `LOCAL_AI_DICTATION_WAYBAR_SIGNAL`
+- `LOCAL_AI_DICTATION_WAYBAR_PROCESS`, the name of the process that gets the signal. The default is `waybar`.
 - `LOCAL_AI_DICTATION_HYPRLAND_PASTE` — dispatch paste directly from the bridge after clipboard copy
 - `LOCAL_AI_DICTATION_PASTE_SHORTCUTS` — paste key per window class, which overrides the defaults (see below)
 - `LOCAL_AI_DICTATION_RETAIN_AUDIO` — opt-in private diagnostic WAV retention
 - `WILLOW_ACCESS_TOKEN`
 - `WILLOW_USER_ID`
 - `WILLOW_TRANSCRIBE_URL` — test/development override
+
+The hotkey script `integrations/hyprland/local-ai-dictation-toggle.sh` also reads these variables:
+
+- `LOCAL_AI_DICTATION_BRIDGE_LAUNCHER`, the program that starts the bridge. The default is `~/.local/bin/local-ai-dictation-bridge`.
+- `LOCAL_AI_DICTATION_BRIDGE_START_ATTEMPTS`, the number of quarter seconds to wait for a started bridge. The default is 40.
+- `LOCAL_AI_DICTATION_HEALTH_CURL_MAX_TIME`, the seconds to wait for a health check. The default is 2.
+- `LOCAL_AI_DICTATION_TOGGLE_CURL_MAX_TIME`, the seconds to wait for the toggle. The default is 70.
 
 ## GUI and application launcher
 
@@ -560,6 +568,7 @@ Behavior:
   export LOCAL_AI_DICTATION_PASTE_SHORTCUTS='telega-*=SHIFT+Insert'
   ```
 - State changes signal Waybar with `RTMIN+8`; no timer polling is required.
+- The signal goes to the process named `waybar`. For a bar with another process name, set `LOCAL_AI_DICTATION_WAYBAR_PROCESS` to that name.
 - `/health` remains available for one-shot status and recovery checks.
 
 The selected backend stays active after logout or reboot.
@@ -789,7 +798,7 @@ The other backends need no Python: Cohere 2, Cohere 2 Nano, tstt, Willow, and Pa
 
 ### Measured against Python
 
-Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was busy** (load 19 to 70 on 16 threads). Compare the two columns; do not read the values as a baseline.
+Measured on 2026-12-27 and 2026-12-28 on one Ryzen 7 5800H / RTX 3060 laptop **while it was busy** (load 19 to 70 on 16 threads). Compare the two columns; do not read the values as a baseline.
 
 | | Blood | Python | How it was measured |
 | --- | --- | --- | --- |
@@ -800,7 +809,7 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 | `toggle` against the hotkey script | 6.5 to 7.9 ms | 38 to 41 ms | median of 30, two rounds |
 | `status` against the Waybar script | 6.9 to 7.2 ms | 65 to 78 ms | median of 30, two rounds |
 | Microphone start to first sample | 55 ms | 81 ms | mean of 10 alternating runs, against `pw-record`, with the PipeWire connection already open as in the bridge |
-| Stop to text in `dictation` | 0.16 to 0.18 s | 0.25 to 0.33 s | scripted engine that answers at once; 0.15 s of it is the extra audio after a stop |
+| Stop to text in `dictation` | 0.16 to 0.18 s | 0.25 to 0.33 s | scripted engine that answers at once, measured before the stop rule changed. Of each time, 0.15 s is the extra audio after a stop, which is 0.05 to 0.16 s in Blood now |
 | Bridge start to a warm tstt model | 0.10 s | 2.96 s | one run |
 | Idle bridge with tstt, resident memory | 117 MB | 701 MB | one bridge each. 112 MB of the 117 are the model file, which now stays loaded; it was 26.5 MB when tstt started for each recording |
 | Idle bridge with Willow | 11 to 20 MB | 695 MB | the user's running bridge at three moments; one Python bridge in a sealed test |
@@ -809,12 +818,12 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 | Idle bridge with Whisper | 1313 MB | 1290 MB | one bridge each, with the Python helper |
 
 - **The models are not faster.** Both apps run the same ones. transcribe.cpp on the CPU showed no clear difference.
-- The time from the key press to the pasted text with a real model has not been measured.
+- The time from the stop press to the paste was measured with a stand-in for Hyprland only. In a real session it has not been measured.
 - The window used 191 MB of resident memory and no measurable CPU time while idle. The Electrobun window was not measured.
 
 ### What was tested
 
-- The 435 tests of the port run without a real microphone, model, clipboard or Willow account. The microphone and tray tests use a private PipeWire and a private D-Bus.
+- The 435 tests of the port (`make blood-check` prints the count) run without a real microphone, model, clipboard or Willow account. The microphone and tray tests use a private PipeWire and a private D-Bus.
 - Python and Blood were compared on the same input: 115 command lines, 22 bridge requests, 21 scripted `dictation` runs, 60 recordings, 471,564 voice decisions, and 1,000 bar and 27 hotkey cases. What differed on purpose is listed below.
 - With real models, Whisper, Parakeet Ultra, Bark 3.0 Pro, Cohere 2, Cohere 2 Nano and tstt gave Python's text for the same audio, on the devices of the test machine.
 - Whole dictations through the bridge ran with tstt, Cohere 2 Nano and Whisper, with a private microphone and a fake clipboard. For tstt and Whisper one comma differed from Python's text. For tstt the reason is that each run records the clip at a slightly different moment.
@@ -826,7 +835,8 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 - **macOS.** The code for it was never linked or run on a Mac.
 - **Parakeet Redux and Bark 3.0** with their real models.
 - **A real keyboard and mouse in the window.** Keys and clicks were simulated. Nobody has clicked the real tray icon or tried a screen reader.
-- The real clipboard and a real paste through Hyprland; recording without PipeWire; desktops other than Hyprland.
+- A paste through Hyprland's socket in a real session. The user's dictations of 2026-12-28 used the real clipboard and pasted through `hyprctl`, with a build from before the socket.
+- Recording without PipeWire, and desktops other than Hyprland.
 - GPU memory running out during a real Cohere load.
 - One test failed once in an early run of the whole suite, and its name was not recorded. An independent check then ran the suite 40 times with every test executed again, and all runs passed, so the cause is still unknown.
 
@@ -846,13 +856,12 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 - Whisper gets the whole recording after the stop. Python also streams to it during the recording. That saved 10 to 40 ms for a recording of 5 s and cost about 350 ms for one of 10 s.
 - One tstt process serves all recordings and stays loaded while the app runs. Python starts one for each recording.
 - The paste talks to Hyprland's socket, and uses `hyprctl` only when nobody answers there. When Hyprland refuses the shortcut, `paste_dispatched_at` stays empty; Python can report a paste that Hyprland refused.
-- The bridge also refuses requests that a browser marks as coming from another site (`Sec-Fetch-Site` other than `none` or `same-origin`).
-- The bridge refuses web pages, which the Python bridge serves. It answers with status 403 to every request with an `Origin` header, and to every request whose `Host` is not `localhost`, `127.*.*.*` or `[::1]` with the port of the bridge. A request without `Host` is served. So the Electrobun window does not work with this bridge. If `--host` gives it an address that is not a loopback one, only the commands of this program can use it there, not the window, the scripts and curl.
+- The bridge refuses web pages, which the Python bridge serves. It answers with status 403 to every request with an `Origin` header, to every request whose `Sec-Fetch-Site` header is not `none` or `same-origin`, and to every request whose `Host` is not `localhost`, `127.*.*.*` or `[::1]` with the port of the bridge. A request without `Host` is served. So the Electrobun window does not work with this bridge. If `--host` gives it an address that is not a loopback one, only the commands of this program can use it there, not the window, the scripts and curl.
 - When `/devices` or `/doctor` fails, the bridge answers with status 500 instead of closing the connection. JSON answers are compact and keep non-ASCII letters.
 - Model downloads always show their progress and send no Hugging Face token.
 - With a Cohere backend or Parakeet Ultra, the programs that the app starts inherit `TRANSCRIBE_BACKENDS` and `VK_DRIVER_FILES`, which choose the GPUs of transcribe.cpp. Python hides them. The Python helper does not get them.
 - PulseAudio's `parec` is not used. Without PipeWire, the app records through PortAudio.
-- After a stop press, recording goes on for 160 ms, or 50 to 100 ms if you were already quiet, and longer only while you still speak (600 ms at most). Python waits for a pause of 150 ms, which background noise can hold off until 600 ms.
+- After a stop press, recording goes on for 160 ms, or 50 to 100 ms if you were already quiet, and longer only while you still speak (600 ms at most). In the first second of a recording nothing counts as quiet, so the wait is at least 160 ms. Python waits for a pause of 150 ms, which background noise can hold off until 600 ms.
 
 **Willow**
 

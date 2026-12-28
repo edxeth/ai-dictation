@@ -16,5 +16,5 @@ The port of the app to the Blood language. `ARCHITECTURE.md` lists every package
 
 ## Tests
 
-- Resolve a program with `std.sys.which` before you start it, as `switch_model` in `pkg/gui/jobs.blood` does. A bare name is looked up on the real `PATH`, so a test would run the real program instead of its fake.
+- Resolve a program with `std.sys.which` before you start it, as `find_program` in `pkg/gui/jobs.blood` does. A bare name is looked up on the real `PATH`, so a test would run the real program instead of its fake.
 - Do not call `lad.recordings.directory()` in a test; it is where the user's recordings are.
