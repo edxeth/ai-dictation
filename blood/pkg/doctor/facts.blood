@@ -211,7 +211,12 @@ priv fn willow_model() -> Vec<(str, std.json.Value)>
     let error: Option<str> = match try lad.willow.check_login() {
         .Ok(_) => .None
         .Err(e) => {
-            detail = if e is .Failed(_) { WILLOW_NO_LIBCURL } else { "Willow cloud login is required" }
+            detail = match e {
+                .Failed(_) => WILLOW_NO_LIBCURL
+                // `check_login` has no error of its own for a refused address, but its text names the variable.
+                .LoginFailed(why) if why.contains("WILLOW_TRANSCRIBE_URL") => WILLOW_ADDRESS_REFUSED
+                _ => "Willow cloud login is required"
+            }
             let code: lad.core.IssueCode = if e is .SignInNeeded(_) { .WillowAuthRequired } else { .ModelImportFailed }
             .Some("${code.id()}: ${e.message()}")
         }

@@ -8,6 +8,6 @@ Package {
         Dep { name: "lad.session", caps: [.Process, .Stdio] }
         Dep { name: "lad.vad" }
     ]
-    caps: [.Clock, .Net, .Process, .Stdio]
+    caps: [.Clock, .Process, .Stdio]
     test_caps: [.Scheduler]
 }

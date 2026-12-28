@@ -269,14 +269,19 @@ priv fn ask_with(port: u16, request_line: str, headers: str) -> Reply needs { st
 }
 
 // Decision of the user (2026-12-28), stricter than Python: no web page can use the bridge. A browser
-// names the page in "Origin" and, after DNS rebinding, the page's own host in "Host".
+// names the page in "Origin" and, after DNS rebinding, the page's own host in "Host". A GET without CORS,
+// such as an image, has no "Origin", but "Sec-Fetch-Site" tells that a page made it.
 test "a request from a web page is refused on every route and changes nothing" {
     provide { Machine } {
         with_bridge(.{}) { port =>
             assert is_ready(port)
             let before = get(port, "/session")
             let own = "Host: 127.0.0.1:$port\r\n"
-            let pages = ["${own}Origin: https://page.example\r\n", "${own}origin: null\r\n", "Host: page.example:$port\r\n"]
+            let pages = [
+                "${own}Origin: https://page.example\r\n", "${own}origin: null\r\n", "Host: page.example:$port\r\n",
+                "${own}Sec-Fetch-Site: cross-site\r\n", "${own}sec-fetch-site: same-site\r\n", "${own}Sec-Fetch-Site: new-value\r\n",
+                "${own}Sec-Fetch-Site:\r\n", "${own}Sec-Fetch-Site: none\r\nSec-Fetch-Site: cross-site\r\n",
+            ]
             for route in [
                 "GET /health", "GET /session", "GET /devices", "GET /doctor", "GET /events", "POST /session/start",
                 "POST /session/stop", "POST /session/toggle", "POST /session/clear-history", "OPTIONS /session/start", "GET /unknown",
@@ -288,6 +293,19 @@ test "a request from a web page is refused on every route and changes nothing" {
                 }
             }
             assert before.status == 200 && get(port, "/session").body == before.body
+        }?
+    }
+}
+
+// Browsers send "none" for an address that the user typed. Other programs do not send the header.
+test "a request that no other page made is served, also the event stream" {
+    provide { Machine } {
+        with_bridge(.{}) { port =>
+            for site in ["Sec-Fetch-Site: none\r\n", "Sec-Fetch-Site: same-origin\r\n", ""] {
+                for route in ["GET /health", "GET /events", "POST /session/clear-history"] {
+                    assert ask_with(port, "$route HTTP/1.1", "Host: 127.0.0.1:$port\r\n$site").status == 200
+                }
+            }
         }?
     }
 }

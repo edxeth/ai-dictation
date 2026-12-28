@@ -12,7 +12,8 @@ priv struct Request {
     missing: u64
     /// The values of its `Host` headers.
     hosts: Vec<str>
-    has_origin: bool
+    /// A header that only a browser sends says that a web page made it.
+    from_page: bool
 }
 
 /// The answer to a request that is not one.
@@ -55,14 +56,17 @@ priv fn parse_request(bytes: [u8], end: u64) -> Request fails { Refusal } {
     while from + 1 < question && target.byte(from + 1) == '/' { from += 1 }
     let body: u64 = 0
     let hosts: Vec<str> = []
-    let has_origin = false
+    let from_page = false
     for line in lines[1..] {
         let colon = line.find(":") ?? continue
         let value = line[colon + 1..].trim()
         match std.text.lower(line[0..colon]) {
             "content-length" => body = std.num.parse_u64(value) catch { _ => fail Refusal { status: 400 } }
             "host" => hosts.push(value)
-            "origin" => has_origin = true
+            "origin" => from_page = true
+            // "none" is an address that the user typed. A page can hold `/events` open many times, until no
+            // worker is left for the hotkey.
+            "sec-fetch-site" if value != "none" && value != "same-origin" => from_page = true
             _ => {}
         }
     }
@@ -72,15 +76,16 @@ priv fn parse_request(bytes: [u8], end: u64) -> Request fails { Refusal } {
         query: target[std.num.min(question + 1, target.len())..].clone()
         missing: body.saturating_sub(bytes.len() - end)
         hosts
-        has_origin
+        from_page
     }
 }
 
 /// Why a bridge on `port` does not serve this request: it can come from a web page in the user's browser.
-/// A browser names the page in `Origin`. A page whose own host name was made to lead to this machine
-/// (DNS rebinding) has that name in `Host`. Without a `Host`, no browser sent it.
+/// A browser names the page in `Origin`, or without CORS tells of it only in `Sec-Fetch-Site`. A page whose
+/// own host name was made to lead to this machine (DNS rebinding) has that name in `Host`. Without a
+/// `Host`, no browser sent it.
 priv fn objection_to(r: Request, port: u16) -> Option<str> {
-    if r.has_origin { return .Some("The bridge does not serve web pages: the request has an Origin header.") }
+    if r.from_page { return .Some("The bridge does not serve web pages: the request's Origin or Sec-Fetch-Site header is that of a page.") }
     for host in r.hosts {
         if lad.willow.loopback_port(host, 80) != .Some(port) {
             return .Some("The bridge serves only its loopback address, such as 127.0.0.1:$port: the request is for host '$host'.")

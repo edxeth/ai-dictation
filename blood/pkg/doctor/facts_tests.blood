@@ -136,6 +136,21 @@ test "Willow without a login asks for one" {
     }
 }
 
+// The login is fine here, so the advice must not be to sign in.
+test "Willow with a refused address is not ready, and the advice names the variable of the address" {
+    let environment = std.sys.EnvMap.from([("HOME", "/home/u"), ("WILLOW_ACCESS_TOKEN", "t"), ("WILLOW_TRANSCRIBE_URL", "ws://willow.example/")])?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Fixed(move environment), std.os.Libc, lad.willow.Native } {
+        let found = model(.Willow, true, .None)?
+        assert is_false(found.get_view_str("import_ready"))
+        assert text(found, "detail").contains("WILLOW_TRANSCRIBE_URL")
+        let issues: Vec<lad.core.DoctorIssue> = []
+        model_issues(mut issues, found, .Willow, false)
+        assert issues.len() == 1
+        let advice = issues[0].remediation ?? ""
+        assert advice.contains("WILLOW_TRANSCRIBE_URL") && !advice.contains("login")
+    }
+}
+
 /// Lowers the limit of open files of process $1 to the three that are open, so that it can open no
 /// library, and raises it again after a line on standard input.
 const KEEP_FILES_SHUT: str = """
