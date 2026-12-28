@@ -744,32 +744,10 @@ test "requests that do not fit the state are refused" {
     }
 }
 
-test "the engine hears once of a manual stop, not of a cancel, a shutdown or an automatic stop" {
+test "a stop press ends a hands-free recording before the silence does" {
     provide { Machine } {
-        with_controller(test_options(.Tstt)) { c =>
-            let _ = dictate_speech(c)
-            assert EngineControl.look().stop_presses == 1
-            MicControl.change({ mut s => s.mute = true })
-            let _ = try c.start()
-            assert await_state(c, .Starting)
-            let _ = stop_before_audio(c)
-            assert EngineControl.look().stop_presses == 1
-            MicControl.change({ mut s => s.mute = false })
-            assert record_speech(c, speech(3))
-            c.shutdown()
-            assert EngineControl.look().stop_presses == 1
-        }?
-        with_controller(Options { vad: true, max_silence_ms: 300, ..test_options(.Tstt) }) { c =>
-            MicControl.hear(speech(5))
-            let _ = try c.start()
-            assert await_state(c, .Idle)
-            assert EngineControl.look().stop_presses == 1
-            // A press ends a hands-free recording too.
-            MicControl.hear(speech(5))
-            let _ = try c.start()
-            assert await_state(c, .Recording)
-            let _ = try c.stop()
-            assert EngineControl.look().stop_presses == 2
+        with_controller(Options { vad: true, max_silence_ms: 60000, ..test_options(.Tstt) }) { c =>
+            assert text_of(dictate_speech(c)) == .Some("fake transcript")
         }?
     }
 }

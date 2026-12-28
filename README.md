@@ -802,7 +802,9 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 | Microphone start to first sample | 55 ms | 81 ms | mean of 10 alternating runs, against `pw-record`, with the PipeWire connection already open as in the bridge |
 | Stop to text in `dictation` | 0.16 to 0.18 s | 0.25 to 0.33 s | scripted engine that answers at once; 0.15 s of it is the extra audio after a stop |
 | Bridge start to a warm tstt model | 0.10 s | 2.96 s | one run |
-| Idle bridge with tstt, resident memory | 26.5 MB | 701 MB | one bridge each |
+| Idle bridge with tstt, resident memory | 117 MB | 701 MB | one bridge each. 112 MB of the 117 are the model file, which now stays loaded; it was 26.5 MB when tstt started for each recording |
+| Idle bridge with Willow | 11 to 20 MB | 695 MB | the user's running bridge at three moments; one Python bridge in a sealed test |
+| Stop press to text, tstt, 5 s clip | 133 ms in silence, 123 ms in faint noise | 239 and 686 ms with the earlier rule, which is Python's | median of 20, fake microphone |
 | Idle bridge with Cohere 2 Nano | 364 MB | 935 MB | one bridge each |
 | Idle bridge with Whisper | 1313 MB | 1290 MB | one bridge each, with the Python helper |
 
@@ -812,7 +814,7 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 
 ### What was tested
 
-- The 417 tests of the port run without a real microphone, model, clipboard or Willow account. The microphone and tray tests use a private PipeWire and a private D-Bus.
+- The 435 tests of the port run without a real microphone, model, clipboard or Willow account. The microphone and tray tests use a private PipeWire and a private D-Bus.
 - Python and Blood were compared on the same input: 115 command lines, 22 bridge requests, 21 scripted `dictation` runs, 60 recordings, 471,564 voice decisions, and 1,000 bar and 27 hotkey cases. What differed on purpose is listed below.
 - With real models, Whisper, Parakeet Ultra, Bark 3.0 Pro, Cohere 2, Cohere 2 Nano and tstt gave Python's text for the same audio, on the devices of the test machine.
 - Whole dictations through the bridge ran with tstt, Cohere 2 Nano and Whisper, with a private microphone and a fake clipboard. For tstt and Whisper one comma differed from Python's text. For tstt the reason is that each run records the clip at a slightly different moment.
@@ -820,7 +822,7 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 
 ### What was not tested
 
-- **The real Willow service.** Sign-in, refresh and streaming ran only against local servers.
+- **The real Willow service, by a test.** The user dictated through it on 2026-12-28 and it worked. Sign-in and refresh ran only against local servers.
 - **macOS.** The code for it was never linked or run on a Mac.
 - **Parakeet Redux and Bark 3.0** with their real models.
 - **A real keyboard and mouse in the window.** Keys and clicks were simulated. Nobody has clicked the real tray icon or tried a screen reader.
@@ -842,9 +844,9 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 
 - The first model start after an installation or an NVIDIA driver update takes longer (16 to 18 s for the Cohere models on the NVIDIA GPU), because the warm-up also compiles the shaders. Otherwise the first dictation would wait for them.
 - Whisper gets the whole recording after the stop. Python also streams to it during the recording. That saved 10 to 40 ms for a recording of 5 s and cost about 350 ms for one of 10 s.
-- When a Cohere model runs on the NVIDIA card, the stop press starts short inferences on silence for 0.1 s, so that the card is awake for the recording.
 - One tstt process serves all recordings and stays loaded while the app runs. Python starts one for each recording.
-- The paste talks to Hyprland's socket, and uses `hyprctl` only when nobody answers there. When Hyprland refuses the shortcut, `paste_dispatched_at` stays empty; Python reports a paste.
+- The paste talks to Hyprland's socket, and uses `hyprctl` only when nobody answers there. When Hyprland refuses the shortcut, `paste_dispatched_at` stays empty; Python can report a paste that Hyprland refused.
+- The bridge also refuses requests that a browser marks as coming from another site (`Sec-Fetch-Site` other than `none` or `same-origin`).
 - The bridge refuses web pages, which the Python bridge serves. It answers with status 403 to every request with an `Origin` header, and to every request whose `Host` is not `localhost`, `127.*.*.*` or `[::1]` with the port of the bridge. A request without `Host` is served. So the Electrobun window does not work with this bridge. If `--host` gives it an address that is not a loopback one, only the commands of this program can use it there, not the window, the scripts and curl.
 - When `/devices` or `/doctor` fails, the bridge answers with status 500 instead of closing the connection. JSON answers are compact and keep non-ASCII letters.
 - Model downloads always show their progress and send no Hugging Face token.

@@ -31,14 +31,13 @@ pub fn VoiceStop.new(vad_mode: i64, min_speech_ms: i64, max_silence_ms: i64) -> 
 /// It asks for `press` before each read of 10 ms, or 30 ms with a `voice_stop`, and gives each new
 /// piece to `heard`. When `heard` returns false, the recording ends and `audio` is emptied. A read
 /// waits for as long as the microphone gives nothing: `Microphone.stop` from another task ends it.
-/// The first `Finish` also tells the engine that its work is about to come.
 pub fn capture(
     device: Option<lad.core.InputDevice>,
     move voice_stop: Option<VoiceStop>,
     mut audio: Vec<i16>,
     press: () -> Press,
     heard: ([i16]) -> bool,
-) needs { lad.core.Engine, Microphone, std.sys.Clock } fails { lad.mic.Error } {
+) needs { Microphone, std.sys.Clock } fails { lad.mic.Error } {
     let listener = new_listener() catch { e => fail .Unavailable("the voice detection did not start: $e") }
     Microphone.start(device, SAMPLE_RATE)?
     defer Microphone.close()
@@ -50,7 +49,6 @@ pub fn capture(
             .None => {}
             .Now => return
             .Finish => {
-                if tail.is_none() { lad.core.Engine.stop_pressed() }
                 if voice_stop.is_some() { return }
                 let now = std.sys.Clock.now()
                 let current = tail ?? new_tail(now, quiet_ns(listener))

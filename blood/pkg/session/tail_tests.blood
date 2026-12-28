@@ -81,22 +81,17 @@ layer TapeMic: Microphone, TapeControl needs { std.sys.Clock } {
 
 priv fn new_blank_tape() -> std.sync.Mutex<Vec<i16>> { std.sync.Mutex.new([]) }
 
-bundle Studio = { std.sys.Clock.Test, FakeEngine, TapeMic }
+bundle Studio = { std.sys.Clock.Test, TapeMic }
 
 /// Milliseconds that `capture` records of `tape` after a press at `press_ms`, a multiple of 10 because it
-/// looks for the press that often. The engine must know of the press before that.
-priv fn tail_ms(tape: [i16], press_ms: u64) -> u64 needs { TapeControl, Microphone, lad.core.Engine, EngineControl, std.sys.Clock } fails {
+/// looks for the press that often.
+priv fn tail_ms(tape: [i16], press_ms: u64) -> u64 needs { TapeControl, Microphone, std.sys.Clock } fails {
     lad.mic.Error
 } {
     TapeControl.insert(tape)
-    let told = EngineControl.look().stop_presses
     let pressed = press_ms * 16
     let audio: Vec<i16> = []
-    capture(.None, .None, mut audio, { => if TapeControl.played() >= pressed { .Finish } else { .None } }) { heard =>
-        let before = TapeControl.played() - heard.len()
-        assert EngineControl.look().stop_presses == told + if before >= pressed { 1 } else { 0 }
-        true
-    }?
+    capture(.None, .None, mut audio, { => if TapeControl.played() >= pressed { .Finish } else { .None } }) { _ => true }?
     (audio.len() - pressed) / 16
 }
 
@@ -145,6 +140,21 @@ test "speech that goes on after the press is recorded to its end, 600 ms at most
             assert tail >= left && tail <= left + 250
         }
         assert tail_ms(sentence(), 700)? == 600
+    }
+}
+
+// Regression: the room counted as at least as loud as the quietest block so far. Without a pause that is
+// speech, so a word that fades was quiet from block to block, and the tail could be 50 ms.
+test "a first word that begins with the recording and fades is recorded to its end" {
+    provide { Studio } {
+        for tenths in [4u64, 6, 8] {
+            let word = speech(tenths)
+            let n = word.len().to_i64()
+            // From full level down to a sixteenth.
+            let tape = [(word[i].to_i64() * (16 * n - 15 * i.to_i64()) / (16 * n)).to_i16() for i in 0..word.len()]
+            tape.append_copy(silence(20))
+            for left in [50u64, 100, 150] { assert tail_ms(tape, tenths * 100 - left)? >= 160 }
+        }
     }
 }
 

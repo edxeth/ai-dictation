@@ -68,6 +68,7 @@ A package `lad.<name>` is in `pkg/<name>`.
 - **Kept as in Python,** because other programs and users depend on them: backend ids, `backend.json`, the config file, the Willow login file and its lock, where and how recordings are stored, the Hugging Face cache layout, and the bridge's routes and JSON keys.
 - **NVIDIA card.** Never touch it unless the selected backend needs it: check `lad.core.nvidia_driver_loaded()` before any CUDA path, and let `lad.engines.choose_devices` choose the drivers at start-up.
 - **Native code** is C in the package that needs it. transcribe.cpp is linked statically. libcurl, PipeWire, PortAudio, D-Bus, Vulkan and FriBidi are opened when they are first needed, so a command that does not use them does not load them.
+- **Paste and tstt.** `lad.output.Hyprland` is a service with two layers: Hyprland's socket, or the `hyprctl` program. `lad.tstt` keeps one tstt process loaded for all recordings of a bridge.
 - **TLS.** Blood's own TLS is unaudited. Network code that carries account data uses the system's TLS library through libcurl.
 - **Platform code** sits behind one small seam per package (`macos.blood`, `*_macos.*`).
 

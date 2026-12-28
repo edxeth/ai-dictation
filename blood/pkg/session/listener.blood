@@ -15,6 +15,8 @@ const ROOM_FLOOR: f64 = 10240.0
 const RUMBLE_FILTER: f64 = 0.9
 /// The voice detection goes on for up to 150 ms after speech. After this much quiet it no longer counts.
 const SPEECH_HOLD_BLOCKS: u64 = 5
+/// Until this many blocks (1 s) were heard, the quietest one may be speech, so nothing counts as quiet.
+const ROOM_KNOWN_BLOCKS: u64 = 50
 const LISTENER_VAD_MODE: i64 = 1
 
 @derive(Copy)
@@ -103,5 +105,5 @@ priv fn is_quiet(mut room: Room, level: f64) -> bool {
     room.next = (room.next + 1) % ROOM_BLOCKS
     let quietest = level
     for x in room.levels { quietest = std.num.min(quietest, x) }
-    level <= QUIET_RATIO * std.num.max(quietest, ROOM_FLOOR)
+    room.levels.len() >= ROOM_KNOWN_BLOCKS && level <= QUIET_RATIO * std.num.max(quietest, ROOM_FLOOR)
 }

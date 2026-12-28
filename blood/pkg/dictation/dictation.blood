@@ -192,7 +192,7 @@ priv fn dictate_once(c: Controls, screen: Screen, config: lad.core.DictationConf
 
 /// Records until Enter and the rest of a word, or with `vad` also until the speech is over.
 priv fn record(c: Controls, screen: Screen, config: lad.core.DictationConfig, mut audio: Vec<i16>) needs {
-    Keyboard, lad.core.Engine, lad.session.Microphone, std.sys.Clock, std.sys.Stdio
+    Keyboard, lad.session.Microphone, std.sys.Clock, std.sys.Stdio
 } fails { lad.mic.Error } {
     let voice_stop = Option<lad.session.VoiceStop>.None
     if config.vad {

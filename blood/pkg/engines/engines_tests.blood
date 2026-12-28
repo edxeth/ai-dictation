@@ -19,12 +19,10 @@ layer NvidiaAbsent: std.sys.Fs needs { std.sys.Fs } {
 }
 
 /// Speaks the protocol of lad.pyhelper's README.md. It is told whether CUDA is usable, or how to
-/// fail, and tells what it was asked in its transcripts. As "dgpu" or "igpu" it stands in for a
-/// transcribe.cpp model on that device, which a test cannot load. With a pipe `go` in its folder, its first
-/// warm-up waits for that pipe.
+/// fail, and tells what it was asked in its transcripts.
 const HELPER: str = r#"
-import json, os, struct, sys
-mode, folder = sys.argv[1:]
+import json, struct, sys
+mode = sys.argv[1]
 requests, replies = sys.stdin.buffer, sys.stdout.buffer
 def reply(**fields):
     body = json.dumps(fields).encode()
@@ -42,11 +40,8 @@ while header := requests.read(5):
         elif asked["backend"] == "parakeet" and not cuda:
             reply(ok=False, code="CUDA_UNAVAILABLE", kind="failed", message="needs CUDA")
         else:
-            reply(ok=True, device=mode if mode in ("dgpu", "igpu") else "cuda" if cuda else "cpu")
+            reply(ok=True, device="cuda" if cuda else "cpu")
     elif operation == 2:
-        if warm == 0 and os.path.exists(folder + "/go"):
-            open(folder + "/started", "w").close()
-            open(folder + "/go").close()
         warm += 1
         reply(ok=True)
     elif operation == 4:
@@ -61,7 +56,7 @@ while header := requests.read(5):
 priv fn options_in(home: str, backend: lad.core.Backend, helper: str) -> Options fails { std.Malformed } {
     Options {
         backend
-        helper: ["python3", "-c", HELPER, helper.clone(), home.clone()]
+        helper: ["python3", "-c", HELPER, helper.clone()]
         environment: std.sys.EnvMap.from([("HOME", home.clone()), ("HF_HUB_OFFLINE", "1")])?
     }
 }
@@ -282,73 +277,6 @@ test "Whisper and Kestrel take only whole recordings" {
                 assert lad.core.Engine.device() == .Some("cpu")
                 assert !lad.core.Engine.start_stream()?
                 assert lad.core.Engine.transcribe([1, 2], 16000)?.text == "${backend.id()} heard 2, warmed 0"
-            }
-        }
-    }
-}
-
-// Requirement (lad.core.Engine): the stop press wakes the NVIDIA card with short inferences, and the
-// caller, which records the rest of the last word, does not wait for them.
-@timeout(ms: 60000)
-test "a stop press wakes the NVIDIA card in the background" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, lad.tcpp.Live, lad.willow.Native } {
-        let tmp = std.test.TempDir.with_prefix("lad-engines")?
-        defer std.test.TempDir.close_quiet(move tmp)
-        let home = tmp.path()
-        cache_checkpoints(home)?
-        make_pipe("$home/started")?
-        make_pipe("$home/go")?
-        provide { Selected(options_in(home, .Whisper, "dgpu")?) } {
-            lad.core.Engine.load()?
-            serve() { =>
-                lad.core.Engine.stop_pressed()
-                // The inference has begun, and waits.
-                let _ = std.sys.Fs.read_text("$home/started") ?? ""
-                open_gate("$home/go") ?? ()
-            }
-            assert !lad.core.Engine.transcribe([1, 2, 3], 16000)?.text.ends_with("warmed 0")
-        }
-    }
-}
-
-priv fn warmed(result: lad.core.TranscriptionResult) -> u64 fails { std.Malformed, std.Overflow, std.NotFound } {
-    let text = result.text
-    std.num.parse_u64(text[text.find("warmed ")? + 7..])?
-}
-
-// Requirement: the text does not wait for more than the short inference that runs.
-@timeout(ms: 60000)
-test "a transcription ends the waking of the card" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, lad.tcpp.Live, lad.willow.Native } {
-        let tmp = std.test.TempDir.with_prefix("lad-engines")?
-        defer std.test.TempDir.close_quiet(move tmp)
-        cache_checkpoints(tmp.path())?
-        provide { Selected(options_in(tmp.path(), .Whisper, "dgpu")?) } {
-            lad.core.Engine.load()?
-            let first = serve() { =>
-                lad.core.Engine.stop_pressed()
-                try lad.core.Engine.transcribe([1, 2, 3], 16000)
-            }
-            let later = lad.core.Engine.transcribe([1, 2, 3], 16000)?
-            // One may have passed the check just before the transcription.
-            assert warmed(later)? <= warmed(first?)? + 1
-        }
-    }
-}
-
-// GPU rule (AGENTS.md): a stop press never touches the card for an engine that runs elsewhere. On CUDA it
-// gained nothing.
-test "a stop press does nothing for an engine that has no card to wake" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, lad.tcpp.Live, lad.willow.Native } {
-        let tmp = std.test.TempDir.with_prefix("lad-engines")?
-        defer std.test.TempDir.close_quiet(move tmp)
-        cache_checkpoints(tmp.path())?
-        for device in ["igpu", "no-cuda", "cuda"] {
-            provide { Selected(options_in(tmp.path(), .Whisper, device)?) } {
-                lad.core.Engine.load()?
-                // Everything that a press started has ended when `serve` returns.
-                serve() { => lad.core.Engine.stop_pressed() }
-                assert lad.core.Engine.transcribe([1, 2, 3], 16000)?.text == "whisper heard 3, warmed 0"
             }
         }
     }

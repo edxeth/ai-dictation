@@ -26,9 +26,6 @@ pub struct Options {
 /// What Python's warm-up transcribes: half a second of silence.
 const WARM_UP_SAMPLES: u64 = 8000
 const MODEL_RATE: u32 = 16000
-/// How long after a stop press a short inference to wake the GPU may start. The last one has ended when
-/// the recording does, 150 ms after the press at the earliest.
-const WAKE_NS: u64 = 100_000_000
 /// How long `end_stream` waits for a cancelled stream: twice CANCEL_WAIT_S, as Python's `cancel`.
 const END_WAIT_S: i64 = 2
 
@@ -47,19 +44,17 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
     let runs_on: std.sync.Mutex<Option<str>> = std.sync.Mutex.new(Option<str>.None)
     let models: Result<lad.models.Cache, lad.models.Error> = model_cache(options)
     let tstt: Result<lad.tstt.Install, lad.tstt.Error> = tstt_install(options)
-    // Held during an inference, so neither `stop_pressed` nor `abort` may take it.
+    // Held during an inference, so `abort` may not take it.
     let local: std.sync.Mutex<Local> = std.sync.Mutex.new(Local.Unloaded)
     let program: std.sync.Mutex<Option<std.sync.Shared<lad.tstt.Engine>>> = std.sync.Mutex.new(Option<std.sync.Shared<lad.tstt.Engine>>.None)
     let account: std.sync.Mutex<Option<lad.willow.Engine>> = std.sync.Mutex.new(Option<lad.willow.Engine>.None)
     let session: std.sync.Mutex<Option<std.sync.Shared<lad.willow.Stream>>> = std.sync.Mutex.new(Option<std.sync.Shared<lad.willow.Stream>>.None)
-    let queue: std.sync.Channel<Job> = std.sync.Channel.unbounded<Job>()
+    let queue: std.sync.Channel<std.sync.Shared<lad.willow.Stream>> = std.sync.Channel.unbounded<std.sync.Shared<lad.willow.Stream>>()
     /// Gets a permit when `work` is done with a stream.
     let done: std.sync.Semaphore = std.sync.Semaphore.new(0)
     /// Streams that `end_stream` gave up on. Each still gives its permit.
     let late: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let serving: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-    /// Whether the stop press was seen and the transcription not yet asked for.
-    let waking: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     defer drop_local(move local)
     defer drop_program(move program)
     defer drop_queue(move queue)
@@ -100,19 +95,7 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
         }
     }
 
-    /// With transcribe.cpp the NVIDIA card lowers its clocks a few seconds after its last work, and takes
-    /// more than 0.1 s of work to raise them. That work is done now, while the rest of the last word is
-    /// recorded. PyTorch models gain nothing: CUDA mostly keeps the clocks up, and Whisper's shortest inference
-    /// outlasts the recording.
-    fn stop_pressed() {
-        let sleeps = runs_on.with { mut word => word == .Some("dgpu") }
-        if !sleeps || !serving.load(.SeqCst) { return }
-        waking.store(true, .SeqCst)
-        if move queue.try_send(.Wake) is .Err(refused) { release_refused(move refused) }
-    }
-
     fn transcribe(samples: [i16], sample_rate: u32) -> lad.core.TranscriptionResult fails { lad.core.AppError } {
-        waking.store(false, .SeqCst)
         match options.backend {
             .Willow => {
                 let .Some(engine) = account.with { mut slot => slot.clone() } else { fail not_loaded() }
@@ -130,7 +113,7 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
                 let .Some(engine) = account.with { mut slot => slot.clone() } else { fail not_loaded() }
                 if !serving.load(.SeqCst) { fail willow_failed("Willow streams only inside lad.engines.serve") }
                 let stream = std.sync.Shared.new(engine.stream() catch { e => fail willow_error(e) })
-                if move queue.try_send(.Run(stream.share())) is .Err(refused) {
+                if move queue.try_send(stream.share()) is .Err(refused) {
                     release_refused(move refused)
                     release_stream(move stream)
                     fail willow_failed("Willow streams only inside lad.engines.serve")
@@ -210,21 +193,10 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
     fn begin() { serving.store(true, .SeqCst) }
 
     fn work() {
-        while move (try queue.recv()) is .Ok(job) {
-            match move job {
-                .Run(stream) => {
-                    stream.with { s => s.run() }
-                    release_stream(move stream)
-                    done.release(1)
-                }
-                .Wake => {
-                    let started = std.perf.now_ns()
-                    while waking.load(.SeqCst) && std.perf.now_ns() - started < WAKE_NS {
-                        // An engine that fails here fails the transcription too, which reports it.
-                        local.with { mut slot => wake_local(mut slot) ?? () }
-                    }
-                }
-            }
+        while move (try queue.recv()) is .Ok(stream) {
+            stream.with { s => s.run() }
+            release_stream(move stream)
+            done.release(1)
         }
     }
 
@@ -250,22 +222,16 @@ pub fn choose_devices(backend: lad.core.Backend, cpu: bool) needs { std.sys.Fs, 
     }
 }
 
-/// What `Worker.work` does.
-priv linear enum Job {
-    Run(std.sync.Shared<lad.willow.Stream>)
-    Wake
-}
-
 /// The part of the engine that works beside the app.
 pub shareable service Worker {
     priv fn begin()
-    /// Runs Willow's streams and wakes the GPU, one after the other, until `stop`.
+    /// Runs Willow's streams, one after the other, until `stop`.
     priv fn work()
     priv fn stop()
 }
 
-/// Runs `app` with a task beside it that connects, sends and receives for Willow's streams, and that
-/// wakes the GPU of a local model. The layer cannot start a thread for this itself: Blood refuses a thread
+/// Runs `app` with a task beside it that connects, sends and receives for Willow's streams. The other
+/// backends do not need it. The layer cannot start a thread for this itself: Blood refuses a thread
 /// that reaches a layer with state.
 @inline
 pub fn serve<R>(app: () -> R) -> R needs { Worker, std.tasks.Tasks } {

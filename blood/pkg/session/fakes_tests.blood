@@ -156,7 +156,6 @@ struct EngineScript {
     priv loads: u64
     priv warm_ups: u64
     priv aborted: bool
-    priv stop_presses: u64
     /// The audio of each stream and each `transcribe`.
     priv heard: Vec<Vec<i16>>
     priv open: bool
@@ -272,7 +271,6 @@ layer FakeEngine: lad.core.Engine, EngineControl needs { std.sys.Clock } {
     fn replay_ns(samples: u64) -> Option<u64> { script.with { mut s => s.replay_ns } }
     fn stream_log() -> Vec<str> { script.with { mut s => s.log.clone() } }
     fn abort() { script.with { mut s => s.aborted = true } }
-    fn stop_pressed() { script.with { mut s => s.stop_presses += 1 } }
 
     fn plan(answers: Vec<Answer>, streams: bool, replay_ns: Option<u64>) {
         script.with { mut s =>
@@ -290,7 +288,7 @@ priv fn new_engine_script() -> std.sync.Mutex<EngineScript> {
     std.sync.Mutex.new(EngineScript {
         load_error: .None, open_error: .None, load_held: false, warm_up_held: false, streams: false, replay_ns: .None,
         answers: [.Text("fake transcript")], lost_after: .None, refuses: false, log: [],
-        loads: 0, warm_ups: 0, aborted: false, stop_presses: 0, heard: [], open: false, cancelled: false, cancels: 0, holding: 0,
+        loads: 0, warm_ups: 0, aborted: false, heard: [], open: false, cancelled: false, cancels: 0, holding: 0,
     })
 }
 
