@@ -2,7 +2,7 @@
 
 All notable changes to AI Dictation are recorded here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.7.0] - 2026-12-28
 
 ### Added
 
@@ -11,11 +11,11 @@ Refs: `0ffa94c`…`1832428`
 
 Added a port of the app to Blood, a compiled language, in `blood/`. It has all nine backends, the bridge, the commands and a new desktop window. Commands start in a few milliseconds instead of 150 or more, and the idle bridge needs much less memory with backends that do not use PyTorch. Models that need PyTorch still run in Python, through a small helper process.
 
-Nothing changes for the installed app: the Python app stays the released one, and the integration scripts still call it. The port differs from the Python app on purpose in a few places: it ends a recording sooner after a stop press, its bridge refuses requests from web pages, and Willow refuses an unencrypted address on another machine. The port has not been tried on macOS. See [Blood port](blood/README.md) for how to build it, what was tested and every difference.
+Nothing changes for the installed app: the Python app stays the released one, and the integration scripts still call it. The port differs from the Python app on purpose in a few places: it ends a recording sooner after a stop press, its bridge refuses requests from web pages, and Willow refuses an unencrypted address on another machine. The port has not been tried on macOS. See [Blood port](https://github.com/edxeth/ai-dictation/blob/v1.7.0/blood/README.md) for how to build it, what was tested and every difference.
 
 ### Removed
 
-- Removed `requirements.txt`, which listed an old `transcribe-cpp` version and missed two required packages. Install with `uv pip install -e .` instead, as the [README](README.md#install) describes.
+- Removed `requirements.txt`, which listed an old `transcribe-cpp` version and missed two required packages. Install with `uv pip install -e .` instead, as the [README](https://github.com/edxeth/ai-dictation/blob/v1.7.0/README.md#install) describes (`de37a94`).
 
 ## [1.6.0] - 2026-12-24
 
@@ -321,6 +321,7 @@ Local models run a warmup inference before they accept recordings. Hyprland past
 - Fixed sessions under WSLg failing with a misleading PortAudio "no default output device" error. The bridge now retries with a concrete input device (`5bcb3cf`).
 - Fixed Linux capture losing the last words before stop, and recording cues playing twice (`b452ff0`).
 
+[1.7.0]: https://github.com/edxeth/ai-dictation/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/edxeth/ai-dictation/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/edxeth/ai-dictation/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/edxeth/ai-dictation/compare/v1.4.0...v1.5.0
