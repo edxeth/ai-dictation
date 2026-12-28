@@ -25,6 +25,11 @@ pub shareable service Engine {
     /// Runs one inference, so that the first dictation is not slower than the others.
     fn warm_up() fails { AppError } {}
 
+    /// The stop press was seen: the recording ends within a fraction of a second, and `transcribe`
+    /// or `finish_stream` follows. An engine may use the moment to get ready, for example to wake
+    /// its GPU. It returns at once.
+    fn stop_pressed() {}
+
     /// Transcribes a whole recording and sets the result's `device`. An engine that cut the text off
     /// puts the reason in the metadata as `truncated`, and one that misses a part puts a
     /// `warning` there. It ends a run that hangs by itself, within 20 s and 3 s for each second of

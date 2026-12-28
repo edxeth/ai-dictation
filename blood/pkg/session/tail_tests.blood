@@ -1,0 +1,166 @@
+// The rest of a recording after the stop press. The times are those of the rule that the tail was given,
+// which follows the release tail of Hex; Python has another rule.
+namespace lad.session
+
+const SPEECH: Block = Block { speech: true, quiet: false }
+const NOISE: Block = Block { speech: false, quiet: false }
+const QUIET: Block = Block { speech: false, quiet: true }
+
+test "quiet before the press makes the tail shorter, down to 80 ms and to 50 ms after long quiet" {
+    let waits = [new_tail(0, quiet * MS).due / MS for quiet in [0u64, 40, 60, 80, 100, 120, 5000]]
+    assert waits == [160, 160, 100, 80, 80, 50, 50]
+}
+
+test "sound that is not speech restores the 160 ms and never extends them" {
+    let tail = new_tail(1000 * MS, 500 * MS)
+    extend_tail(mut tail, 1010 * MS, QUIET)
+    assert tail.due == 1050 * MS
+    for i in 1..8u64 { extend_tail(mut tail, (1000 + 20 * i) * MS, NOISE) }
+    assert tail.due == 1160 * MS
+}
+
+test "from the second block of speech in a row the end moves to 100 ms from then, 600 ms after the press at most" {
+    let tail = new_tail(0, 0)
+    // One block alone, as from a key click, does not count.
+    for block in [SPEECH, NOISE, SPEECH, QUIET, SPEECH] { extend_tail(mut tail, 150 * MS, block) }
+    assert tail.due == 160 * MS
+    extend_tail(mut tail, 155 * MS, SPEECH)
+    assert tail.due == 255 * MS
+    extend_tail(mut tail, 490 * MS, SPEECH)
+    assert tail.due == 590 * MS
+    extend_tail(mut tail, 510 * MS, SPEECH)
+    assert tail.due == 600 * MS
+}
+
+test "any sounds after the press end it 50 to 600 ms after, and later than 160 ms only after two blocks of speech in a row" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    for _ in 0..200 {
+        let quiet = tape.pick(300) * MS
+        let tail = new_tail(0, quiet)
+        let in_a_row: u64 = 0
+        let clear = false
+        for i in 1..60u64 {
+            let block = Block { speech: tape.pick(3) > 0, quiet: tape.pick(2) == 0 }
+            in_a_row = if block.speech { in_a_row + 1 } else { 0 }
+            if in_a_row >= 2 { clear = true }
+            let before = tail.due
+            extend_tail(mut tail, 20 * i * MS, block)
+            assert tail.due >= before && tail.due >= 50 * MS && tail.due <= 600 * MS
+            assert clear || tail.due <= 160 * MS
+        }
+    }
+}
+
+shareable service TapeControl {
+    fn insert(samples: [i16]);
+    /// Samples read so far.
+    fn played() -> u64;
+}
+
+/// Hears a tape and then silence without end, 10 ms of it every 10 ms of a clock that only these reads move.
+layer TapeMic: Microphone, TapeControl needs { std.sys.Clock } {
+    let tape: std.sync.Mutex<Vec<i16>> = new_blank_tape()
+    let at: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn start(device: Option<lad.core.InputDevice>, sample_rate: u32) fails { lad.mic.Error } {}
+    fn read(mut frame: [i16]) -> u64 fails { lad.mic.Error } {
+        let from = at.load(.SeqCst)
+        tape.with { mut t => for i in 0..frame.len() { frame[i] = if from + i < t.len() { t[from + i] } else { 0 } } }
+        at.store(from + frame.len(), .SeqCst)
+        std.sys.Clock.sleep(std.time.nanos(frame.len() * SECOND / SAMPLE_RATE.to_u64()))
+        frame.len()
+    }
+    fn stop() {}
+    fn close() {}
+    fn insert(samples: [i16]) {
+        tape.with { mut t => t = [x for x in samples] }
+        at.store(0, .SeqCst)
+    }
+    fn played() -> u64 { at.load(.SeqCst) }
+}
+
+priv fn new_blank_tape() -> std.sync.Mutex<Vec<i16>> { std.sync.Mutex.new([]) }
+
+bundle Studio = { std.sys.Clock.Test, FakeEngine, TapeMic }
+
+/// Milliseconds that `capture` records of `tape` after a press at `press_ms`, a multiple of 10 because it
+/// looks for the press that often. The engine must know of the press before that.
+priv fn tail_ms(tape: [i16], press_ms: u64) -> u64 needs { TapeControl, Microphone, lad.core.Engine, EngineControl, std.sys.Clock } fails {
+    lad.mic.Error
+} {
+    TapeControl.insert(tape)
+    let told = EngineControl.look().stop_presses
+    let pressed = press_ms * 16
+    let audio: Vec<i16> = []
+    capture(.None, .None, mut audio, { => if TapeControl.played() >= pressed { .Finish } else { .None } }) { heard =>
+        let before = TapeControl.played() - heard.len()
+        assert EngineControl.look().stop_presses == told + if before >= pressed { 1 } else { 0 }
+        true
+    }?
+    (audio.len() - pressed) / 16
+}
+
+/// Steady noise with this RMS (full scale is 32768). A `rumble` holds mostly low tones, as from a fan.
+priv fn noise(mut tape: std.Tape, samples: u64, rms: f64, rumble: bool) -> Vec<i16> {
+    let level: f64 = 0.0
+    // The RMS of what the loop makes of values that are spread evenly over -1 to 1.
+    let own = if rumble { 2.9 } else { 0.577 }
+    let out: Vec<i16> = []
+    for _ in 0..samples {
+        let x = tape.pick(20001).to_f64() / 10000.0 - 1.0
+        level = if rumble { 0.98 * level + x } else { x }
+        out.push(std.num.clamp(level * rms / own, -32768.0, 32767.0).to_i16())
+    }
+    out
+}
+
+priv fn mixed(a: Vec<i16>, b: Vec<i16>) -> Vec<i16> {
+    [std.num.clamp(a[i].to_i32() + b[i].to_i32(), -32768, 32767).to_i16() for i in 0..a.len()]
+}
+
+/// 0.5 s of silence, 1 s of speech and 2 s of silence.
+priv fn sentence() -> Vec<i16> {
+    let audio = silence(5)
+    audio.append_copy(speech(10))
+    audio.append_copy(silence(20))
+    audio
+}
+
+const SPEECH_END_MS: u64 = 1500
+
+test "in silence the tail is short when the speaker had stopped, and 160 ms before any speech" {
+    provide { Studio } {
+        for (after, most) in [(120u64, 80u64), (150, 80), (300, 60), (1000, 60)] {
+            let tail = tail_ms(sentence(), SPEECH_END_MS + after)?
+            assert tail >= 50 && tail <= most
+        }
+        assert tail_ms(sentence(), 200)? == 160
+    }
+}
+
+test "speech that goes on after the press is recorded to its end, 600 ms at most" {
+    provide { Studio } {
+        for left in [100u64, 300, 400] {
+            let tail = tail_ms(sentence(), SPEECH_END_MS - left)?
+            assert tail >= left && tail <= left + 250
+        }
+        assert tail_ms(sentence(), 700)? == 600
+    }
+}
+
+// A new voice detector for each check took faint noise for speech, so in any room that was not silent the
+// tail ran to its 600 ms.
+test "the noise of a room never extends the tail, and steady noise counts as quiet" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    provide { Studio } {
+        // White noise from -60 to -35 dBFS, rumble at -45 dBFS.
+        for (rms, rumble) in [(33.0f64, false), (104.0, false), (583.0, false), (184.0, true)] {
+            let room = noise(mut tape, sentence().len(), rms, rumble)
+            let silent = SPEECH_END_MS + 120 + 10 * tape.pick(120)
+            let tail = tail_ms(mixed(sentence(), room), silent)?
+            // The level of a rumble varies too much to tell that it was quiet.
+            assert tail <= if rumble { 160 } else { 80 }
+            assert tail_ms(room, 100 + 10 * tape.pick(300))? <= 160
+        }
+    }
+}

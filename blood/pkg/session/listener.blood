@@ -1,0 +1,107 @@
+// Tells speech, quiet and noise apart while a recording runs.
+namespace lad.session
+
+/// 20 ms.
+const BLOCK_SAMPLES: u64 = 320
+const BLOCK_NS: u64 = 20 * MS
+/// The quietest block of the last 10 s stands for the noise of the room.
+const ROOM_BLOCKS: u64 = 500
+/// A block up to 3 dB above the room is quiet. Steady noise stays within that.
+const QUIET_RATIO: f64 = 2.0
+/// The room counts as at least this loud (-75 dBFS, as the sum of a block's squares), so that in
+/// digital silence the smallest sound is not speech.
+const ROOM_FLOOR: f64 = 10240.0
+/// How much of the sample before is taken off each sample to weaken rumble.
+const RUMBLE_FILTER: f64 = 0.9
+/// The voice detection goes on for up to 150 ms after speech. After this much quiet it no longer counts.
+const SPEECH_HOLD_BLOCKS: u64 = 5
+const LISTENER_VAD_MODE: i64 = 1
+
+@derive(Copy)
+priv struct Block {
+    speech: bool
+    /// As quiet as the room. In a short gap within speech a block is both.
+    quiet: bool
+}
+
+/// How loud the last `ROOM_BLOCKS` blocks were, in a ring.
+struct Room {
+    priv levels: Vec<f64>
+    priv next: u64
+}
+
+/// Hears a whole recording, so it knows the noise of the room when the stop press comes.
+///
+/// It measures loudness twice. The level of a rumble, as from a fan, varies so much from block to block
+/// that only `filtered` tells it from speech. But the end of a word can be a low tone that only `full`
+/// hears. So the detection of speech ends with quiet in `filtered`, and a block is quiet in both.
+struct Listener {
+    priv detector: lad.vad.Detector
+    /// Frames that `detector` got, and what it said about the last one.
+    priv frames: u64
+    priv voice: bool
+    priv blocks: u64
+    priv full: Room
+    priv filtered: Room
+    /// Blocks in a row up to the last one that were quiet in `filtered`, and in both.
+    priv filtered_quiet: u64
+    priv quiet: u64
+    priv heard_speech: bool
+}
+
+priv fn new_listener() -> Listener fails { lad.vad.Error } {
+    Listener {
+        detector: lad.vad.Detector.new(LISTENER_VAD_MODE, SAMPLE_RATE)?
+        frames: 0
+        voice: false
+        blocks: 0
+        full: Room { levels: [], next: 0 }
+        filtered: Room { levels: [], next: 0 }
+        filtered_quiet: 0
+        quiet: 0
+        heard_speech: false
+    }
+}
+
+/// The next block of the recording `audio`, `.None` when it is not complete yet.
+priv fn next_block(mut l: Listener, audio: [i16]) -> Option<Block> {
+    let start = l.blocks * BLOCK_SAMPLES
+    let end = start + BLOCK_SAMPLES
+    if audio.len() < end { return .None }
+    l.blocks += 1
+    while (l.frames + 1) * lad.vad.FRAME_SAMPLES <= end {
+        let from = l.frames * lad.vad.FRAME_SAMPLES
+        l.voice = l.detector.is_speech(audio[from..from + lad.vad.FRAME_SAMPLES])
+        l.frames += 1
+    }
+
+    let before = if start > 0 { audio[start - 1].to_f64() } else { 0.0 }
+    let full: f64 = 0.0
+    let filtered: f64 = 0.0
+    for i in start..end {
+        let x = audio[i].to_f64()
+        let y = x - RUMBLE_FILTER * before
+        full += x * x
+        filtered += y * y
+        before = x
+    }
+    let full_quiet = is_quiet(mut l.full, full)
+    l.filtered_quiet = if is_quiet(mut l.filtered, filtered) { l.filtered_quiet + 1 } else { 0 }
+    l.quiet = if full_quiet && l.filtered_quiet > 0 { l.quiet + 1 } else { 0 }
+
+    let speech = l.voice && l.filtered_quiet < SPEECH_HOLD_BLOCKS
+    if speech { l.heard_speech = true }
+    .Some(Block { speech, quiet: l.quiet > 0 })
+}
+
+/// How long it has been quiet since the last speech; 0 before the first.
+priv fn quiet_ns(l: Listener) -> u64 { if l.heard_speech { l.quiet * BLOCK_NS } else { 0 } }
+
+/// Adds a block with this loudness, and tells whether it is as quiet as the room.
+priv fn is_quiet(mut room: Room, level: f64) -> bool {
+    if room.levels.len() < ROOM_BLOCKS { room.levels.push(level) } else { room.levels[room.next] = level }
+    room.next = (room.next + 1) % ROOM_BLOCKS
+    let quietest = level
+    for x in room.levels { quietest = std.num.min(quietest, x) }
+    level <= QUIET_RATIO * std.num.max(quietest, ROOM_FLOOR)
+}

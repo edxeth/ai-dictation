@@ -847,6 +847,7 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 - Model downloads always show their progress and send no Hugging Face token.
 - With a Cohere backend or Parakeet Ultra, the programs that the app starts inherit `TRANSCRIBE_BACKENDS` and `VK_DRIVER_FILES`, which choose the GPUs of transcribe.cpp. Python hides them. The Python helper does not get them.
 - PulseAudio's `parec` is not used. Without PipeWire, the app records through PortAudio.
+- After a stop press, recording goes on for 160 ms, or 50 to 100 ms if you were already quiet, and longer only while you still speak (600 ms at most). Python waits for a pause of 150 ms, which background noise can hold off until 600 ms.
 
 **Willow**
 

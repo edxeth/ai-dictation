@@ -1,34 +1,47 @@
 namespace lad.session
 
-/// A pause this long after the stop press ends the recording.
-const PAUSE_NS: u64 = 150 * MS
-/// The recording ends this long after the stop press, also in a noisy room.
+/// The recording ends this long after the stop press, unless the speaker was already quiet or goes on.
+const TAIL_NS: u64 = 160 * MS
+/// The recording ends this long after the stop press at the latest.
 pub const MAX_TAIL_NS: u64 = 600 * MS
-const RECHECK_NS: u64 = 60 * MS
-/// `PAUSE_NS` of audio.
-const PAUSE_SAMPLES: u64 = 2400
-const TAIL_VAD_MODE: i64 = 2
-const TAIL_VOICED_MS: u64 = 30
+/// Quiet before the press makes the tail shorter from this much on, down to a floor.
+const SOME_QUIET_NS: u64 = 60 * MS
+const SOME_QUIET_FLOOR_NS: u64 = 80 * MS
+const LONG_QUIET_NS: u64 = 120 * MS
+const LONG_QUIET_FLOOR_NS: u64 = 50 * MS
+/// Speech after the press moves the end to this long from now, once this many blocks in a row held it.
+const SPEECH_GRACE_NS: u64 = 100 * MS
+const CLEAR_SPEECH_BLOCKS: u64 = 2
 
-/// The rest of a recording after the stop press, so that a word that spans the press is kept.
+/// The rest of a recording after the stop press, so that a word that spans the press is kept. It ends
+/// at a deadline that only clear speech extends. The rule and its times, except `MAX_TAIL_NS`, are
+/// those of the release tail of Hex.
 @derive(Copy)
 priv struct CaptureTail {
-    /// The length of the recording at the press. Only later audio counts.
-    start: u64
-    check_at: u64
-    limit: u64
+    pressed_at: u64
+    due: u64
+    speech_blocks: u64
 }
 
-priv fn new_tail(now: u64, recorded: u64) -> CaptureTail {
-    CaptureTail { start: recorded, check_at: now + PAUSE_NS, limit: now + MAX_TAIL_NS }
+/// `quiet_ns` is how long it was quiet before the press, 0 when nothing was said yet.
+priv fn new_tail(now: u64, quiet_ns: u64) -> CaptureTail {
+    let wait = if quiet_ns < SOME_QUIET_NS {
+        TAIL_NS
+    } else {
+        let floor = if quiet_ns < LONG_QUIET_NS { SOME_QUIET_FLOOR_NS } else { LONG_QUIET_FLOOR_NS }
+        std.num.max(floor, TAIL_NS.saturating_sub(quiet_ns))
+    }
+    CaptureTail { pressed_at: now, due: now + wait, speech_blocks: 0 }
 }
 
-/// Whether the recording `audio` is complete.
-priv fn tail_is_over(mut tail: CaptureTail, now: u64, audio: Vec<i16>) -> bool {
-    if now >= tail.limit { return true }
-    if now < tail.check_at { return false }
-    let from = std.num.max(tail.start, audio.len().saturating_sub(PAUSE_SAMPLES))
-    let speaking = lad.vad.has_probable_speech(audio.view_of()[from..], SAMPLE_RATE, TAIL_VAD_MODE, TAIL_VOICED_MS) ?? true
-    tail.check_at = now + RECHECK_NS
-    !speaking
+/// Takes the next block after the press, which ended just now.
+priv fn extend_tail(mut tail: CaptureTail, now: u64, block: Block) {
+    if !block.quiet { tail.due = std.num.max(tail.due, tail.pressed_at + TAIL_NS) }
+    if !block.speech {
+        tail.speech_blocks = 0
+        return
+    }
+    tail.speech_blocks += 1
+    if tail.speech_blocks < CLEAR_SPEECH_BLOCKS { return }
+    tail.due = std.num.max(tail.due, std.num.min(now + SPEECH_GRACE_NS, tail.pressed_at + MAX_TAIL_NS))
 }
