@@ -1,6 +1,8 @@
 /// tstt Accurate: NVIDIA parakeet-tdt_ctc-110m (int8) on the CPU, English only.
 ///
-/// The engine runs the static tstt release program once per utterance and never touches a GPU.
+/// The engine keeps one process of the static tstt release program for all recordings and never
+/// touches a GPU. The program loads its model once, and then transcribes each file that its list names. The list
+/// is a pipe here, so the program waits for the next line, and ends when the app does.
 /// The program is MIT licensed; the model is CC-BY-4.0 by NVIDIA, and its license file is kept
 /// beside it.
 namespace lad.tstt
@@ -17,6 +19,11 @@ const SECOND: u64 = 1_000_000_000
 /// A hung program fails the utterance before the bridge gives up on it after 30 s, and the second
 /// added per second of audio is less than the bridge adds. The program needs about 0.02 s.
 const RUN_LIMIT: u64 = 20 * SECOND
+/// The program keeps the memory that its longest recording needed: 50 MB for 60 s, 380 MB for 600 s.
+/// So it ends after a longer recording than this, and the next one starts a new program.
+const KEPT_BYTES: u64 = 60 * 32000
+/// Marks the program's answers. Its messages come on the same pipe.
+const ANSWER: str = "text\t"
 
 pub enum Error {
     /// The release has no program for this processor.
@@ -61,13 +68,16 @@ pub struct Engine {
     priv threads: u64
     priv temp_dir: str
     priv run_limit: u64
-    priv runs: std.sync.Mutex<Runs>
+    /// The program between two recordings. Held during a transcription, so `abort` may not take it.
+    priv kept: std.sync.Mutex<Option<std.sys.IoChild>>
+    priv running: std.sync.Mutex<Running>
 }
 
-/// The running programs, kept so that `abort` can stop them.
-priv struct Runs {
-    closed: bool
-    pids: Vec<u64>
+/// What `abort` needs to stop the program.
+@derive(Copy)
+priv struct Running {
+    closed: bool = false
+    pid: Option<u64> = .None
 }
 
 pub struct Transcript {
@@ -85,70 +95,101 @@ pub fn Engine.transcribe(e: Engine, samples: [i16], sample_rate: u32) -> Transcr
     let limit = e.run_limit + wav.len() * (SECOND / 32000)
     defer discard(path)
     write_private(path, wav) catch { err => fail io_error(err) }
-    Transcript { text: e.run(path, limit)? }
+    Transcript { text: e.run(path, limit, wav.len() <= KEPT_BYTES)? }
 }
 
-/// Stops the running programs, if any: their calls and every later one fail with `Closed`.
+/// Stops the program, if it runs: its call and every later one fail with `Closed`.
 pub fn Engine.abort(e: Engine) needs { std.sys.Process } {
-    e.runs.with { mut runs =>
-        runs.closed = true
-        for pid in runs.pids {
-            std.sys.Process.kill(pid, std.sys.SIGKILL) ?? ()
+    e.running.with { mut running =>
+        running.closed = true
+        if running.pid is .Some(pid) { std.sys.Process.kill(pid, std.sys.SIGKILL) ?? () }
+    }
+}
+
+pub fn Engine.close(move e: Engine) needs { std.sys.Process } {
+    let Engine { kept, running, .. } = move e
+    let _ = std.sync.Mutex.into_inner(move running)
+    if move std.sync.Mutex.into_inner(move kept) is .Some(child) { std.sys.IoChild.abort(move child) }
+}
+
+priv fn Engine.run(e: Engine, path: str, limit: u64, keep: bool) -> str needs { std.sys.Process } fails { Error } {
+    e.kept.with { mut kept =>
+        let child = e.waiting_program(move std.mem.replace(mut kept, .None))?
+        let output = std.bytes.Bytes.new()
+        let answer = try ask(mut child, path, limit, mut output)
+        if answer is .Ok(.Some(_)) && keep && !e.running.with({ mut running => running.closed }) {
+            if move std.mem.replace(mut kept, .Some(move child)) is .Some(old) { old.abort() }
+        } else {
+            // Forgotten before the process is reaped, so that `abort` never signals a reused id.
+            let closed = e.running.with { mut running =>
+                running.pid = .None
+                running.closed
+            }
+            if closed || !(answer is .Ok(.None)) {
+                child.abort()
+                if closed { fail Error.Closed }
+            } else {
+                fail ended(move child, output, limit)
+            }
+        }
+        match move answer {
+            .Ok(text) => text ?? ""
+            .Err(error) => fail error
         }
     }
 }
 
-pub fn Engine.close(move e: Engine) {
-    let Engine { runs, .. } = move e
-    let _ = std.sync.Mutex.into_inner(move runs)
-}
-
-priv fn Engine.run(e: Engine, path: str, limit: u64) -> str needs { std.sys.Process } fails { Error } {
-    let cmd = std.sys.command(e.program)
-    std.sys.arg(mut cmd, "-m")
-    std.sys.arg(mut cmd, e.model)
-    std.sys.arg(mut cmd, "-t")
-    std.sys.arg(mut cmd, "${e.threads}")
-    std.sys.arg(mut cmd, path)
-    std.sys.timeout(mut cmd, limit)
-    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, ..std.sys.SpawnOptions.piped() }
-    // Started under the lock, so that `abort` either prevents the start or sees the process.
-    let child = e.runs.with { mut runs =>
-        if runs.closed {
-            fail Error.Closed
+/// The program that waits for its next recording: `kept`, or a new one when that has ended.
+priv fn Engine.waiting_program(e: Engine, move kept: Option<std.sys.IoChild>) -> std.sys.IoChild needs { std.sys.Process } fails { Error } {
+    // Under the lock, so that `abort` either prevents the start or sees the process, and never
+    // signals one that was reaped here.
+    e.running.with { mut running =>
+        if move kept is .Some(child) {
+            if !running.closed && (try child.try_wait()) is .Ok(.None) { return child }
+            running.pid = .None
+            child.abort()
         }
+        if running.closed { fail Error.Closed }
+        let cmd = std.sys.command(e.program)
+        cmd.args = ["-m", e.model.clone(), "-t", "${e.threads}", "-l", "/dev/stdin"]
+        let options = std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() }
         let started = std.sys.spawn_io(cmd, options) catch { err => fail io_error(err) }
-        runs.pids.push(started.pid().to_u64())
+        running.pid = .Some(started.pid().to_u64())
         started
     }
-    let output = std.bytes.Bytes.new()
-    let read = try read_all(mut child, mut output)
-    // Forgotten before the process is reaped, so that `abort` never signals a reused id.
-    let pid = child.pid().to_u64()
-    let closed = e.runs.with { mut runs =>
-        runs.pids.retain { running => running != pid }
-        runs.closed
-    }
-    if closed {
-        child.abort()
-        fail .Closed
-    }
-    if read is .Err(err) {
-        child.abort()
-        fail run_error(err, limit)
-    }
-    let end = child.close() catch { err => fail run_error(err, limit) }
-    let said = end.stderr.trim()
-    match end.status {
-        .Code(0) => std.text.from_utf8_lossy(output).trim()
-        .Code(code) => fail .Failed("exited with status $code: $said")
-        .Signal(number) => fail .Failed("was stopped by signal $number: $said")
-        .Unknown => fail .Failed("ended in an unknown way: $said")
-    }
 }
 
-priv fn read_all(mut child: std.sys.IoChild, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
-    while child.read_stdout_some(mut into)? > 0 {}
+/// The text for the recording at `path`; `.None` when the program ended instead. `output` gets all
+/// that it said.
+priv fn ask(mut child: std.sys.IoChild, path: str, limit: u64, mut output: std.bytes.Bytes) -> Option<str> fails { Error } {
+    let deadline = std.perf.now_ns() + limit
+    // A program that has ended tells why in its output.
+    if (try child.write_all("$ANSWER$path\n")) is .Err(err) && !(err.kind is .BrokenPipe) { fail io_error(err) }
+    let read: u64 = 0
+    while true {
+        while std.bytes.find_byte(output, read, output.len(), '\n') < output.len() {
+            let end = std.bytes.find_byte(output, read, output.len(), '\n')
+            let line = std.text.from_utf8_lossy(output.view_range(read, end))
+            if line.starts_with(ANSWER) { return .Some(line[ANSWER.len()..].trim().clone()) }
+            // It names the file when it cannot transcribe it, and goes on to the next one.
+            if line.contains(path) { fail .Failed("failed: $line") }
+            read = end + 1
+        }
+        let left = deadline.saturating_sub(std.perf.now_ns())
+        if (child.read_stdout_within(mut output, left) catch { err => fail run_error(err, limit) }) == 0 { return .None }
+    }
+    .None
+}
+
+/// Why a program ended that owes an answer.
+priv fn ended(move child: std.sys.IoChild, output: std.bytes.Bytes, limit: u64) -> Error needs { std.sys.Process } {
+    let end = child.close() catch { err => return run_error(err, limit) }
+    let said = std.text.from_utf8_lossy(output).trim()
+    match end.status {
+        .Code(code) => .Failed("exited with status $code: $said")
+        .Signal(number) => .Failed("was stopped by signal $number: $said")
+        .Unknown => .Failed("ended in an unknown way: $said")
+    }
 }
 
 priv fn run_error(e: std.sys.IoError, limit: u64) -> Error {

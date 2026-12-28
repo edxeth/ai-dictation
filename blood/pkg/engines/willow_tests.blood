@@ -118,6 +118,20 @@ priv fn ending(samples: [i16]) -> str needs { lad.core.Engine } {
     }
 }
 
+priv fn heard_in_stream(samples: [i16]) -> str needs { lad.core.Engine } {
+    try {
+        if !lad.core.Engine.start_stream()? { return "no stream" }
+        lad.core.Engine.wait_ready(.None)?
+        lad.core.Engine.send_audio(samples)?
+        let result = lad.core.Engine.finish_stream(.None)?
+        lad.core.Engine.end_stream()
+        shown(.Ok(result))
+    } catch {
+        lad.core.StreamError { error, .. } => "$error"
+        lad.core.AppError { code, message, .. } => "${code.id()}: $message"
+    }
+}
+
 /// Cancels a stream once the server has all its audio and `finish_stream` waits for the text.
 priv fn cancel_while_waiting(samples: [i16], flushed: str) -> str needs { lad.core.Engine, std.sys.Fs, std.tasks.Tasks } {
     scope {

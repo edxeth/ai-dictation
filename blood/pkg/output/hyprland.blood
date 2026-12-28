@@ -1,0 +1,54 @@
+namespace lad.output
+
+/// How long Hyprland may take for one answer.
+const ANSWER_LIMIT_NS: u64 = 250_000_000
+
+/// Hyprland's command socket. hyprctl does nothing but talk to it, and each start of hyprctl takes
+/// about 5 ms.
+pub shareable service Hyprland default Hyprland.Absent {
+    /// The answer to `request`, which has the form that hyprctl sends: its flags, a slash and the
+    /// command. `.None` when nobody took the connection, so the request was not sent.
+    fn ask(request: str) -> Option<str> fails { std.sys.IoError }
+}
+
+/// No socket: everything goes through hyprctl.
+pub layer Hyprland.Absent: Hyprland {
+    fn ask(request: str) -> Option<str> { .None }
+}
+
+/// The socket at `path`, which [[hyprland_socket]] finds.
+pub layer Hyprland.Live(move path: Option<str>): Hyprland needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    fn ask(request: str) -> Option<str> fails { std.sys.IoError } {
+        let .Some(socket) = path else { return .None }
+        // Non-blocking, so that a Hyprland that hangs cannot hold up the connection either.
+        let .Ok(connection) = move (try std.os.unix_connect_nonblocking(socket)) else { return .None }
+        defer std.sys.Net.close_quiet(move connection)
+        .Some(converse(connection, request)?)
+    }
+}
+
+/// Where hyprctl looks for the socket of the running Hyprland. A version that has it elsewhere is
+/// reached through hyprctl.
+pub fn hyprland_socket() -> Option<str> needs { std.sys.Env } {
+    let .Some(folder) = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") else { return .None }
+    let .Some(instance) = std.sys.Env.var_non_empty("HYPRLAND_INSTANCE_SIGNATURE") else { return .None }
+    .Some("$folder/hypr/$instance/.socket.sock")
+}
+
+/// Hyprland answers with text and hangs up.
+priv fn converse(connection: std.os.Fd, request: str) -> str needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns() + ANSWER_LIMIT_NS
+    std.sys.Net.send(connection, request)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, connection.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let answer = std.bytes.Bytes.new()
+    while true {
+        let left = deadline.saturating_sub(std.perf.now_ns())
+        if left == 0 { fail std.sys.IoError { kind: .TimedOut, path: "" } }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(left))? == 0 { continue }
+        if std.sys.Net.recv(connection, mut answer)? == 0 { break }
+    }
+    std.text.from_utf8_lossy(answer)
+}

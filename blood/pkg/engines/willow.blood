@@ -13,10 +13,17 @@ priv fn release_stream(move stream: std.sync.Shared<lad.willow.Stream>) needs { 
     std.sync.Shared.release_with(move stream) { move s => lad.willow.Stream.release(move s) }
 }
 
-priv fn release_refused(move refused: std.sync.SendError<std.sync.Shared<lad.willow.Stream>>) needs { lad.willow.Native } {
+priv fn release_job(move job: Job) needs { lad.willow.Native } {
+    match move job {
+        .Run(stream) => release_stream(move stream)
+        .Wake => {}
+    }
+}
+
+priv fn release_refused(move refused: std.sync.SendError<Job>) needs { lad.willow.Native } {
     match move refused {
-        .Full(stream) => release_stream(move stream)
-        .Closed(stream) => release_stream(move stream)
+        .Full(job) => release_job(move job)
+        .Closed(job) => release_job(move job)
     }
 }
 
@@ -24,8 +31,8 @@ priv fn drop_session(move session: std.sync.Mutex<Option<std.sync.Shared<lad.wil
     if move std.sync.Mutex.into_inner(move session) is .Some(stream) { release_stream(move stream) }
 }
 
-priv fn drop_queue(move queue: std.sync.Channel<std.sync.Shared<lad.willow.Stream>>) needs { lad.willow.Native } {
-    std.sync.Channel.close_drain(move queue) { move stream => release_stream(move stream) }
+priv fn drop_queue(move queue: std.sync.Channel<Job>) needs { lad.willow.Native } {
+    std.sync.Channel.close_drain(move queue) { move job => release_job(move job) }
 }
 
 priv fn willow_failed(message: str) -> lad.core.AppError {

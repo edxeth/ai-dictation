@@ -124,14 +124,19 @@ priv fn device_of(mut local: Local) -> str needs { std.sys.Process } fails { lad
 }
 
 priv fn warm_up_local(mut local: Local) needs { std.sys.Process, lad.tcpp.Native } fails { lad.core.AppError } {
+    wake_local(mut local)?
+    if local is .Cpp(engine) && engine.placement() == .Dgpu {
+        let _ = transcribe_local(mut local, Vec.filled<i16>(SHADER_SAMPLES, 0), MODEL_RATE)?
+    }
+}
+
+/// Runs one short inference.
+priv fn wake_local(mut local: Local) needs { std.sys.Process, lad.tcpp.Native } fails { lad.core.AppError } {
     if local is .Helper(_) {
         with_helper(mut local) { mut helper => try helper.warmup() }?
         return
     }
     let _ = transcribe_local(mut local, Vec.filled<i16>(WARM_UP_SAMPLES, 0), MODEL_RATE)?
-    if local is .Cpp(engine) && engine.placement() == .Dgpu {
-        let _ = transcribe_local(mut local, Vec.filled<i16>(SHADER_SAMPLES, 0), MODEL_RATE)?
-    }
 }
 
 priv fn transcribe_local(mut local: Local, samples: [i16], sample_rate: u32) -> lad.core.TranscriptionResult
@@ -154,25 +159,6 @@ priv fn transcribe_local(mut local: Local, samples: [i16], sample_rate: u32) -> 
             local = move other
             fail not_loaded()
         }
-    }
-}
-
-priv fn send_local(mut local: Local, samples: [i16]) needs { std.sys.Process } fails { lad.core.StreamError } {
-    with_helper(mut local) { mut helper => try helper.send_audio(samples) } catch { e => fail lad.core.StreamError { error: e } }
-}
-
-priv fn finish_local(mut local: Local) -> lad.core.TranscriptionResult needs { std.sys.Process } fails { lad.core.StreamError } {
-    let transcript = with_helper(mut local) { mut helper => try helper.finish() } catch { e => fail lad.core.StreamError { error: e } }
-    helper_result(transcript)
-}
-
-/// Drops what `send_local` passed on.
-priv fn drop_audio(mut local: Local) needs { std.sys.Process } {
-    if local is .Helper(_) {
-        with_helper(mut local) { mut helper =>
-            helper.cancel()
-            Result<(), lad.pyhelper.Error>.Ok(())
-        } ?? ()
     }
 }
 

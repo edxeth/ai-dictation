@@ -841,7 +841,10 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 **Bridge and models**
 
 - The first model start after an installation or an NVIDIA driver update takes longer (16 to 18 s for the Cohere models on the NVIDIA GPU), because the warm-up also compiles the shaders. Otherwise the first dictation would wait for them.
-- If Whisper's live stream breaks, recording goes on, and the whole recording is transcribed at the stop.
+- Whisper gets the whole recording after the stop. Python also streams to it during the recording. That saved 10 to 40 ms for a recording of 5 s and cost about 350 ms for one of 10 s.
+- When a Cohere model runs on the NVIDIA card, the stop press starts short inferences on silence for 0.1 s, so that the card is awake for the recording.
+- One tstt process serves all recordings and stays loaded while the app runs. Python starts one for each recording.
+- The paste talks to Hyprland's socket, and uses `hyprctl` only when nobody answers there. When Hyprland refuses the shortcut, `paste_dispatched_at` stays empty; Python reports a paste.
 - The bridge refuses web pages, which the Python bridge serves. It answers with status 403 to every request with an `Origin` header, and to every request whose `Host` is not `localhost`, `127.*.*.*` or `[::1]` with the port of the bridge. A request without `Host` is served. So the Electrobun window does not work with this bridge. If `--host` gives it an address that is not a loopback one, only the commands of this program can use it there, not the window, the scripts and curl.
 - When `/devices` or `/doctor` fails, the bridge answers with status 500 instead of closing the connection. JSON answers are compact and keep non-ASCII letters.
 - Model downloads always show their progress and send no Hugging Face token.

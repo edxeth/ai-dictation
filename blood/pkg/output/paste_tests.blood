@@ -10,14 +10,14 @@ layer FakeHyprctl(
 ): std.sys.Process needs { std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         calls.with_mutex { mut seen => seen.push(std.text.join(cmd.args, "|")) }
-        let stdout = if cmd.args[0] == "-j" { window.clone() } else if cmd.args[0] == "eval" { "$eval_reply\n" } else { "" }
+        let stdout = if cmd.args[0] == "-j" { window.clone() } else if cmd.args[0] == "eval" { "$eval_reply\n" } else { "ok\n" }
         std.sys.Output { status: .Code(0), stdout, stderr: "" }
     }
     ..
 }
 
 /// What a paste into a window of `class` sends to `hyprctl dispatch`, after the two questions.
-priv fn dispatched(class: str, eval_reply: str, shortcuts: str) -> str needs { std.sys.Process } fails { InvalidShortcut } {
+priv fn dispatched(class: str, eval_reply: str, shortcuts: str) -> str needs { std.sys.Process, Hyprland } fails { InvalidShortcut } {
     let rules = parse_shortcuts(shortcuts)?
     rules.append_move(parse_shortcuts(DEFAULT_SHORTCUTS)?)
     let paster = Paster { program: "/nowhere/hyprctl", rules }
@@ -36,7 +36,7 @@ priv fn lua(mods: str, key: str) -> str {
 }
 
 test "the paste uses the syntax of the active config manager and the shortcut of the window" {
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.SystemProcess, Hyprland.Absent } {
         assert dispatched("com.mitchellh.ghostty", "ok", "")? == lua("CTRL + SHIFT", "V")
         assert dispatched("chromium", "ok", "")? == lua("CTRL", "V")
         assert dispatched("herdr-app", "ok", "")? == lua("CTRL + SHIFT", "V")
@@ -47,7 +47,7 @@ test "the paste uses the syntax of the active config manager and the shortcut of
 }
 
 test "configured shortcuts match by prefix, override the defaults and allow spaces and any case" {
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.SystemProcess, Hyprland.Absent } {
         assert dispatched("myterm-dev", "ok", "myterm-*=SHIFT+Insert")? == lua("SHIFT", "Insert")
         assert dispatched("kitty", "ok", "kitty=SHIFT+Insert")? == lua("SHIFT", "Insert")
         assert dispatched("org.example.notes", "ok", " org.example.Notes = ctrl + alt + v ,")? == lua("CTRL + ALT", "v")
@@ -64,7 +64,7 @@ test "an invalid shortcut is refused by name" {
 }
 
 test "an answer about the window that is not JSON sends nothing" {
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.SystemProcess, Hyprland.Absent } {
         let calls = std.sync.Shared.new_mutex<Vec<str>>([])
         let paster = Paster { program: "/nowhere/hyprctl", rules: [] }
         let pasted = provide { FakeHyprctl("Invalid", "ok", calls.share()) } { paster.paste() }
@@ -72,6 +72,72 @@ test "an answer about the window that is not JSON sends nothing" {
         std.sync.Shared.release_mutex(move calls)
         assert !pasted
         assert count == 1
+    }
+}
+
+/// What Hyprland does with a request on its socket.
+@derive(Copy, Eq)
+enum Socket {
+    Answers
+    /// Refuses the dispatch, as for a dispatcher that it does not know.
+    Refuses
+    /// Takes the dispatch and gives no answer.
+    Hangs
+}
+
+/// Hyprland's socket, which keeps the requests.
+layer Hyprland.Scripted(does: Socket, move eval_reply: str, move requests: std.sync.Shared<Mutex<Vec<str>>>): Hyprland {
+    fn ask(request: str) -> Option<str> fails { std.sys.IoError } {
+        requests.with_mutex { mut seen => seen.push(request.clone()) }
+        if request == "j/activewindow" { return .Some("{\"class\": \"kitty\"}") }
+        if request == "/eval return 1" { return .Some(eval_reply.clone()) }
+        match does {
+            .Hangs => fail std.sys.IoError { kind: .TimedOut, path: "" }
+            .Refuses => .Some("Invalid dispatcher")
+            _ => .Some("ok")
+        }
+    }
+}
+
+/// Whether a paste succeeded, what the socket was asked, and what hyprctl was.
+priv fn paste_with(does: Socket, eval_reply: str) -> (bool, Vec<str>, Vec<str>) needs { std.sys.Process } fails { InvalidShortcut } {
+    let paster = Paster { program: "/nowhere/hyprctl", rules: parse_shortcuts(DEFAULT_SHORTCUTS)? }
+    let requests = std.sync.Shared.new_mutex<Vec<str>>([])
+    let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+    let pasted = provide {
+        FakeHyprctl("{\"class\": \"kitty\"}", eval_reply.clone(), calls.share())
+        Hyprland.Scripted(does, eval_reply.clone(), requests.share())
+    } { paster.paste() }
+    let asked = requests.with_mutex { mut seen => std.mem.take(mut seen) }
+    let called = calls.with_mutex { mut seen => std.mem.take(mut seen) }
+    std.sync.Shared.release_mutex(move requests)
+    std.sync.Shared.release_mutex(move calls)
+    (pasted, asked, called)
+}
+
+// Requirement: a paste asks Hyprland's socket and starts no program. The requests are those that
+// hyprctl 0.57.2 sent to a socket for the same three calls.
+test "the paste goes over Hyprland's socket for both config managers" {
+    provide { std.sys.SystemProcess } {
+        for (eval_reply, dispatch) in [
+            ("ok", "/dispatch hl.dsp.send_shortcut({ mods = \"CTRL + SHIFT\", key = \"V\", window = \"activewindow\" })")
+            (LEGACY_REPLY.clone(), "/dispatch sendshortcut CTRL SHIFT,V,activewindow")
+        ] {
+            let (pasted, asked, called) = paste_with(.Answers, eval_reply)?
+            assert pasted && called.is_empty()
+            assert asked == ["j/activewindow", "/eval return 1", dispatch.clone()]
+        }
+        // hyprctl exits with 0 also when Hyprland refuses.
+        assert !paste_with(.Refuses, "ok")?.0
+    }
+}
+
+// Requirement: hyprctl does not repeat a request that Hyprland may have carried out, or the text would
+// be there twice.
+test "hyprctl does not take over from a socket that took the paste" {
+    provide { std.sys.SystemProcess } {
+        let (pasted, asked, called) = paste_with(.Hangs, "ok")?
+        assert !pasted && asked.len() == 3 && called.is_empty()
     }
 }
 
@@ -85,7 +151,7 @@ priv fn pastes_on_mac(folder: str, exit: u64) -> bool needs { std.sys.Fs, std.sy
 }
 
 test "a paster exists only when it is on and hyprctl is installed, a hanging hyprctl does not block it, and macOS uses osascript" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Hyprland.Absent } {
         let temp = std.r#test.TempDir.with_prefix("lad-output")?
         defer std.r#test.TempDir.close_quiet(move temp)
         install(temp.path(), "hyprctl", "exec /bin/sleep 5")?

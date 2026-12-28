@@ -3,6 +3,8 @@ namespace lad.output
 const PASTE_ENV: str = "LOCAL_AI_DICTATION_HYPRLAND_PASTE"
 const SHORTCUTS_ENV: str = "LOCAL_AI_DICTATION_PASTE_SHORTCUTS"
 const HYPRCTL_TIMEOUT_NS: u64 = 250_000_000
+/// What Hyprland answers to a command that it took.
+const OK: str = "ok"
 /// Terminals paste text with Ctrl+Shift+V (herdr binds Ctrl+V to image-only paste). Emacs scrolls on
 /// Ctrl+V and yanks the clipboard on Shift+Insert. The Waybar status script keeps a standalone copy
 /// of these defaults, the parser and the lookup; change both together.
@@ -52,32 +54,30 @@ pub fn Paster.from_env() -> Option<Paster> needs { std.sys.Env, std.sys.Fs } fai
 }
 
 /// True when Hyprland or macOS took the shortcut.
-pub fn Paster.paste(p: Paster) -> bool needs { std.sys.Process } {
+pub fn Paster.paste(p: Paster) -> bool needs { std.sys.Process, Hyprland } {
     if std.os.target() is .MacOs { return mac_paste(p) }
     try {
-        let window = hyprctl(p, ["-j", "activewindow"])?
-        let class = if window.status == std.sys.Exit.Code(0) {
-            let .Some(class) = window_class(window.stdout) else { return false }
-            class
-        } else {
-            ""
-        }
+        let .Some(class) = window_class(ask(p, ["-j", "activewindow"])?) else { return false }
         // Only the Lua manager answers "ok" to eval; the legacy one rejects it with a message.
-        let lua = hyprctl(p, ["eval", "return 1"])?.stdout.trim() == "ok"
-        hyprctl(p, dispatch(shortcut_for(p.rules, class), lua))?.status == std.sys.Exit.Code(0)
+        let lua = ask(p, ["eval", "return 1"])?.trim() == OK
+        ask(p, dispatch(shortcut_for(p.rules, class), lua))?.trim() == OK
     } catch {
         std.sys.IoError { .. } => false,
     }
 }
 
-priv fn hyprctl(p: Paster, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+/// Hyprland's answer to a command, given as the arguments of hyprctl. hyprctl runs only when the
+/// socket did not take the command, so nothing is pasted twice.
+priv fn ask(p: Paster, args: Vec<str>) -> str needs { std.sys.Process, Hyprland } fails { std.sys.IoError } {
+    let request = if args[0] == "-j" { "j/${args[1]}" } else { "/${std.text.join(args, " ")}" }
+    if Hyprland.ask(request)? is .Some(answer) { return answer.clone() }
     let command = std.sys.command(p.program)
-    for a in args { std.sys.arg(mut command, a) }
+    command.args = args.clone()
     std.sys.timeout(mut command, HYPRCTL_TIMEOUT_NS)
-    std.sys.Process.run_status(command)?
+    std.sys.Process.run_status(command)?.stdout
 }
 
-/// The class in hyprctl's answer, empty without a window; `.None` when the answer is not JSON.
+/// The class in Hyprland's answer, empty without a window; `.None` when the answer is not JSON.
 priv fn window_class(answer: str) -> Option<str> {
     let .Some(window) = (try std.json.Value.parse(answer)).ok() else { return .None }
     let .Some(class) = window.get_view("class") else { return .Some("") }

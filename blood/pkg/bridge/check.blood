@@ -42,7 +42,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
         let options = lad.session.Options.from_env(lad.core.DictationConfig {})?
         provide {
-            std.tasks.PoolTasks, std.sys.Threads.Live, Engine.Scripted, Computer.Scripted, lad.session.Microphone.Absent
+            std.tasks.PoolTasks, std.sys.Threads.Live, Engine.Scripted, Computer.Scripted, lad.session.Microphone.Absent, lad.output.Hyprland.Absent
             lad.session.Desktop.Live(std.sys.Env.snapshot(), .None, lad.session.StatusBar.from_env())
         } {
             lad.bridge.run(signals, "127.0.0.1", port_of(arguments[0])?, move options)?

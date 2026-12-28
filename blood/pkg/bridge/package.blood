@@ -8,6 +8,7 @@ Package {
         Dep { name: "lad.core" }
         Dep { name: "lad.doctor", caps: [.Process, .Stdio] }
         Dep { name: "lad.mic", caps: [.Stdio] }
+        Dep { name: "lad.output", caps: [.Process] }
         Dep { name: "lad.session", caps: [.Process, .Stdio] }
         Dep { name: "lad.willow" }
     ]

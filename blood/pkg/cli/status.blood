@@ -129,7 +129,10 @@ priv fn paste_new_transcript(folder: str, session: std.json.Value) needs {
     remember(file, completed)?
     let text = text_of(member(session, "last_transcript"), "transcript").trim()
     if previous.is_empty() || text.is_empty() || !member(session, "paste_dispatched_at").is_null() { return }
-    if paster()? is .Some(p) { let _ = p.paste() }
+    if paster()? is .Some(p) {
+        // Rare, and after the fact: hyprctl is fast enough here.
+        let _ = provide { lad.output.Hyprland.Absent } { p.paste() }
+    }
 }
 
 /// The bridge's paster. Its switch only says whether the bridge pastes.

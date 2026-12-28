@@ -97,7 +97,7 @@ pub layer Desktop.Live(
     move environment: std.sys.EnvMap,
     move paster: Option<lad.output.Paster>,
     move status_bar: Option<StatusBar>,
-): Desktop needs { std.sys.Fs, std.sys.Process } {
+): Desktop needs { std.sys.Fs, std.sys.Process, lad.output.Hyprland } {
     fn copy(text: str) fails { lad.output.ClipboardError } {
         // Tasks cannot share `std.sys.Env`, so the layer has a copy of it.
         provide { std.sys.Env.Fixed(environment.clone()) } { lad.output.copy_to_clipboard(text)? }

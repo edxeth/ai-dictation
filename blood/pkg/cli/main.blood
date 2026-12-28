@@ -184,7 +184,7 @@ priv fn bridge(args: BridgeArgs, signals: std.sys.SignalWatcher) -> u8 needs {
     let python = python_path(config.backend)?
     let missing = missing_python(config.backend, python)
     let ended = provide {
-        std.sys.Threads.Live
+        std.sys.Threads.Live, lad.output.Hyprland.Live(lad.output.hyprland_socket())
         lad.engines.Selected(engine_options(config, python)), Engine.WithPython(config.backend, move missing)
         lad.session.Desktop.Live(std.sys.Env.snapshot(), move paster, lad.session.StatusBar.from_env())
         lad.bridge.Computer.Live(config.backend, helper_command(python), std.sys.Env.snapshot())

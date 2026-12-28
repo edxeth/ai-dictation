@@ -82,7 +82,8 @@ pub fn Install.load(install: Install, report: (str, u64, u64) -> ()) -> Engine
         threads: install.threads
         temp_dir: install.temp_dir.clone()
         run_limit: RUN_LIMIT
-        runs: std.sync.Mutex.new(Runs { closed: false, pids: [] })
+        kept: std.sync.Mutex.new(Option<std.sys.IoChild>.None)
+        running: std.sync.Mutex.new(Running {})
     }
 }
 

@@ -1,4 +1,4 @@
-// tstt, whose program runs once per utterance and must be stopped when the app ends.
+// tstt, whose program waits for recordings and must be stopped when the app ends.
 namespace lad.engines
 
 /// The release for `environment`, or why there is none.
@@ -39,10 +39,10 @@ priv fn current_program(program: std.sync.Mutex<Option<std.sync.Shared<lad.tstt.
     }
 }
 
-priv fn release_program(move engine: std.sync.Shared<lad.tstt.Engine>) {
+priv fn release_program(move engine: std.sync.Shared<lad.tstt.Engine>) needs { std.sys.Process } {
     std.sync.Shared.release_with(move engine) { move e => e.close() }
 }
 
-priv fn drop_program(move program: std.sync.Mutex<Option<std.sync.Shared<lad.tstt.Engine>>>) {
+priv fn drop_program(move program: std.sync.Mutex<Option<std.sync.Shared<lad.tstt.Engine>>>) needs { std.sys.Process } {
     if move std.sync.Mutex.into_inner(move program) is .Some(engine) { release_program(move engine) }
 }

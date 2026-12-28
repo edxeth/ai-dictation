@@ -3,16 +3,21 @@ namespace lad.tstt
 const TRANSCRIPT: str = "Run the focused tests."
 const LICENSE: str = "MODELS-LICENSE.txt"
 
-/// Stands in for the tstt v0.2.0 program: `-m model -t n file.wav`, the transcript on stdout,
-/// diagnostics on stderr, status 1 when the model cannot be read. Keeps what it was given.
+/// Stands in for the tstt v0.2.0 program (its cli/main.c): `-m model -t n -l list`. For each line
+/// `id<TAB>file.wav` of the list it prints `id<TAB>transcript`, or why it has none on stderr. At the end of the
+/// list it prints statistics on stderr. Status 1 when the model cannot be read. Keeps what it was given.
+/// It cannot transcribe a file of 46 bytes, which is one sample.
 priv fn fake_program(dir: str) -> str {
     """
     #!/bin/sh
     echo "$$@" >> $dir/calls
-    cp "$$5" $dir/heard.wav
     [ -f "$$2" ] || { echo "$$2: No such file or directory" >&2; exit 1; }
+    while IFS='	' read -r id wav; do
+        cp "$$wav" $dir/heard.wav || { echo "cannot read $$wav" >&2; continue; }
+        [ $$(wc -c < "$$wav") != 46 ] || { echo "$$wav: transcription failed (invalid samples or out of memory)" >&2; continue; }
+        printf '%s\t%s\n' "$$id" '$TRANSCRIPT'
+    done < "$$6"
     echo '[tstt] load 0.7 ms' >&2
-    echo '$TRANSCRIPT'
     """
 }
 
@@ -133,9 +138,9 @@ test "the thread count is capped at the processor count" {
     assert thread_count(4) == 4
 }
 
-// Requirement: one run per utterance with `-m <model> -t 8 <wav>`, on 16 kHz mono PCM16, and the
-// audio is removed afterwards.
-test "each utterance runs the program on a 16 kHz mono WAV" {
+// Requirement: one program with `-m <model> -t 8` takes one recording after the other, as 16 kHz mono
+// PCM16, and the audio is removed afterwards. Starting it for each one cost about 20 ms.
+test "one program transcribes every recording, from a 16 kHz mono WAV" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("lad-tstt")?
         defer std.test.TempDir.close_quiet(move tmp)
@@ -148,12 +153,69 @@ test "each utterance runs the program on a 16 kHz mono WAV" {
         assert std.enc.hex_str(std.sys.Fs.read("${tmp.path()}/heard.wav")?) == "524946462c00000057415645666d74201000000001000100803e0000007d00000200100064617461080000000100feffff7f0080"
         assert heard(engine, samples, 48000) == TRANSCRIPT
 
-        let calls = std.sys.Fs.read_text("${tmp.path()}/calls")?.lines()
-        assert calls.len() == 2
-        for call in calls {
-            assert call.starts_with("-m ${install.dir}/$MODEL -t 8 ${tmp.path()}/temp/")
-        }
+        assert std.sys.Fs.read_text("${tmp.path()}/calls")? == "-m ${install.dir}/$MODEL -t 8 -l /dev/stdin\n"
         assert names_in("${tmp.path()}/temp")? == ""
+    }
+}
+
+// Requirement: a program that ended while it waited, for example killed for its memory, does not
+// cost the user a recording.
+test "a program that ended between two recordings is replaced" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lad-tstt")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let engine = engine_with(tmp.path(), fake_program(tmp.path()), RUN_LIMIT)?
+        defer engine.close()
+        assert heard(engine, [1, 2], 16000) == TRANSCRIPT
+        let pid = engine.running.with { mut running => running.pid ?? 0 }
+        std.sys.Process.kill(pid, std.sys.SIGKILL)?
+        while !std.sys.Fs.read_text("/proc/$pid/stat")?.contains(") Z ") {}
+        assert heard(engine, [1, 2], 16000) == TRANSCRIPT
+    }
+}
+
+// Contract (cli/main.c): the program reports a recording that it cannot transcribe on stderr only,
+// and goes on. The call must not wait for an answer until its limit.
+test "a recording that the program refuses fails at once with its reason" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lad-tstt")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let engine = engine_with(tmp.path(), fake_program(tmp.path()), RUN_LIMIT)?
+        defer engine.close()
+        let refused = heard(engine, [1], 16000)
+        assert refused.starts_with("failed: tstt failed: ${tmp.path()}/temp/")
+        assert refused.ends_with(".wav: transcription failed (invalid samples or out of memory)")
+        assert heard(engine, [1, 2], 16000) == TRANSCRIPT
+    }
+}
+
+// Requirement: the program holds the memory of its longest recording, so it does not outlive one of
+// more than 60 s.
+test "the program is replaced after a recording of more than a minute" {
+    provide { std.sys.Host } {
+        for (seconds, programs) in [(59u64, 1u64), (61, 2)] {
+            let tmp = std.test.TempDir.with_prefix("lad-tstt")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let engine = engine_with(tmp.path(), fake_program(tmp.path()), RUN_LIMIT)?
+            defer engine.close()
+            assert heard(engine, Vec.filled<i16>(seconds * 16000, 0), 16000) == TRANSCRIPT
+            assert heard(engine, [1, 2], 16000) == TRANSCRIPT
+            assert std.sys.Fs.read_text("${tmp.path()}/calls")?.lines().len() == programs
+        }
+    }
+}
+
+// Requirement: nothing of the engine outlives it, also a program that waits.
+test "closing the engine ends the waiting program" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lad-tstt")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let engine = engine_with(tmp.path(), fake_program(tmp.path()), RUN_LIMIT)?
+        let answer = heard(engine, [1, 2], 16000)
+        let pid = engine.running.with { mut running => running.pid ?? 0 }
+        engine.close()
+        assert answer == TRANSCRIPT
+        assert pid != 0 && (try std.sys.Process.kill(pid, 0)).is_err()
     }
 }
 
@@ -215,7 +277,7 @@ test "a long recording gives the program more time" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("lad-tstt")?
         defer std.test.TempDir.close_quiet(move tmp)
-        let engine = engine_with(tmp.path(), "#!/bin/sh\nsleep 1\necho the whole text\n", SECOND / 10)?
+        let engine = engine_with(tmp.path(), "#!/bin/sh\nread -r line\nsleep 1\necho 'text	the whole text'\nread -r line\n", SECOND / 10)?
         defer engine.close()
         assert heard(engine, Vec.filled<i16>(160000, 0), 16000) == "the whole text"
     }
