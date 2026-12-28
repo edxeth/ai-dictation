@@ -1,0 +1,34 @@
+// Where a login may go: over TLS to any host, else only to this machine.
+namespace lad.willow
+
+/// The port in "HOST" or "HOST:PORT" when HOST is a loopback name or address of this machine:
+/// "localhost", 127.0.0.0/8 or "[::1]". `default_port` is for a text without one. Nothing is looked up, so
+/// another name that leads to this machine gives `.None`.
+pub fn loopback_port(authority: str, default_port: u16) -> Option<u16> {
+    let end = if authority.starts_with("[::1]") { 5 } else { authority.find(":") ?? authority.len() }
+    let host = authority[0..end]
+    let is_loopback = host == "[::1]" || std.text.eq_ignore_ascii_case(host, "localhost") || is_loopback_v4(host)
+    if !is_loopback { return .None }
+    if end == authority.len() { return .Some(default_port) }
+    if authority.byte(end) != ':' { return .None }
+    let port = std.num.parse_u64(authority[end + 1..]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if port > 65535 { return .None }
+    .Some(port.to_u16())
+}
+
+priv fn is_loopback_v4(host: str) -> bool {
+    let ip = std.sys.Ipv4Addr.parse(host) catch { std.Malformed { .. } => return false }
+    ip.octets()[0] == 127
+}
+
+/// Whether a login may be sent to `url`: it starts with `tls`, such as "wss://", or with `plain`, such as
+/// "ws://", and a loopback host.
+priv fn may_get_login(url: str, tls: str, plain: str) -> bool {
+    let known = std.text.lower(url)
+    if known.starts_with(tls) { return true }
+    if !known.starts_with(plain) { return false }
+    let rest = known[plain.len()..]
+    let end = rest.len()
+    for mark in ["/", "?", "#"] { end = std.num.min(end, rest.find(mark) ?? end) }
+    loopback_port(rest[0..end], 80).is_some()
+}

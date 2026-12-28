@@ -4,6 +4,7 @@ namespace lad.willow
 /// Linux client. Willow picks the model (Frontier Mini or Pro) by the account's plan.
 pub struct Engine {
     pub login: LoginSource
+    /// It gets the access token, so a session refuses a `ws://` address of another machine.
     pub endpoint: str = "wss://middleware.willowvoice.com/transcribe"
     pub auth: AuthService = AuthService {}
     pub connect_timeout_ns: u64 = 10_000_000_000
@@ -22,8 +23,8 @@ pub enum LoginSource {
     File(str)
 }
 
-/// The engine for the login in the environment or in `login_path()`; fails when there is none.
-/// It makes no connection.
+/// The engine for the login in the environment or in `login_path()`; fails when there is none, and
+/// when the login may not go to `$WILLOW_TRANSCRIBE_URL`. It makes no connection.
 pub fn Engine.open() -> Engine needs { std.sys.Env, std.sys.Fs, Native } fails { Error } {
     let login = match token_from_env() {
         .Some(token) => LoginSource.Token(token.clone())
@@ -31,7 +32,13 @@ pub fn Engine.open() -> Engine needs { std.sys.Env, std.sys.Fs, Native } fails {
     }
     let engine = Engine { login, auth: AuthService.from_env() }
     if std.sys.Env.var_non_empty("WILLOW_TRANSCRIBE_URL") is .Some(url) { engine.endpoint = url.clone() }
+    engine.check_endpoint()?
     engine
+}
+
+fn Engine.check_endpoint(e: Engine) fails { Error } {
+    if may_get_login(e.endpoint, "wss://", "ws://") { return }
+    fail .Failed("Willow's address has to start with wss://, or with ws:// and this machine, such as ws://127.0.0.1:9100/, because it gets your login. WILLOW_TRANSCRIBE_URL is '${e.endpoint}'")
 }
 
 /// The sign-in service, with the certificate authorities in `$SSL_CERT_FILE` when it is set.

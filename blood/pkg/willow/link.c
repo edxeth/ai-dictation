@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -171,6 +172,12 @@ void lad_willow_link_free(struct link *l) {
     free(l);
 }
 
+// An unencrypted address is one of this machine (address.blood). The proxy of the environment, which can
+// be elsewhere, would get the login in the clear.
+static void keep_off_proxy(CURL *easy, const char *url, const char *tls) {
+    if (strncasecmp(url, tls, strlen(tls)) != 0) lib.curl_easy_setopt(easy, CURLOPT_PROXY, "");
+}
+
 // `authorization` is a whole header line. libcurl follows no redirect here, so it goes to the host
 // in `url` only.
 int32_t lad_willow_link_connect(struct link *l, const char *url, const char *authorization,
@@ -194,6 +201,7 @@ int32_t lad_willow_link_connect(struct link *l, const char *url, const char *aut
 #endif
     lib.curl_easy_setopt(l->easy, CURLOPT_PROTOCOLS_STR, "ws,wss");
     lib.curl_easy_setopt(l->easy, CURLOPT_URL, url);
+    keep_off_proxy(l->easy, url, "wss://");
     lib.curl_easy_setopt(l->easy, CURLOPT_HTTPHEADER, l->headers);
     lib.curl_easy_setopt(l->easy, CURLOPT_CONNECT_ONLY, 2L);  // Stop after the WebSocket upgrade.
     if (ca_file[0] != 0) lib.curl_easy_setopt(l->easy, CURLOPT_CAINFO, ca_file);
@@ -356,6 +364,7 @@ int32_t lad_willow_post_json(const char *url, const char *api_key, const char *c
         lib.curl_easy_setopt(easy, CURLOPT_QUICK_EXIT, 1L);  // As in lad_willow_link_connect.
         lib.curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https");
         lib.curl_easy_setopt(easy, CURLOPT_URL, url);
+        keep_off_proxy(easy, url, "https://");
         lib.curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
         lib.curl_easy_setopt(easy, CURLOPT_POSTFIELDS, body);
         lib.curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len);

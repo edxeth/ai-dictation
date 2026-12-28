@@ -73,14 +73,19 @@ priv fn copy_login(login: Login, path: str) needs { std.sys.Fs, Native } fails {
 }
 
 /// Fails unless a session could start: with `.Failed` when there is no usable libcurl, else when there
-/// is no login, or one that ended and cannot be refreshed. Loads libcurl.
+/// is no login, one that ended and cannot be refreshed, or one that may not go to Willow's address.
+/// Loads libcurl.
 pub fn check_login() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Native } fails { Error } {
     let problem: Vec<u8> = Vec.filled(256, 0)
     let len = Native.libcurl_problem(mut problem)
     // First, because a sign-in needs it too. The only `.Failed` here.
     if len > 0 { fail .Failed(std.text.from_utf8_lossy(problem.view_of()[0..len])) }
-    if token_from_env() is .Some(_) { return }
-    let login = read_login(find_login()?)?
+    let engine = Engine.open() catch {
+        Error.Failed(text) => fail .LoginFailed(text.clone())
+        e => fail e
+    }
+    let .File(path) = engine.login else { return }
+    let login = read_login(path)?
     if needs_refresh(login) && login.refresh_token.is_none() { fail expired() }
 }
 
@@ -374,6 +379,9 @@ priv struct CodeRequest {
 }
 
 priv fn post(auth: AuthService, grant: str, request: str) -> Answer needs { Native } {
+    if !may_get_login(auth.url, "https://", "http://") {
+        return Answer { status: 0, body: "the sign-in address has to start with https://, or with http:// and this machine, not '${auth.url}'" }
+    }
     let answer: Vec<u8> = Vec.filled(MAX_ANSWER_BYTES, 0)
     let len: u64 = 0
     let status = try {

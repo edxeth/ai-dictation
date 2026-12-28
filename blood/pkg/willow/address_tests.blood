@@ -1,0 +1,84 @@
+// Decision of the user (2026-12-28), stricter than Python: a login leaves this machine only over TLS.
+namespace lad.willow
+
+priv fn env_with(url: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("WILLOW_ACCESS_TOKEN", "test-token"), ("WILLOW_TRANSCRIBE_URL", url.clone())])?
+}
+
+/// Why Willow does not open with this address.
+priv fn refusal_of(url: str) -> Option<Error> needs { std.sys.Fs, Native } fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(env_with(url)?) } { (try Engine.open()).err() }
+}
+
+test "Willow's address is a wss:// one, or a ws:// one of this machine" {
+    provide { std.sys.Host, Native } {
+        for url in [
+            "wss://willow.example/transcribe", "WSS://192.0.2.1:8443/", "ws://127.0.0.1:9100/transcribe", "ws://127.8.8.8",
+            "WS://LocalHost:9100?a=b", "ws://[::1]:9100/", "ws://localhost#a",
+        ] {
+            assert refusal_of(url)?.is_none()
+        }
+        for url in [
+            "ws://willow.example/transcribe", "ws://192.168.1.5:9100/", "ws://0.0.0.0:9100/", "ws://[::]:9100/",
+            "ws://[::1].willow.example/", "ws://localhost.willow.example/", "ws://127.0.0.1.willow.example/",
+            "ws://127.0.0.1@willow.example/", "ws://localhost:80@willow.example/", "ws://willow.example#@127.0.0.1/",
+            "ws://willow.example\\@127.0.0.1/", "ws://0127.0.0.1/", "ws:/willow.example/", "ws://", " wss://willow.example/",
+            "http://127.0.0.1/", "willow.example",
+        ] {
+            assert refusal_of(url)? is .Some(.Failed(why)) && why.contains("WILLOW_TRANSCRIBE_URL")
+        }
+        // The doctor calls Willow ready when this does not fail.
+        provide { std.sys.Env.Fixed(env_with("ws://willow.example/")?) } {
+            assert (try check_login()) is .Err(.LoginFailed(why)) && why.contains("WILLOW_TRANSCRIBE_URL")
+        }
+    }
+}
+
+/// Whether a client has connected to the listener.
+priv fn has_client(listener: std.os.Fd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(0))?
+    !ready.is_empty()
+}
+
+// 0.0.0.0 is no loopback address, but a connection to it would reach the listener.
+test "no login goes to an unencrypted address elsewhere, and nothing connects to it" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let listener = listen_locally()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let elsewhere = AuthService { url: "http://0.0.0.0:$port/auth/v1" }
+        let here = service_at(listener)?
+        scope {
+            // The second refresh is the only request that may arrive.
+            let answering = fork { serve_http(listener, [("500 Error", "{}")]) }
+            let refreshed = try refresh(login_of("old", "elsewhere", 1.0), elsewhere)
+            let _ = try refresh(login_of("old", "here", 1.0), here)
+            let requests = std.tasks.Task.join_ok(move answering)
+            assert refreshed is .Err(.LoginFailed(why)) && why.contains("https://")
+            assert requests.len() == 1 && requests[0].1.contains("here")
+        }
+
+        let engine = Engine { connect_timeout_ns: 300_000_000, ..test_engine("ws://0.0.0.0:$port/transcribe") }
+        assert (try engine.transcribe([1], 16_000)) is .Err(.Failed(why)) && why.contains("wss://")
+        assert !has_client(listener)?
+    }
+}
+
+// A proxy would get a login that is meant for this machine in the clear. Over TLS it sees nothing.
+@target(os: "linux")
+test "an unencrypted connection to this machine passes by the proxy of the environment" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lad-willow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = dir.join("proxy")?
+        let build = std.sys.command("clang")
+        build.args = ["-std=c23", "pkg/willow/proxy_test.c", "-o", program.clone()]
+        let _ = std.sys.Process.run(build)?
+        assert std.sys.Process.run(std.sys.command(program))?.stdout
+            == "ws://127.0.0.1:1/ direct\nwss://127.0.0.1:1/ proxy\nhttp://127.0.0.1:1/ direct\nhttps://127.0.0.1:1/ proxy\n"
+    }
+}

@@ -110,7 +110,8 @@ linear struct Line {
     priv bytes: std.bytes.Bytes
 }
 
-/// HTTP/1.0 keeps the answer plain: no chunks, and its end is the end of the connection.
+/// HTTP/1.0 keeps the answer plain: no chunks, and its end is the end of the connection. It also needs no
+/// `Host`, which the bridge would refuse when `host` is not a loopback name.
 fn Line.open(host: str, port: u16, method: str, path: str, timeout_ns: u64) -> Line needs {
     std.sys.Dns, std.sys.Net, std.sys.Poll
 } fails { std.sys.IoError } {
@@ -121,7 +122,7 @@ fn Line.open(host: str, port: u16, method: str, path: str, timeout_ns: u64) -> L
     errdefer std.sys.Poll.close(mut poller) ?? ()
     std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     let body = if method == "POST" { "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}" } else { "\r\n" }
-    std.sys.Net.send(fd, "$method $path HTTP/1.0\r\nHost: $host:$port\r\n$body")?
+    std.sys.Net.send(fd, "$method $path HTTP/1.0\r\n$body")?
     Line { fd, poller, bytes: std.bytes.Bytes.new() }
 }
 

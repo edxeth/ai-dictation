@@ -812,7 +812,7 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 
 ### What was tested
 
-- The 412 tests of the port run without a real microphone, model, clipboard or Willow account. The microphone and tray tests use a private PipeWire and a private D-Bus.
+- The 417 tests of the port run without a real microphone, model, clipboard or Willow account. The microphone and tray tests use a private PipeWire and a private D-Bus.
 - Python and Blood were compared on the same input: 115 command lines, 22 bridge requests, 21 scripted `dictation` runs, 60 recordings, 471,564 voice decisions, and 1,000 bar and 27 hotkey cases. What differed on purpose is listed below.
 - With real models, Whisper, Parakeet Ultra, Bark 3.0 Pro, Cohere 2, Cohere 2 Nano and tstt gave Python's text for the same audio, on the devices of the test machine.
 - Whole dictations through the bridge ran with tstt, Cohere 2 Nano and Whisper, with a private microphone and a fake clipboard. For tstt and Whisper one comma differed from Python's text. For tstt the reason is that each run records the clip at a slightly different moment.
@@ -842,6 +842,7 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 
 - The first model start after an installation or an NVIDIA driver update takes longer (16 to 18 s for the Cohere models on the NVIDIA GPU), because the warm-up also compiles the shaders. Otherwise the first dictation would wait for them.
 - If Whisper's live stream breaks, recording goes on, and the whole recording is transcribed at the stop.
+- The bridge refuses web pages, which the Python bridge serves. It answers with status 403 to every request with an `Origin` header, and to every request whose `Host` is not `localhost`, `127.*.*.*` or `[::1]` with the port of the bridge. A request without `Host` is served. So the Electrobun window does not work with this bridge. If `--host` gives it an address that is not a loopback one, only the commands of this program can use it there, not the window, the scripts and curl.
 - When `/devices` or `/doctor` fails, the bridge answers with status 500 instead of closing the connection. JSON answers are compact and keep non-ASCII letters.
 - Model downloads always show their progress and send no Hugging Face token.
 - With a Cohere backend or Parakeet Ultra, the programs that the app starts inherit `TRANSCRIBE_BACKENDS` and `VK_DRIVER_FILES`, which choose the GPUs of transcribe.cpp. Python hides them. The Python helper does not get them.
@@ -850,6 +851,7 @@ Measured on 2026-12-27 on one Ryzen 7 5800H / RTX 3060 laptop **while it was bus
 **Willow**
 
 - Each session reads the login file again, so a new sign-in counts without a restart of the bridge.
+- `WILLOW_TRANSCRIBE_URL` has to start with `wss://`, or with `ws://` and `localhost`, `127.*.*.*` or `[::1]`. Python also sends the login unencrypted to other machines. A `ws://` connection ignores the proxy variables.
 - The connection uses no message compression, sends no `User-Agent`, and does not ping the server. It notices a dead connection when sending stalls for 10 seconds or the result does not come.
 
 **Window**

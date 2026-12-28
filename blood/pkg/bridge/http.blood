@@ -10,6 +10,9 @@ priv struct Request {
     query: str
     /// Bytes of the body that have not arrived yet.
     missing: u64
+    /// The values of its `Host` headers.
+    hosts: Vec<str>
+    has_origin: bool
 }
 
 /// The answer to a request that is not one.
@@ -51,10 +54,16 @@ priv fn parse_request(bytes: [u8], end: u64) -> Request fails { Refusal } {
     let from: u64 = 0
     while from + 1 < question && target.byte(from + 1) == '/' { from += 1 }
     let body: u64 = 0
+    let hosts: Vec<str> = []
+    let has_origin = false
     for line in lines[1..] {
         let colon = line.find(":") ?? continue
-        if std.text.lower(line[0..colon]) == "content-length" {
-            body = std.num.parse_u64(line[colon + 1..].trim()) catch { _ => fail Refusal { status: 400 } }
+        let value = line[colon + 1..].trim()
+        match std.text.lower(line[0..colon]) {
+            "content-length" => body = std.num.parse_u64(value) catch { _ => fail Refusal { status: 400 } }
+            "host" => hosts.push(value)
+            "origin" => has_origin = true
+            _ => {}
         }
     }
     Request {
@@ -62,7 +71,22 @@ priv fn parse_request(bytes: [u8], end: u64) -> Request fails { Refusal } {
         path: target[from..question].clone()
         query: target[std.num.min(question + 1, target.len())..].clone()
         missing: body.saturating_sub(bytes.len() - end)
+        hosts
+        has_origin
     }
+}
+
+/// Why a bridge on `port` does not serve this request: it can come from a web page in the user's browser.
+/// A browser names the page in `Origin`. A page whose own host name was made to lead to this machine
+/// (DNS rebinding) has that name in `Host`. Without a `Host`, no browser sent it.
+priv fn objection_to(r: Request, port: u16) -> Option<str> {
+    if r.has_origin { return .Some("The bridge does not serve web pages: the request has an Origin header.") }
+    for host in r.hosts {
+        if lad.willow.loopback_port(host, 80) != .Some(port) {
+            return .Some("The bridge serves only its loopback address, such as 127.0.0.1:$port: the request is for host '$host'.")
+        }
+    }
+    .None
 }
 
 /// Whether the query switches `name` on. As in Python, only its first value that is not empty counts.
@@ -79,6 +103,7 @@ priv fn reason(status: u64) -> str {
     match status {
         200 => "OK"
         400 => "Bad Request"
+        403 => "Forbidden"
         404 => "Not Found"
         409 => "Conflict"
         431 => "Request Header Fields Too Large"

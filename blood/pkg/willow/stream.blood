@@ -81,6 +81,7 @@ priv struct Progress {
 
 /// Makes a session. It connects when `Stream.run` runs; audio can be sent before that.
 pub fn Engine.stream(e: Engine) -> Stream needs { Native } fails { Error } {
+    e.check_endpoint()?
     let .Some(link) = Native.link_new() else { fail .ConnectionFailed("the system has no free file descriptors") }
     Stream {
         engine: e.clone()

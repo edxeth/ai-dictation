@@ -32,8 +32,9 @@ priv fn answer(fd: std.os.Fd, c: lad.session.Controller) needs {
         _ => ?
     }
     let .Some(request) = received else { return }
-    if request.method == "GET" && request.path == "/events" { return stream_events(fd, c)? }
-    let answer = route(request, c)
+    let objection = objection_to(request, std.sys.Net.local_port(fd)?)
+    if objection.is_none() && request.method == "GET" && request.path == "/events" { return stream_events(fd, c)? }
+    let answer = if objection.is_some() { failure(403, "forbidden", objection) } else { route(request, c) }
     send_json(fd, answer.status, answer.body)?
     discard_body(fd, request.missing)?
 }
