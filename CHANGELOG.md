@@ -13,6 +13,10 @@ Added a port of the app to Blood, a compiled language, in `blood/`. It has all n
 
 Nothing changes for the installed app: the Python app stays the released one, and the integration scripts still call it. The port differs from the Python app on purpose in a few places: it ends a recording sooner after a stop press, its bridge refuses requests from web pages, and Willow refuses an unencrypted address on another machine. The port has not been tried on macOS. See [Blood port](blood/README.md) for how to build it, what was tested and every difference.
 
+### Removed
+
+- Removed `requirements.txt`, which listed an old `transcribe-cpp` version and missed two required packages. Install with `uv pip install -e .` instead, as the [README](README.md#install) describes.
+
 ## [1.6.0] - 2026-12-24
 
 ### New Features
