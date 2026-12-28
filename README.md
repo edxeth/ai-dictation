@@ -10,7 +10,7 @@ AI voice dictation with local and cloud transcription for Linux, plus a desktop 
 - a native Electrobun control GUI
 - Hyprland hotkeys and a push-updated Waybar module
 
-A port to a compiled language is in progress on a branch; see [Blood port](#blood-port).
+This repository also holds a port of the app to the Blood language; see [Blood port](#blood-port).
 
 The factory default is Whisper. After you select a backend, the choice is
 persisted in `~/.local/state/local-ai-dictation/backend.json`. That persisted
@@ -745,7 +745,7 @@ curl -fsS http://127.0.0.1:8765/health | python -m json.tool
 
 ## Blood port
 
-`blood/` holds a port of this app to [Blood](https://github.com/anomalyco/blood), a compiled language. It is on the branch `blood-migration`, is **not released**, and nothing installs it. The Python app stays the released app, and the scripts in `integrations/` still call it.
+`blood/` holds a port of this app to [Blood](https://github.com/anomalyco/blood), a compiled language. It is **not released**, and nothing installs it. The Python app stays the released app, and the scripts in `integrations/` still call it.
 
 The port builds two programs: `local-ai-dictation`, with the commands of the Python app, and `local-ai-dictation-window`, the desktop window. All nine backends are there. It uses the same config file, saved backend, Willow login, model caches, recordings folder and bridge API as the Python app. It targets Linux and macOS; Windows and WSL are not ported. [blood/ARCHITECTURE.md](blood/ARCHITECTURE.md) describes the design.
 
