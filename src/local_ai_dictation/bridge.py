@@ -923,8 +923,13 @@ class DictationBridgeController:
                                         self._append_diagnostic(
                                             f"Willow result: {line}"
                                         )
-                                self._require_text(transcript_text)
                                 metadata = {"backend": config.backend}
+                                if getattr(
+                                    streaming_session, "filtered_closing", False
+                                ):
+                                    metadata["silence_filtered"] = True
+                                else:
+                                    self._require_text(transcript_text)
                                 warning = getattr(streaming_session, "warning", None)
                                 if warning is not None:
                                     metadata["warning"] = warning
@@ -1008,7 +1013,9 @@ class DictationBridgeController:
             if metadata.get("truncated"):
                 metadata["warning"] = "The text was cut off, so the end may be missing."
             if metadata.get("silence_filtered"):
-                outcome, group = "silence_filtered", None
+                # Keep the original if Willow returned a closing on noise.
+                outcome = "silence_filtered"
+                group = BLANK if recording.attempts else None
             elif "warning" in metadata:
                 outcome = "incomplete_text"
             else:

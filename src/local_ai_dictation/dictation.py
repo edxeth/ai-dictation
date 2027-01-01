@@ -857,7 +857,7 @@ def _load_model(
                 # torch holds none of its memory.
                 use_cuda = model._device == "cuda"
             elif config.backend == "willow":
-                model = runtime_module.WillowEngine.from_config(config)
+                model = runtime_module.load_engine(config)
                 use_cuda = False
             else:
                 raise ValueError(f"Unsupported backend: {config.backend}")

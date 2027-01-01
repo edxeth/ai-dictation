@@ -55,6 +55,22 @@ priv struct RawRunParams {
     transcript_style: i32 = 0
 }
 
+@repr(C)
+@derive(Copy)
+priv struct RawVadSessionParams {
+    struct_size: u64 = 0
+    n_threads: i32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct RawVadResult {
+    struct_size: u64 = 0
+    n_probs: i32 = 0
+    first_frame: i64 = 0
+    n_segments: i32 = 0
+}
+
 priv const STATUS_OK: i32 = 0
 priv const STATUS_FILE_NOT_FOUND: i32 = 3
 priv const STATUS_OUT_OF_MEMORY: i32 = 7
@@ -81,10 +97,20 @@ pub shareable extern service TranscribeSys {
     priv fn run_params_init(mut params: RawRunParams) = "transcribe_run_params_init"
     priv fn run(session: u64, @ptr pcm: [f32], n_samples: i32, params: RawRunParams) -> i32 = "transcribe_run"
     priv fn full_text(session: u64) -> u64 = "transcribe_full_text"
+    priv fn vad_session_params_init(mut params: RawVadSessionParams) = "transcribe_vad_session_params_init"
+    priv fn vad_session_init(model: u64, params: RawVadSessionParams, mut session: u64) -> i32 = "transcribe_vad_session_init"
+    priv fn vad_session_free(session: u64) = "transcribe_vad_session_free"
+    priv fn vad_stream_feed(session: u64, @ptr pcm: [f32], n_samples: i32) -> i32 = "transcribe_vad_stream_feed"
+    priv fn vad_stream_flush(session: u64) -> i32 = "transcribe_vad_stream_flush"
+    priv fn vad_stream_reset(session: u64) = "transcribe_vad_stream_reset"
+    priv fn vad_result_init(mut result: RawVadResult) = "transcribe_vad_result_init"
+    priv fn vad_get_result(session: u64, mut result: RawVadResult) -> i32 = "transcribe_vad_get_result"
+    priv fn vad_probs(session: u64) -> u64 = "transcribe_vad_probs"
     priv fn getenv(@ptr name: [u8]) -> u64 = "getenv"
     priv fn setenv(@ptr name: [u8], @ptr value: [u8], overwrite: i32) -> i32 = "setenv"
     priv fn strlen(text: u64) -> std.ffi.CSize = "strlen"
     priv fn memcpy(@ptr mut to: [u8], from_address: u64, len: std.ffi.CSize) -> u64 = "memcpy"
+    priv fn copy_floats(@ptr mut to: [f32], from_address: u64, len: std.ffi.CSize) -> u64 = "memcpy"
 }
 
 /// One compute device that transcribe.cpp registered.
@@ -114,6 +140,11 @@ pub shareable service Native {
     priv fn run(session: u64, pcm: [f32], clean_english: bool) -> Decode fails { Error }
     priv fn close_session(session: u64)
     priv fn close_model(model: u64)
+    priv fn open_vad(model: u64) -> u64 fails { Error }
+    priv fn reset_vad(session: u64)
+    priv fn feed_vad(session: u64, pcm: [f32], mut probabilities: Vec<f32>) fails { Error }
+    priv fn flush_vad(session: u64, mut probabilities: Vec<f32>) fails { Error }
+    priv fn close_vad(session: u64)
 }
 
 /// The statically linked library: `provide { lad.tcpp.Live }` at `main`.
@@ -179,6 +210,41 @@ pub layer Native.Live: Native needs { TranscribeSys } {
     fn close_model(model: u64) {
         TranscribeSys.model_free(model)
     }
+    fn open_vad(model: u64) -> u64 fails { Error } {
+        let params = RawVadSessionParams {}
+        TranscribeSys.vad_session_params_init(mut params)
+        // A frame takes far less time than waking a second thread for it would save.
+        params.n_threads = 1
+        let session: u64 = 0
+        check_status(TranscribeSys.vad_session_init(model, params, mut session), "opening voice detection")?
+        session
+    }
+    fn reset_vad(session: u64) {
+        TranscribeSys.vad_stream_reset(session)
+    }
+    fn feed_vad(session: u64, pcm: [f32], mut probabilities: Vec<f32>) fails { Error } {
+        check_status(TranscribeSys.vad_stream_feed(session, pcm, pcm.len().to_i32()), "transcribe_vad_stream_feed")?
+        add_probabilities(session, mut probabilities)?
+    }
+    fn flush_vad(session: u64, mut probabilities: Vec<f32>) fails { Error } {
+        check_status(TranscribeSys.vad_stream_flush(session), "transcribe_vad_stream_flush")?
+        add_probabilities(session, mut probabilities)?
+    }
+    fn close_vad(session: u64) {
+        TranscribeSys.vad_session_free(session)
+    }
+}
+
+/// Copies what the last call judged: the library's own copy lives until the next call only.
+priv fn add_probabilities(session: u64, mut probabilities: Vec<f32>) needs { TranscribeSys } fails { Error } {
+    let result = RawVadResult {}
+    TranscribeSys.vad_result_init(mut result)
+    check_status(TranscribeSys.vad_get_result(session, mut result), "transcribe_vad_get_result")?
+    if result.n_probs <= 0 { return }
+    let count = result.n_probs.to_u64()
+    let judged = Vec.filled<f32>(count, 0.0)
+    let _ = TranscribeSys.copy_floats(mut judged, TranscribeSys.vad_probs(session), std.ffi.CSize.from_u64(count * 4))
+    probabilities.append_copy(judged)
 }
 
 /// `text` as a NUL-terminated `const char *`.

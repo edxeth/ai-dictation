@@ -1,0 +1,52 @@
+namespace lad.tcpp
+
+// Third-party weights are pinned.
+priv const SILERO_REPO: str = "handy-computer/silero-vad-v6.2-gguf"
+priv const SILERO_REVISION: str = "a9b2d61c20ae4ddf3644edb34969e8185a485448"
+priv const SILERO_FILE: str = "silero-vad-v6.2-F32.gguf"
+
+/// Samples of 16 kHz audio that Silero judges at once: 32 ms.
+pub const VAD_FRAME_SAMPLES: u64 = 512
+
+/// Silero on one CPU thread: [[load_vad]], [[Vad.feed]], [[Vad.flush]], [[Vad.close]]. It owns its
+/// model and session, so one thread uses it at a time.
+pub linear struct Vad {
+    priv model: u64
+    priv session: u64
+    /// The last input as the library takes it, kept to reuse its storage.
+    priv pcm: Vec<f32>
+}
+
+/// Loads Silero on the CPU. It fails unless [[choose_cpu]] or [[choose_devices]] ran before.
+/// `resolve` turns a repository, its revision and a file name into a local path and may download it.
+pub fn load_vad<E>(resolve: (str, str, str) -> str fails E) -> Vad needs { Native } fails { Error, E } {
+    require_choice()?
+    for device in Native.devices()? {
+        if device.kind != "cpu" { continue }
+        let model = Native.open_model(resolve(SILERO_REPO, SILERO_REVISION, SILERO_FILE)?, device)?
+        errdefer Native.close_model(model)
+        return Vad { model, session: Native.open_vad(model)?, pcm: [] }
+    }
+    fail Error { kind: .Runtime, message: "transcribe.cpp reported no CPU device" }
+}
+
+/// Begins a new recording, also after a failure.
+pub fn Vad.reset(mut vad: Vad) needs { Native } { Native.reset_vad(vad.session) }
+
+/// Takes the next 16 kHz audio and adds the speech probability of each frame that it completes to
+/// `probabilities`. A failure ends the recording.
+pub fn Vad.feed(mut vad: Vad, samples: [i16], mut probabilities: Vec<f32>) needs { Native } fails { Error } {
+    to_model_pcm(samples, MODEL_SAMPLE_RATE, mut vad.pcm)
+    Native.feed_vad(vad.session, vad.pcm, mut probabilities)?
+}
+
+/// Ends the recording. A last frame that is not full is judged as if silence followed.
+pub fn Vad.flush(mut vad: Vad, mut probabilities: Vec<f32>) needs { Native } fails { Error } {
+    Native.flush_vad(vad.session, mut probabilities)?
+}
+
+pub fn Vad.close(move vad: Vad) needs { Native } {
+    let Vad { model, session, .. } = move vad
+    Native.close_vad(session)
+    Native.close_model(model)
+}

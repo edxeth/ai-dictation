@@ -2,6 +2,18 @@
 
 All notable changes to AI Dictation are recorded here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed empty dictations clearing the clipboard in the interactive command.
+
+#### Fewer invented closings in Willow dictations
+
+Willow sometimes added “Thanks” or “Thank you” after you stopped speaking. Both apps now trim trailing silence before sending audio to Willow and keep the full recording. They ignore a standalone “Thanks” or “Thank you” only when the detector hears no speech.
+
+The first Willow start downloads the same 1.2 MB speech detector used by [Hex](https://github.com/anomalyco/hex/blob/2096f79feda2da8405099a78fd3530df4b3220df/src/transcription/models.rs#L210). See [Willow and quiet endings](docs/bridge.md#willow-and-quiet-endings).
+
 ## [1.8.0] - 2027-01-01
 
 ### Breaking Changes

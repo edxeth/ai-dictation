@@ -69,6 +69,17 @@ priv layer Recorded(move script: Script): Native, Recorder {
     fn close_model(model: u64) {
         Shared.with_mutex(state) { mut r => record(mut r, "close model $model", false) }
     }
+    fn open_vad(model: u64) -> u64 fails { Error } {
+        Shared.with_mutex(state) { mut r => record(mut r, "voice detection", false) }
+        refuse(script.refuse_session, script.devices, model)?
+        model
+    }
+    fn reset_vad(session: u64) {}
+    fn feed_vad(session: u64, pcm: [f32], mut probabilities: Vec<f32>) fails { Error } {}
+    fn flush_vad(session: u64, mut probabilities: Vec<f32>) fails { Error } {}
+    fn close_vad(session: u64) {
+        Shared.with_mutex(state) { mut r => record(mut r, "close voice detection $session", false) }
+    }
     fn calls() -> Vec<str> {
         Shared.with_mutex(state) { mut r => r.calls.clone() }
     }
@@ -198,6 +209,33 @@ test "a load without a choice of devices is refused before the library lists any
         let refused = try { load<std.tasks.NoError>(cohere_nano(), true) { file => file.clone() }?.close() }
         assert refused is .Err(e) && e.message.contains("did not choose its devices")
         assert Recorder.calls().is_empty()
+    }
+}
+
+// GPU rule (AGENTS.md): Willow's voice detection never needs a GPU, so none is listed or used, and the
+// pinned file is asked for only once the devices are chosen.
+test "voice detection runs on the CPU alone, and only after the choice of devices" {
+    let broken = Script { devices: [nvidia(), radeon(), cpu()], refuse_session: .Some(("AMD Ryzen 7 5800H", out_of_memory())) }
+    for (script, opens) in [(Script { devices: [nvidia(), radeon(), cpu()] }, true), (move broken, false)] {
+        provide { std.sys.MemFs, Recorded(script.clone()) } {
+            install_drivers([RADV_DRIVER_FILE, NVIDIA_DRIVER_FILE])?
+            let asked: Vec<str> = []
+            let early = try { load_vad<std.tasks.NoError>() { _, _, file => file.clone() }?.close() }
+            assert early.is_err() && Recorder.calls().is_empty()
+            choose_cpu()
+            let loaded = try {
+                load_vad<std.tasks.NoError>() { repo, revision, file =>
+                    asked.push("$repo $revision $file")
+                    "/hf/$file"
+                }?.close()
+            }
+            assert loaded.is_ok() == opens
+            assert asked == ["handy-computer/silero-vad-v6.2-gguf a9b2d61c20ae4ddf3644edb34969e8185a485448 silero-vad-v6.2-F32.gguf"]
+            let calls = Recorder.calls()
+            assert calls[..3] == ["devices [cpu unset]", "model /hf/silero-vad-v6.2-F32.gguf on AMD Ryzen 7 5800H [cpu unset]", "voice detection"]
+            // The model is freed also when its session cannot be opened.
+            assert calls[calls.len() - 1] == "close model 3"
+        }
     }
 }
 

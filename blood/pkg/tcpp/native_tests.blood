@@ -10,6 +10,8 @@ test "the structs have the sizes the linked library uses" {
         assert std.mem.size_of<RawLoadParams>() == TranscribeSys.abi_struct_size(0).to_u64()
         assert std.mem.size_of<RawSessionParams>() == TranscribeSys.abi_struct_size(1).to_u64()
         assert std.mem.size_of<RawRunParams>() == TranscribeSys.abi_struct_size(2).to_u64()
+        assert std.mem.size_of<RawVadSessionParams>() == TranscribeSys.abi_struct_size(25).to_u64()
+        assert std.mem.size_of<RawVadResult>() == TranscribeSys.abi_struct_size(27).to_u64()
         assert std.mem.size_of<RawDeviceInfo>() == TranscribeSys.abi_struct_size(13).to_u64()
     }
 }

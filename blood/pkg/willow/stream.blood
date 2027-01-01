@@ -148,6 +148,18 @@ pub fn Stream.send(s: Stream, samples: [i16]) needs { Native, std.sys.Clock } fa
     Native.link_wake(s.link)
 }
 
+/// Queues the last audio, which the caller held back. Unlike `send` it never waits for room, so a
+/// replay that is still being sent does not refuse it. `finish` tells when the session is over.
+pub fn Stream.send_last(s: Stream, samples: [i16]) needs { Native } {
+    s.progress.with { mut p =>
+        if p.finishing || p.outcome.is_some() { return }
+        for sample in samples { p.audio.push(sample) }
+        p.unsent += samples.len()
+        p.total += samples.len()
+    }
+    Native.link_wake(s.link)
+}
+
 /// Sends what is left, and returns the text of the whole recording. `until` is a `Clock.now()` time
 /// that ends the wait, and with it the session, early. The session ends by itself when nothing
 /// moves, so without `until` this takes as long as the audio needs.

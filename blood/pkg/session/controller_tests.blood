@@ -621,6 +621,27 @@ test "a silent recording is deleted without asking the engine" {
     }
 }
 
+// The engine heard silence in audio that passed the app's own check, so the user can still listen to it.
+test "a recording that the engine takes for silence is no failure, copies nothing and is kept as blank" {
+    provide { Machine } {
+        EngineControl.setup({ mut s =>
+            like_willow(mut s)
+            let metadata: Map<str, std.json.Value> = Map.new()
+            metadata.insert("silence_filtered", .Bool(true))
+            s.answers = [.Result(lad.core.TranscriptionResult { text: "", device: .Some("cloud"), metadata })]
+        })
+        with_controller(test_options(.Willow)) { c =>
+            let done = dictate_speech(c)
+            assert done.state == .Idle && done.last_error.is_none() && text_of(done) == .Some("")
+            assert metadata_of(done, "silence_filtered") == .Some("true") && metadata_of(done, "warning").is_none()
+            assert samples_of(kept(c, "blank")[0]) == MicControl.look().delivered && all_kept(c).len() == 1
+            let screen = DesktopControl.look()
+            assert screen.clipboard == "copied before" && screen.pastes == []
+            assert has_line(done, "outcome=silence_filtered attempts=1")
+        }?
+    }
+}
+
 test "a failed transcription keeps the recording, which can be read again, and the next press records" {
     provide { Machine } {
         EngineControl.setup({ mut s => s.answers = [.Fails(stream_error("out of memory", false))] })

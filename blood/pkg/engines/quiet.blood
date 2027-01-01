@@ -1,0 +1,204 @@
+// Trim sustained quiet after speech before sending audio to Willow. This can prevent an invented
+// "Thank you." The user's copy of the recording is never changed.
+namespace lad.engines
+
+/// Silero's probabilities: from SPEECH on a frame counts as speech, from SOUND on as a sound that may
+/// belong to a word.
+const SPEECH: f32 = 0.5
+const SOUND: f32 = 0.15
+/// Quiet of 160 ms or more at the end is cut, down to 80 ms.
+const QUIET_SAMPLES: u64 = 2560
+const KEPT_SAMPLES: u64 = 1280
+/// At most 2 s wait for the next word, so that the stream stays live.
+const HELD_SAMPLES: u64 = 32000
+
+/// Holds back the audio that may turn out to be the quiet at the end. What it gives, joined, is the
+/// start of what it took; only `pass_rest` leaves something out. The pieces in which the audio comes
+/// do not matter.
+priv struct QuietEnd {
+    held: Vec<i16> = []
+    total: u64 = 0
+    /// Frames that were judged.
+    frames: u64 = 0
+    /// The end of the last frame with a sound; 0 before the first.
+    sound_end: u64 = 0
+    has_speech: bool = false
+}
+
+priv fn note_frames(mut q: QuietEnd, probabilities: [f32]) {
+    for p in probabilities {
+        q.frames += 1
+        if p >= SOUND { q.sound_end = q.frames * lad.tcpp.VAD_FRAME_SAMPLES }
+        if p >= SPEECH { q.has_speech = true }
+    }
+}
+
+/// Takes the next audio with the probabilities of the frames that it completed, and gives the audio
+/// that Willow gets in any case.
+priv fn pass_on(mut q: QuietEnd, samples: [i16], probabilities: [f32]) -> Vec<i16> {
+    for sample in samples { q.held.push(sample) }
+    q.total += samples.len()
+    note_frames(mut q, probabilities)
+    // Nothing before the first speech is ever cut.
+    if !q.has_speech { return let_go(mut q, q.total) }
+    let_go(mut q, std.num.max(q.sound_end + KEPT_SAMPLES, q.total.saturating_sub(HELD_SAMPLES)))
+}
+
+/// Ends the recording, and gives the rest of what Willow gets.
+priv fn pass_rest(mut q: QuietEnd, probabilities: [f32]) -> Vec<i16> {
+    note_frames(mut q, probabilities)
+    let ends_quiet = q.has_speech && q.total.saturating_sub(q.sound_end) >= QUIET_SAMPLES
+    let_go(mut q, if ends_quiet { q.sound_end + KEPT_SAMPLES } else { q.total })
+}
+
+/// Lets go of the held audio before sample `end` of the recording.
+priv fn let_go(mut q: QuietEnd, end: u64) -> Vec<i16> {
+    let given = q.total - q.held.len()
+    let count = std.num.min(end.saturating_sub(given), q.held.len())
+    let out = q.held.slice(0, count)
+    q.held.drop_front(count)
+    out
+}
+
+/// Whether the judged audio holds no sound at all.
+priv fn is_silent(q: QuietEnd) -> bool { q.frames > 0 && q.sound_end == 0 }
+
+priv linear enum Detector {
+    /// Not loaded, or it failed: Willow gets all the audio, as without it.
+    Off
+    On(lad.tcpp.Vad)
+}
+
+priv linear struct Listener {
+    detector: Detector
+    /// The detector heard all of the current recording so far.
+    hears: bool
+    quiet: QuietEnd
+    probabilities: Vec<f32>
+}
+
+priv fn new_listener() -> std.sync.Mutex<Listener> {
+    std.sync.Mutex.new(Listener { detector: .Off, hears: false, quiet: QuietEnd {}, probabilities: [] })
+}
+
+/// Loads the detector. Willow works without it, so a failure is only told.
+priv fn load_detector(mut l: Listener, options: Options, models: Result<lad.models.Cache, lad.models.Error>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, lad.tcpp.Native }
+{
+    let cache = match models {
+        .Ok(found) => found.clone()
+        .Err(e) => return tell_deaf(e.message())
+    }
+    if !options.debug { lad.tcpp.silence_log() }
+    let loaded = try {
+        lad.tcpp.load_vad<lad.models.Error>() { repo, revision, file =>
+            let files = lad.models.Files { repo: repo.clone(), revision: revision.clone(), names: [file.clone()] }
+            std.path.join(resolve(cache, files)?, file)
+        }?
+    } catch {
+        lad.tcpp.Error { message, .. } => return tell_deaf(message)
+        e => return tell_deaf(e.message())
+    }
+    close_detector(std.mem.replace(mut l.detector, .On(move loaded)))
+}
+
+priv fn tell_deaf(reason: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Voice detection is off, so Willow gets recordings with the quiet at their end: $reason")
+}
+
+/// Begins a recording.
+priv fn start_recording(mut l: Listener) needs { lad.tcpp.Native } {
+    l.quiet = QuietEnd {}
+    l.hears = reset_detector(mut l.detector)
+}
+
+/// Whether there is a detector.
+priv fn reset_detector(mut detector: Detector) -> bool needs { lad.tcpp.Native } {
+    match move detector {
+        .Off => {
+            detector = .Off
+            false
+        }
+        .On(vad) => {
+            vad.reset()
+            detector = .On(move vad)
+            true
+        }
+    }
+}
+
+/// Judges `samples`, or with `.None` the end of the recording. When the detector fails, the rest of
+/// this recording goes on without it.
+priv fn judge(mut l: Listener, samples: Option<[i16]>) needs { std.sys.Stdio, lad.tcpp.Native } {
+    l.probabilities.clear()
+    if !l.hears { return }
+    if (try detect(mut l.detector, samples, mut l.probabilities)) is .Err(e) {
+        l.probabilities.clear()
+        l.hears = false
+        tell_deaf(e.message)
+    }
+}
+
+priv fn detect(mut detector: Detector, samples: Option<[i16]>, mut probabilities: Vec<f32>)
+    needs { lad.tcpp.Native }
+    fails { lad.tcpp.Error }
+{
+    match move detector {
+        .Off => detector = .Off
+        .On(vad) => {
+            let heard = match samples {
+                .Some(audio) => try vad.feed(audio, mut probabilities)
+                .None => try vad.flush(mut probabilities)
+            }
+            detector = .On(move vad)
+            heard?
+        }
+    }
+}
+
+/// Takes the next audio, and gives what Willow gets now.
+priv fn take(mut l: Listener, samples: [i16]) -> Vec<i16> needs { std.sys.Stdio, lad.tcpp.Native } {
+    judge(mut l, .Some(samples))
+    let ready = pass_on(mut l.quiet, samples, l.probabilities)
+    if !l.hears { ready.append_move(let_go(mut l.quiet, l.quiet.total)) }
+    ready
+}
+
+/// Ends the recording: the rest of what Willow gets, and whether the recording is silent.
+priv fn take_end(mut l: Listener) -> (Vec<i16>, bool) needs { std.sys.Stdio, lad.tcpp.Native } {
+    judge(mut l, .None)
+    let rest = if l.hears { pass_rest(mut l.quiet, l.probabilities) } else { let_go(mut l.quiet, l.quiet.total) }
+    (move rest, l.hears && is_silent(l.quiet))
+}
+
+/// What Willow gets of a whole recording, and whether the recording is silent.
+priv fn take_all(mut l: Listener, samples: [i16], sample_rate: u32) -> (Vec<i16>, bool)
+    needs { std.sys.Stdio, lad.tcpp.Native }
+{
+    // Willow refuses any other rate.
+    if sample_rate != MODEL_RATE { return (samples.to_vec(), false) }
+    start_recording(mut l)
+    let audio = take(mut l, samples)
+    let (rest, is_silent) = take_end(mut l)
+    audio.append_move(move rest)
+    (move audio, is_silent)
+}
+
+priv fn close_detector(move detector: Detector) needs { lad.tcpp.Native } {
+    match move detector {
+        .Off => {}
+        .On(vad) => lad.tcpp.Vad.close(move vad)
+    }
+}
+
+priv fn drop_listener(move listener: std.sync.Mutex<Listener>) needs { lad.tcpp.Native } {
+    let Listener { detector, .. } = std.sync.Mutex.into_inner(move listener)
+    close_detector(move detector)
+}
+
+/// Whether `text` is nothing but the thanks that Willow makes up for silence.
+priv fn is_only_thanks(text: str) -> bool {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) is '.' | '!' | '?' | ' ' | '\t' | '\r' | '\n' { end -= 1 }
+    std.text.ascii_lower_str(text[..end].trim()) is "thanks" | "thank you"
+}

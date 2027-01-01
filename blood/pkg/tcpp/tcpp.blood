@@ -1,5 +1,5 @@
 /// Speech-to-text on transcribe.cpp: [[choose_devices]] at start-up, [[load]] a model,
-/// [[Engine.transcribe]], [[Engine.close]].
+/// [[Engine.transcribe]], [[Engine.close]]. Voice detection: [[load_vad]].
 namespace lad.tcpp
 
 /// Mesa's Vulkan driver for AMD GPUs (Arch package vulkan-radeon).
@@ -152,6 +152,9 @@ pub fn choose_devices(allow_nvidia: bool) needs { Native, std.sys.Fs } fails { s
         Native.set_env("VK_DRIVER_FILES", std.text.join(drivers, ":"))
     }
 }
+
+/// [[choose_devices]] for a program that needs transcribe.cpp on the CPU only: no GPU is listed.
+pub fn choose_cpu() needs { Native } { Native.set_env("TRANSCRIBE_BACKENDS", "cpu") }
 
 /// Without the choice the library would list every GPU, also a sleeping NVIDIA card.
 priv fn require_choice() needs { Native } fails { Error } {

@@ -62,7 +62,7 @@ def emit_transcription_result(
         write_output_file(config.output_file, rendered_output)
 
     clipboard_warning: AppError | None = None
-    if config.clipboard and pyperclip_module is not None:
+    if config.clipboard and pyperclip_module is not None and transcription.text:
         clipboard_warning = copy_transcript_to_clipboard(
             transcription, pyperclip_module
         )
