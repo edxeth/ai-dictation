@@ -6,7 +6,7 @@ const MS: u64 = 1_000_000
 const SECOND: u64 = 1_000_000_000
 
 pub struct Options {
-    pub backend: lad.core.Backend = lad.core.Backend.Whisper
+    pub backend: lad.core.Backend = lad.core.DEFAULT_BACKEND
     pub cpu: bool = false
     pub input_device: Option<lad.core.InputDevice> = .None
     /// End a recording by itself after `max_silence_ms` without speech.
@@ -40,7 +40,7 @@ pub struct Limits {
     /// "transcribing": local-ai-dictation-toggle.sh and desktop.run_bridge_toggle_command.
     pub stop_wait_ns: u64 = 30_000_000_000
     /// Time that a local model may take for each second of audio, on top of the stop wait. It only
-    /// ends a model that hangs: the slowest one measured, Whisper on the CPU, needed 0.72 s.
+    /// ends a model that hangs.
     pub local_wait_per_audio_second_ns: u64 = 3_000_000_000
     /// Time to transcribe with an engine that can replay, plus `REPLAYS_ALLOWED` replays.
     pub finalize_ns: u64 = 20_000_000_000

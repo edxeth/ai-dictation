@@ -4,8 +4,6 @@ import importlib
 import io
 from types import SimpleNamespace
 
-import pytest
-
 from local_ai_dictation.gpu import nvidia_driver_loaded
 from local_ai_dictation.types import DictationConfig
 
@@ -13,7 +11,6 @@ dictation_module = importlib.import_module("local_ai_dictation.dictation")
 doctor_module = importlib.import_module("local_ai_dictation.doctor")
 model_module = importlib.import_module("local_ai_dictation.model")
 gguf_module = importlib.import_module("local_ai_dictation.gguf")
-whisper_module = importlib.import_module("local_ai_dictation.whisper")
 
 
 class _ForbiddenCudaProbe:
@@ -96,41 +93,26 @@ def test_nvidia_driver_loaded_treats_a_missing_modules_path_as_not_loaded(tmp_pa
     assert nvidia_driver_loaded(tmp_path / "missing-modules") is False
 
 
-@pytest.mark.parametrize("backend", ["whisper", "parakeet"])
 def test_model_load_uses_cpu_without_probing_cuda_when_nvidia_driver_is_absent(
-    monkeypatch, backend
+    monkeypatch,
 ):
     monkeypatch.setattr(dictation_module, "nvidia_driver_loaded", lambda: False)
     monkeypatch.setattr(
         dictation_module, "spinner_animation", lambda *args, **kwargs: None
     )
 
-    if backend == "whisper":
-        selected_device: dict[str, str] = {}
+    parakeet_model = _install_parakeet_runtime(monkeypatch, _FakeTorch())
 
-        def build_whisper_model(model_id: str, *, device: str, compute_type: str):
-            selected_device["device"] = device
-            return object()
-
-        runtime_module = SimpleNamespace(WhisperModel=build_whisper_model)
-    else:
-        parakeet_model = _install_parakeet_runtime(monkeypatch, _FakeTorch())
-        runtime_module = model_module
-
-    model, use_cuda, _start, _end = dictation_module._load_model(
-        DictationConfig(backend=backend, debug=True),
-        runtime_module,
+    _model, use_cuda, _start, _end = dictation_module._load_model(
+        DictationConfig(backend="parakeet", debug=True),
+        model_module,
         _FakeTorch(),
         status_stream=io.StringIO(),
     )
 
     assert use_cuda is False
-    if backend == "whisper":
-        assert selected_device["device"] == "cpu"
-        assert model._device == "cpu"
-    else:
-        assert parakeet_model.device is None
-        assert parakeet_model.gguf_loads == 1
+    assert parakeet_model.device is None
+    assert parakeet_model.gguf_loads == 1
 
 
 def test_loaded_nvidia_driver_allows_cuda_probe_and_gpu_model(monkeypatch):
@@ -200,29 +182,6 @@ def test_parakeet_falls_back_to_transcribe_cpp_when_cuda_is_unavailable(monkeypa
     assert runtime.gguf_loads == 1
     assert engine._device == "cpu"
     assert torch_module.cuda.calls == 1
-
-
-def test_standalone_whisper_loader_does_not_probe_cuda_without_nvidia_driver(
-    monkeypatch,
-):
-    selected_device: dict[str, str] = {}
-
-    def build_whisper_model(model_id: str, *, device: str, compute_type: str):
-        selected_device["device"] = device
-        return object()
-
-    runtime_module = SimpleNamespace(WhisperModel=build_whisper_model)
-    monkeypatch.setattr(whisper_module, "nvidia_driver_loaded", lambda: False)
-    monkeypatch.setattr(
-        whisper_module,
-        "_load_runtime_dependencies",
-        lambda: (runtime_module, _FakeTorch()),
-    )
-
-    engine = whisper_module.load_engine(DictationConfig(backend="whisper"))
-
-    assert selected_device["device"] == "cpu"
-    assert engine._device == "cpu"
 
 
 def test_doctor_does_not_probe_cuda_without_nvidia_driver(monkeypatch):

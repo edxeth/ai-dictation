@@ -2,7 +2,7 @@ namespace lad.pyhelper
 
 /// Speaks the protocol of README.md without the real helper's code. A transcript is the JSON
 /// list [requests, sample rate, number of samples, sum of the samples]; the first sample of a
-/// FINISH request can ask for a fault instead.
+/// TRANSCRIBE request can ask for a fault instead.
 const FAKE_HELPER: str = """
     import array, json, os, struct, sys, time
     source, sink = sys.stdin.buffer, sys.stdout.buffer
@@ -14,7 +14,7 @@ const FAKE_HELPER: str = """
     def error(code, kind):
         reply(json.dumps({"ok": False, "code": code, "kind": kind, "message": "m"}).encode())
 
-    requests, audio = [], array.array("h")
+    requests = []
     while header := source.read(5):
         size, operation = struct.unpack("<IB", header)
         payload = source.read(size)
@@ -27,13 +27,9 @@ const FAKE_HELPER: str = """
                 reply(json.dumps({"ok": True, "device": "%s %s" % (options["backend"], options["cpu"])}).encode())
         elif operation == 2:
             reply(b'{"ok": true}')
-        elif operation == 3:
-            audio.frombytes(payload)
-        elif operation == 5:
-            audio = array.array("h")
         elif operation == 4:
             rate = struct.unpack_from("<I", payload)[0]
-            audio.frombytes(payload[4:])
+            audio = array.array("h", payload[4:])
             fault = audio[0] if audio else 0
             if fault == -1:
                 os._exit(3)
@@ -57,7 +53,7 @@ const FAKE_HELPER: str = """
             else:
                 text = json.dumps([requests, rate, len(audio), sum(audio)])
                 reply(json.dumps({"ok": True, "text": text}).encode())
-            requests, audio = [], array.array("h")
+            requests = []
     """
 
 /// The real helper and the real Kestrel adapter of model.py with a runtime that describes the
@@ -78,11 +74,13 @@ const REAL_HELPER: str = """
                 return [{"text": "%d Hz, %d samples, last %d" % (
                     wav.getframerate(), wav.getnframes(), int.from_bytes(frames[-2:], "little", signed=True))}]
 
-    model._load_runtime_dependencies = lambda: (Runtime, types.SimpleNamespace, None)
+    if sys.argv[1:] == ["without-kestrel"]:
+        sys.modules["kestrel"] = None
+    else:
+        model._load_runtime_dependencies = lambda: (Runtime, types.SimpleNamespace, None)
     model._resolve_model_path = lambda spec: "/cached"
     cuda = types.SimpleNamespace(is_available=lambda: True, get_device_name=lambda i: "GPU")
     sys.modules["torch"] = types.SimpleNamespace(cuda=cuda)
-    sys.modules["faster_whisper"] = None
     helper.nvidia_driver_loaded = lambda: True
     helper.main()
     """
@@ -157,38 +155,6 @@ test "warmup loads the backend once and leaves the helper ready" {
     }
 }
 
-test "finish transcribes the audio that was sent while recording" {
-    provide { std.sys.SystemProcess } {
-        let h = fake("whisper")
-        defer Helper.close(move h)
-        let _ = h.load()?
-        h.send_audio([1, 2])?
-        h.send_audio([3])?
-        assert h.finish()?.text == "[[1, 3, 3, 4], 16000, 3, 6]"
-    }
-}
-
-test "cancel and transcribe drop the audio that was sent before" {
-    provide { std.sys.SystemProcess } {
-        let h = fake("whisper")
-        defer Helper.close(move h)
-        let _ = h.load()?
-        h.send_audio([1, 2])?
-        h.cancel()
-        h.send_audio([3])?
-        assert h.transcribe([10, 20], 16000)?.text == "[[1, 3, 5, 3, 5, 4], 16000, 2, 30]"
-    }
-}
-
-test "send_audio does not start a helper, so it cannot hold up the capture" {
-    provide { std.sys.SystemProcess } {
-        let h = fake("whisper")
-        defer Helper.close(move h)
-        let failed = try h.send_audio([1])
-        assert failed is .Err(e) && e.kind == .Crashed
-    }
-}
-
 test "load errors keep their code and say what went wrong" {
     provide { std.sys.SystemProcess } {
         assert load_error("error:CUDA_UNAVAILABLE:failed") == Error { kind: .CudaUnavailable, code: "CUDA_UNAVAILABLE", message: "m" }
@@ -250,22 +216,6 @@ test "a helper that stops reading cannot block a long recording past the timeout
     }
 }
 
-// `lad.core.Engine.send_audio` promises a second at most, because the capture waits for it. In Python
-// the audio goes into a buffer, which never blocks.
-test "a helper that stops reading holds up the capture for a second at most" {
-    provide { std.sys.SystemProcess } {
-        let h = Helper.new(Options { command: python(STOPS_READING), backend: "whisper", environment: std.sys.EnvMap.empty(), timeout_ns: 5 * NS_PER_SECOND })
-        defer Helper.close(move h)
-        let _ = h.load()?
-        let began = std.perf.now_ns()
-        // Twice what the pipe holds.
-        let failed = try h.send_audio(Vec.filled<i16>(64000, 1))
-        assert failed is .Err(e) && e.kind == .TimedOut
-        // One more second for a busy machine.
-        assert std.perf.now_ns() - began < 2 * NS_PER_SECOND
-    }
-}
-
 test "output that is not the protocol is reported at once" {
     provide { std.sys.SystemProcess } {
         let h = fake("bark")
@@ -294,9 +244,9 @@ test "check reports the libraries and the CUDA device of the real helper without
         let ready = check(Options { command: python(REAL_HELPER), backend: "bark", environment: std.sys.EnvMap.empty() })?
         assert ready == Check { import_error: .None, cuda: Cuda { available: true, device_name: .Some("GPU") } }
 
-        let broken = check(Options { command: python(REAL_HELPER), backend: "whisper", environment: std.sys.EnvMap.empty() })?
+        let broken = check(Options { command: ["python3", "-c", REAL_HELPER, "without-kestrel"], backend: "bark", environment: std.sys.EnvMap.empty() })?
         let .Some(error) = broken.import_error else { fail Error { kind: .Failed, code: "none", message: "imported" } }
-        assert error.starts_with("MODEL_IMPORT_FAILED: ") && error.contains("faster_whisper")
+        assert error.starts_with("MODEL_IMPORT_FAILED: ") && error.contains("kestrel")
     }
 }
 

@@ -199,7 +199,7 @@ test "a failed load at the warm-up shows its own code once and leaves the sessio
 test "the model is warmed once, and recordings wait for it" {
     provide { Machine } {
         EngineControl.setup({ mut s => s.warm_up_held = true })
-        with_controller(test_options(.Whisper)) { c =>
+        with_controller(test_options(.Parakeet)) { c =>
             c.start_model_warmup()
             c.start_model_warmup()
             assert eventually() { EngineControl.look().holding == 1 }
@@ -247,7 +247,7 @@ test "a local stream has no finalize deadline" {
             s.streams = true
             s.answers = [.Held("local transcript")]
         })
-        let options = test_options(.Whisper)
+        let options = test_options(.Parakeet)
         options.limits.finalize_ns = 20 * MS
         with_controller(move options) { c =>
             assert record_speech(c, speech(3))
@@ -362,7 +362,7 @@ test "a lost local stream gives the whole recording to the engine" {
             s.lost_after = .Some(TENTH)
             s.refuses = true
         })
-        with_controller(test_options(.Whisper)) { c =>
+        with_controller(test_options(.Parakeet)) { c =>
             assert text_of(dictate_speech(c)) == .Some("fake transcript")
             let engine = EngineControl.look()
             assert !engine.open && engine.heard[1] == MicControl.look().delivered
@@ -376,7 +376,7 @@ test "a stop that times out cancels the stream, keeps the recording and drops th
             s.streams = true
             s.answers = [.Stuck("late transcript")]
         })
-        let options = test_options(.Whisper)
+        let options = test_options(.Parakeet)
         options.limits.stop_wait_ns = 700 * MS
         options.limits.local_wait_per_audio_second_ns = 0
         with_controller(move options) { c =>
@@ -724,7 +724,7 @@ test "without hands-free recording an unknown vad_mode does not matter" {
 
 test "a stop in the start delay of the E2E mode cancels" {
     provide { Machine } {
-        with_controller(Options { e2e: .Some(E2e { start_delay_ms: 60_000 }), ..test_options(.Whisper) }) { c =>
+        with_controller(Options { e2e: .Some(E2e { start_delay_ms: 60_000 }), ..test_options(.Parakeet) }) { c =>
             let _ = try c.start()
             let stopped = c.stop() ?? c.health_payload().session
             assert stopped.state == .Idle

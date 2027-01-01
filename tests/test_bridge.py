@@ -617,7 +617,6 @@ def test_willow_retry_policy_is_two_tries_then_twenty_seconds():
     assert bridge_module.WILLOW_STREAMING_RETRY_LIMIT == 2
     assert bridge_module.WILLOW_STREAMING_RETRY_DELAYS_S == (1.0, 2.0)
     assert bridge_module.WILLOW_FINALIZE_DEADLINE_S == 20.0
-    config = bridge_module.DictationConfig(backend="willow")
     dns_error = bridge_module.ModelError(
         "MODEL_TRANSCRIBE_FAILED",
         "Willow transcription failed: [Errno -2] Name or service not known",
@@ -628,11 +627,11 @@ def test_willow_retry_policy_is_two_tries_then_twenty_seconds():
     )
 
     assert bridge_module.DictationBridgeController._should_retry_streaming_error(
-        config, dns_error, 0
+        dns_error, 0
     )
     assert (
         bridge_module.DictationBridgeController._should_retry_streaming_error(
-            config, auth_error, 0
+            auth_error, 0
         )
         is False
     )
@@ -877,76 +876,6 @@ def test_bridge_retries_when_the_second_connection_also_fails(monkeypatch):
     controller.shutdown()
 
 
-def test_bridge_does_not_apply_willow_deadline_to_whisper(monkeypatch):
-    recording_started = threading.Event()
-    cancelled = threading.Event()
-    monkeypatch.setattr(bridge_module, "WILLOW_FINALIZE_DEADLINE_S", 0.05)
-
-    class StreamingSession:
-        def wait_ready(self) -> None:
-            return
-
-        def send_audio(self, pcm: bytes) -> None:
-            return
-
-        def finish(self) -> str:
-            time.sleep(0.2)
-            if cancelled.is_set():
-                raise AssertionError(
-                    "Willow deadline cancelled a local Whisper transcription"
-                )
-            return "local transcript"
-
-        def cancel(self) -> None:
-            cancelled.set()
-
-    class StreamingModel:
-        def start_streaming(self) -> StreamingSession:
-            return StreamingSession()
-
-    def model_loader(config, runtime_module, torch_module, *, status_stream=None):
-        return StreamingModel(), False, 0.0, 0.0
-
-    def recorder(
-        config,
-        pyaudio_module,
-        sample_rate=16000,
-        *,
-        stop_requested=None,
-        status_stream=None,
-        on_audio_chunk=None,
-    ):
-        if status_stream is not None:
-            status_stream.write("🎤 Recording...\n")
-        pcm = b"\x01\x00" * 1600
-        on_audio_chunk(pcm)
-        recording_started.set()
-        while stop_requested is not None and not stop_requested():
-            time.sleep(0.01)
-        return pcm
-
-    monkeypatch.setattr(
-        bridge_module, "has_probable_speech", lambda *args, **kwargs: True
-    )
-    controller = DictationBridgeController(
-        backend="whisper",
-        runtime_loader=_runtime_loader,
-        model_loader=model_loader,
-        recorder=recorder,
-        clipboard=False,
-        transcript_timeout=3.0,
-    )
-
-    controller.start_session()
-    assert recording_started.wait(timeout=1)
-    completed = controller.stop_session()
-
-    assert completed["state"] == "idle"
-    assert completed["last_transcript"]["transcript"] == "local transcript"
-    assert cancelled.is_set() is False
-    controller.shutdown()
-
-
 @pytest.mark.parametrize(
     "backend",
     [
@@ -983,7 +912,7 @@ def test_bridge_warms_every_local_model_engine(monkeypatch, backend):
     controller.shutdown()
 
 
-def test_bridge_warms_whisper_before_accepting_recording(monkeypatch):
+def test_bridge_warms_the_model_before_accepting_recording(monkeypatch):
     warmup_started = threading.Event()
     release_warmup = threading.Event()
 
@@ -991,9 +920,9 @@ def test_bridge_warms_whisper_before_accepting_recording(monkeypatch):
         warmup_started.set()
         assert release_warmup.wait(timeout=1)
 
-    monkeypatch.setattr("local_ai_dictation.whisper.warmup", warmup)
+    monkeypatch.setattr("local_ai_dictation.model.warmup", warmup)
     controller = DictationBridgeController(
-        backend="whisper",
+        backend="cohere-nano",
         runtime_loader=_runtime_loader,
         model_loader=_make_model_loader(),
         recorder=_recorder,
@@ -1149,84 +1078,7 @@ def test_willow_bridge_streams_audio_while_recording(monkeypatch):
     controller.shutdown()
 
 
-def test_whisper_bridge_uses_streaming_model(monkeypatch):
-    audio_sent = threading.Event()
-    finish_called = threading.Event()
-    batch_called = False
-
-    class StreamingSession:
-        def wait_ready(self) -> None:
-            pass
-
-        def send_audio(self, pcm: bytes) -> None:
-            audio_sent.set()
-
-        def finish(self) -> str:
-            finish_called.set()
-            return "rolling transcript"
-
-        def cancel(self) -> None:
-            pass
-
-    class StreamingModel:
-        _device = "cuda"
-
-        def start_streaming(self) -> StreamingSession:
-            return StreamingSession()
-
-    def model_loader(config, runtime_module, torch_module, *, status_stream=None):
-        return StreamingModel(), True, 0.0, 0.0
-
-    def recorder(
-        config,
-        pyaudio_module,
-        sample_rate=16000,
-        *,
-        stop_requested=None,
-        status_stream=None,
-        on_audio_chunk=None,
-    ):
-        assert sample_rate == 16000
-        assert on_audio_chunk is not None
-        if status_stream is not None:
-            status_stream.write("🎤 Recording...\n")
-        pcm = b"\x01\x00" * 1600
-        on_audio_chunk(pcm)
-        while stop_requested is not None and not stop_requested():
-            time.sleep(0.01)
-        return pcm
-
-    def batch_transcriber(*args, **kwargs):
-        nonlocal batch_called
-        batch_called = True
-        raise AssertionError("Whisper should use rolling transcription")
-
-    monkeypatch.setattr(
-        bridge_module, "has_probable_speech", lambda *args, **kwargs: True
-    )
-    controller = DictationBridgeController(
-        backend="whisper",
-        runtime_loader=_runtime_loader,
-        model_loader=model_loader,
-        recorder=recorder,
-        transcriber=batch_transcriber,
-        transcript_timeout=1.0,
-    )
-
-    controller.start_session()
-    assert audio_sent.wait(timeout=1)
-    completed = controller.stop_session()
-
-    assert finish_called.is_set()
-    assert batch_called is False
-    assert completed["last_transcript"]["transcript"] == "rolling transcript"
-    assert completed["last_transcript"]["device"] == "cuda"
-    assert completed["last_transcript"]["metadata"]["backend"] == "whisper"
-
-    controller.shutdown()
-
-
-def test_bridge_timeout_requests_cancel_without_waiting_for_whisper_worker(monkeypatch):
+def test_bridge_timeout_requests_cancel_without_waiting_for_willow_worker(monkeypatch):
     finish_started = threading.Event()
     cancel_requested = threading.Event()
     release_inference = threading.Event()
@@ -1282,7 +1134,7 @@ def test_bridge_timeout_requests_cancel_without_waiting_for_whisper_worker(monke
         bridge_module, "has_probable_speech", lambda *args, **kwargs: True
     )
     controller = DictationBridgeController(
-        backend="whisper",
+        backend="willow",
         runtime_loader=_runtime_loader,
         model_loader=model_loader,
         recorder=recorder,

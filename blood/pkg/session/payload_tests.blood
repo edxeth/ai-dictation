@@ -107,7 +107,7 @@ test "the payloads of a streamed text with a warning equal Python's" {
 
 test "the payloads of the E2E mode equal Python's" {
     provide { Machine } {
-        let options = Options { e2e: .Some(E2e {}), ..test_options(.Whisper) }
+        let options = Options { e2e: .Some(E2e {}), ..test_options(.Parakeet) }
         with_controller(move options) { c => assert differences(c, PYTHON_E2E) == [] }?
         assert MicControl.look().recordings == 0
         assert EngineControl.look().loads == 0

@@ -18,7 +18,7 @@ priv fn python_path(backend: lad.core.Backend) -> str needs { std.sys.Env } fail
 
 priv fn helper_command(python: str) -> Vec<str> { [python.clone(), "-m", "local_ai_dictation.helper"] }
 
-priv fn may_need_python(backend: lad.core.Backend) -> bool { backend == .Whisper || backend.is_kestrel() }
+priv fn may_need_python(backend: lad.core.Backend) -> bool { backend.is_kestrel() }
 
 /// What to tell when `backend` may need Python and there is none; `.None` when all is well.
 priv fn missing_python(backend: lad.core.Backend, python: str) -> Option<str> needs { std.sys.Fs } {

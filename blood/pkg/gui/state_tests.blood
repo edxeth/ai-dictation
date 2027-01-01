@@ -1,19 +1,19 @@
 namespace lad.gui
 
 priv const HEALTH: str = """
-    {"schema_version":1,"ok":true,"bridge":{"model_backend":"whisper"},"session":{"schema_version":1,
+    {"schema_version":1,"ok":true,"bridge":{"model_backend":"parakeet"},"session":{"schema_version":1,
     "state":"recording","started_at":10.0,"recording_started_at":12.5,"last_completed_at":9.0,
     "clipboard_copied_at":null,"last_transcript":null,"last_error":null,"model_loaded":true,"model_loading":false,
     "history":[{"id":"tx-1","completed_at":9.0,"payload":{"schema_version":1,"transcript":" Hello. ","device":"e2e",
     "metadata":{"e2e_mode":true,"truncated":true,"warning":"see the recording"}}},
     {"id":"tx-2","completed_at":9.5,"payload":{"schema_version":1,"transcript":"","metadata":{"cancelled_before_recording":true}}}],
-    "config":{"backend":"whisper","cpu":false},"stderr_tail":["one"]}}
+    "config":{"backend":"parakeet","cpu":false},"stderr_tail":["one"]}}
     """
 
 priv fn open() -> State { State.new(Settings { bridge_url: "http://127.0.0.1:9001", hotkey: "Control+Alt+R" }) }
 
 priv fn seen(phase: Phase) -> Event {
-    .Seen { session: Session { phase, model_loaded: true, running: .Some(.Whisper) }, saved: .Whisper }
+    .Seen { session: Session { phase, model_loaded: true, running: .Some(.Parakeet) }, saved: .Parakeet }
 }
 
 /// The jobs that one message starts.
@@ -26,7 +26,7 @@ priv fn jobs(mut s: State, move msg: Msg) -> Vec<Job> {
 test "a health payload gives the state, the logbook flags and the cue times" {
     provide { std.sys.Clock.Live } {
         let (session, times) = read_session(HEALTH, .TwelveHour)?
-        assert session.phase is .Recording && session.running == .Some(.Whisper)
+        assert session.phase is .Recording && session.running == .Some(.Parakeet)
         assert session.history[0].text == "Hello." && session.history[0].flag == .Some("Cut off, end may be missing")
         assert session.history[1].cancelled && session.history[1].text == ""
         assert times == CueTimes { recording: true, started_at: .Some(12.5), completed_at: .Some(9.0) }

@@ -85,11 +85,11 @@ test "failed imports and a missing cache are separate issues, and the first name
     assert issues(report, .Bark, false)[0].message == "Model imports are not ready: kestrel import failed"
 }
 
-// faster-whisper keeps its own cache, so the doctor reports null for it (whisper.py).
+// Willow runs in the cloud, so the doctor reports null for its cache (willow.py).
 test "a cache that was not looked at is not reported as missing" {
     let report = ready()?
     report.model = sections(r#"{"checked": true, "cache_present": null, "cache_path": null, "import_ready": true}"#)?
-    assert verdict(mut report, .Whisper) == ("", 0)
+    assert verdict(mut report, .Willow) == ("", 0)
 }
 
 test "a missing Cohere file comes with its download command, and Cohere does not ask for CUDA" {

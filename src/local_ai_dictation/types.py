@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, Sequence
 
+from local_ai_dictation.backend_state import DEFAULT_BACKEND
+
 SchemaVersion = Literal[1]
 TranscriptFormat = Literal["text", "json"]
 ModelBackend = Literal[
@@ -15,7 +17,6 @@ ModelBackend = Literal[
     "cohere",
     "cohere-nano",
     "tstt",
-    "whisper",
     "willow",
 ]
 IssueSeverity = Literal["warn", "fail"]
@@ -73,7 +74,7 @@ class BenchmarkReport:
 
 @dataclass(frozen=True)
 class DictationConfig:
-    backend: ModelBackend = "whisper"
+    backend: ModelBackend = DEFAULT_BACKEND
     cpu: bool = False
     input_device: int | str | None = None
     vad: bool = False

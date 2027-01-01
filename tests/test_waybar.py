@@ -162,7 +162,7 @@ def test_waybar_pastes_a_new_transcript_in_the_active_config_dialect(
         "bridge": {"model_loaded": True},
         "session": {
             "state": "idle",
-            "config": {"backend": "whisper"},
+            "config": {"backend": "parakeet"},
             "last_completed_at": 200.0,
             "paste_dispatched_at": None,
             "last_transcript": {"transcript": "hello world"},
@@ -172,7 +172,7 @@ def test_waybar_pastes_a_new_transcript_in_the_active_config_dialect(
     _run_status(
         tmp_path,
         payload,
-        "whisper",
+        "parakeet",
         extra_env={
             "PATH": f"{commands}:{os.environ['PATH']}",
             "STUB_LOG": str(calls_log),
@@ -196,7 +196,7 @@ def test_waybar_names_every_backend_saved_or_running(tmp_path, backend):
     }
 
     offline = _run_status(tmp_path / "offline", None, backend)
-    connected = _run_status(tmp_path / "connected", running, "whisper")
+    connected = _run_status(tmp_path / "connected", running, "willow")
 
     assert offline["text"] == f"󰍬 {label}"
     assert offline["class"] == "offline"
@@ -263,7 +263,7 @@ def test_waybar_switch_preserves_the_key_restarts_bridge_and_names_ultra(tmp_pat
     commands = tmp_path / "bin"
     commands.mkdir()
     backend_file = tmp_path / "backend"
-    backend_file.write_text("whisper\n", encoding="utf-8")
+    backend_file.write_text("willow\n", encoding="utf-8")
     cli = commands / "dictation-cli"
     cli.write_text(
         "#!/bin/bash\n"
@@ -328,7 +328,7 @@ def test_waybar_switch_names_the_new_local_models(tmp_path, after, label):
     cli.write_text(
         "#!/bin/bash\n"
         'case "$1 $2" in\n'
-        '  "backend get") cat "$STUB_LOG/backend" 2>/dev/null || echo whisper ;;\n'
+        '  "backend get") cat "$STUB_LOG/backend" 2>/dev/null || echo parakeet ;;\n'
         f'  "backend toggle") printf "{after}\\n" > "$STUB_LOG/backend" ;;\n'
         "  *) exit 1 ;;\n"
         "esac\n",
@@ -464,7 +464,6 @@ def test_model_menu_lists_every_backend_and_switches_straight_to_the_pick(tmp_pa
     assert menu[-1] == "● Willow · current"
     # Hints name only what matters for choosing on a GPU; no download sizes.
     assert menu[:-1] == [
-        "󰍬 Whisper · Distil large-v3.5",
         "󰍬 Parakeet Ultra · 25 languages",
         "󰍬 Parakeet Redux · 25 languages · less accurate",
         "󰍬 Bark 3.0 · English · less accurate",
@@ -495,18 +494,19 @@ def test_model_menu_does_nothing_without_a_new_choice(tmp_path, saved, choice):
     assert _calls(tmp_path, "pkill") == []
 
 
-def test_model_menu_marks_whisper_current_when_nothing_was_saved(tmp_path):
+def test_model_menu_marks_the_default_current_when_nothing_was_saved(tmp_path):
     _run_menu(tmp_path, saved=None, choice="")
 
     menu = (tmp_path / "menu.stdin").read_text(encoding="utf-8").splitlines()
-    assert menu[0] == "● Whisper · current"
-    assert sum(line.startswith("● ") for line in menu) == 1
+    assert [line for line in menu if line.startswith("● ")] == [
+        "● Cohere 2 Nano · current"
+    ]
 
 
 def test_model_menu_reports_a_failed_switch(tmp_path):
     result = _run_menu(
         tmp_path,
-        saved="whisper",
+        saved="parakeet",
         choice="󰍬 Parakeet Redux · 25 languages · less accurate",
         cli_status=1,
     )
@@ -531,7 +531,7 @@ def test_model_menu_reports_a_failed_switch(tmp_path):
 )
 def test_model_menu_opens_the_installed_picker(tmp_path, picker, args):
     result = _run_menu(
-        tmp_path, saved="whisper", choice="󰍬 Willow · Cloud", pickers=(picker,)
+        tmp_path, saved="parakeet", choice="󰍬 Willow · Cloud", pickers=(picker,)
     )
 
     assert result.returncode == 0, result.stderr
@@ -541,7 +541,7 @@ def test_model_menu_opens_the_installed_picker(tmp_path, picker, args):
 
 def test_model_menu_prefers_vicinae_over_other_installed_pickers(tmp_path):
     _run_menu(
-        tmp_path, saved="whisper", choice="", pickers=("wofi", "walker", "vicinae")
+        tmp_path, saved="parakeet", choice="", pickers=("wofi", "walker", "vicinae")
     )
 
     assert _menu_call(tmp_path)[0] == "vicinae"
@@ -550,7 +550,7 @@ def test_model_menu_prefers_vicinae_over_other_installed_pickers(tmp_path):
 def test_model_menu_keeps_the_walker_theme_setting(tmp_path):
     _run_menu(
         tmp_path,
-        saved="whisper",
+        saved="parakeet",
         choice="",
         pickers=("walker",),
         env={"LOCAL_AI_DICTATION_WALKER_THEME": "pi"},
@@ -568,7 +568,7 @@ def test_model_menu_keeps_the_walker_theme_setting(tmp_path):
 def test_model_menu_treats_a_blank_command_as_unset(tmp_path, command):
     result = _run_menu(
         tmp_path,
-        saved="whisper",
+        saved="parakeet",
         choice="",
         pickers=("vicinae",),
         env={"LOCAL_AI_DICTATION_MENU_CMD": command},
@@ -582,7 +582,7 @@ def test_model_menu_treats_a_blank_command_as_unset(tmp_path, command):
 def test_model_menu_runs_the_configured_command_as_given(tmp_path):
     result = _run_menu(
         tmp_path,
-        saved="whisper",
+        saved="parakeet",
         choice="󰍬 Bark 3.0 · English · less accurate",
         pickers=("vicinae", "mypicker"),
         env={"LOCAL_AI_DICTATION_MENU_CMD": "mypicker --dmenu --lines 6"},
@@ -605,7 +605,7 @@ def test_model_menu_runs_the_configured_command_as_given(tmp_path):
     ],
 )
 def test_model_menu_reports_a_missing_picker(tmp_path, pickers, env, message):
-    result = _run_menu(tmp_path, saved="whisper", choice="", pickers=pickers, env=env)
+    result = _run_menu(tmp_path, saved="parakeet", choice="", pickers=pickers, env=env)
 
     assert result.returncode == 1
     assert message in _calls(tmp_path, "notify-send")[-1]

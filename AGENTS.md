@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Local dictation app: the released Python app in `src/local_ai_dictation`, and its port to the Blood language in `blood/`. Backends: Whisper, Kestrel (Parakeet Ultra and Redux, Bark 3.0 and Pro), transcribe.cpp (Cohere 2 and Nano, `src/local_ai_dictation/cohere.py`), tstt (`src/local_ai_dictation/tstt.py`), and Willow. Without CUDA, Parakeet Ultra runs on transcribe.cpp (`src/local_ai_dictation/gguf.py`).
+Local dictation app: the released Python app in `src/local_ai_dictation`, and its port to the Blood language in `blood/`. Backends: Kestrel (Parakeet Ultra and Redux, Bark 3.0 and Pro), transcribe.cpp (Cohere 2 and Nano, `src/local_ai_dictation/cohere.py`), tstt (`src/local_ai_dictation/tstt.py`), and Willow. Without CUDA, Parakeet Ultra runs on transcribe.cpp (`src/local_ai_dictation/gguf.py`).
 
 - Python is the behavior reference for the port. After a change of behavior in `src/`, change the `blood/` package that `blood/ARCHITECTURE.md` names for that file too, or tell the user that the two now differ.
 - Do not switch `integrations/` from the Python command to the Blood program without the user's agreement.

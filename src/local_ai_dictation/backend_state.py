@@ -7,11 +7,10 @@ import os
 from pathlib import Path
 from typing import Any, Mapping
 
-DEFAULT_BACKEND = "whisper"
+DEFAULT_BACKEND = "cohere-nano"
 # Persisted keys, in switching order. "parakeet" is kept as the key for
 # Parakeet Ultra so selections saved by earlier releases stay valid.
 BACKEND_LABELS = {
-    "whisper": "Whisper",
     "parakeet": "Parakeet Ultra",
     "parakeet-redux": "Parakeet Redux",
     "bark": "Bark 3.0",

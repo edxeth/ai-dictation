@@ -10,8 +10,7 @@ priv fn backend_saved_as(text: str) -> Backend needs { std.sys.Env, std.sys.Fs }
 }
 
 test "every backend keeps its id, label and place in the switching order" {
-    let expected: [(str, str); 9] = [
-        ("whisper", "Whisper"),
+    let expected: [(str, str); 8] = [
         ("parakeet", "Parakeet Ultra"),
         ("parakeet-redux", "Parakeet Redux"),
         ("bark", "Bark 3.0"),
@@ -58,21 +57,20 @@ test "the state file is under XDG_STATE_HOME, then HOME, then in /tmp" {
     }
 }
 
-test "without a state file the backend is Whisper" {
+test "without a state file the backend is Cohere 2 Nano" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("HOME", "/home/u")
-        assert get_backend()? == Backend.Whisper
+        assert get_backend()? == Backend.CohereNano
     }
 }
 
 test "a set backend is read back, and toggling visits every backend once" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
-        set_backend(.Whisper)?
-        assert get_backend()? == Backend.Whisper
-        assert std.sys.Fs.read_text(STATE_FILE)? == "{\"backend\": \"whisper\"}\n"
-        let cycle: [Backend; 9] = [
-            Backend.Parakeet,
+        set_backend(.Parakeet)?
+        assert get_backend()? == Backend.Parakeet
+        assert std.sys.Fs.read_text(STATE_FILE)? == "{\"backend\": \"parakeet\"}\n"
+        let cycle: [Backend; 8] = [
             Backend.ParakeetRedux,
             Backend.Bark,
             Backend.BarkPro,
@@ -80,7 +78,7 @@ test "a set backend is read back, and toggling visits every backend once" {
             Backend.CohereNano,
             Backend.Tstt,
             Backend.Willow,
-            Backend.Whisper,
+            Backend.Parakeet,
         ]
         for expected in cycle {
             assert toggle_backend()? == expected
@@ -100,11 +98,11 @@ test "setting a backend writes through a symlinked state file" {
     }
 }
 
-test "a state file without a usable selection means Whisper" {
+test "a state file without a usable selection means Cohere 2 Nano" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
         for text in ["", "{\"backend\": \"bark\"", "[\"bark\"]", "{}", "{\"backend\": null}", "{\"backend\": \"\"}"] {
-            assert backend_saved_as(text)? == Backend.Whisper
+            assert backend_saved_as(text)? == Backend.CohereNano
         }
     }
 }

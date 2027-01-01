@@ -145,15 +145,15 @@ test "debug tells the device, the GPU, the times and a clipboard failure" {
         std.sys.Fs.make_dir_all("/proc/driver/nvidia/gpus/0000:01:00.0")?
         std.sys.write_text("/proc/driver/nvidia/gpus/0000:01:00.0/information", "Model: \t\t NVIDIA GeForce RTX 4090\nIRQ:   \t\t 150\n")?
         std.sys.write_text("/debug.log", "of an earlier run")?
-        let config = lad.core.DictationConfig { backend: .Whisper, debug: true, log_file: "/debug.log" }
+        let config = lad.core.DictationConfig { backend: .BarkPro, debug: true, log_file: "/debug.log" }
         let played = perform(config, [Take { heard: speech(300) }], Plan { device: .Some("cuda"), answers: [.Text("hello")] })?
         let lines = played.out.lines()
-        assert lines[..4] == ["Debug logs -> /debug.log", "Starting...", "🚀 LOCAL AI DICTATION · WHISPER DISTIL LARGE V3.5", "✅ GPU: NVIDIA GeForce RTX 4090"]
-        assert lines[9..12] == ["Backend: whisper", "Model device: cuda", "Compute type: float16"]
-        assert lines[12].starts_with("Model load time: 0.")
-        assert lines[13..15] == ["🎤 Recording...", "hello"]
-        assert lines[15].starts_with("Clipboard warning: CLIPBOARD_UNAVAILABLE: ")
-        assert lines[16].starts_with("Audio length: ")
+        assert lines[..4] == ["Debug logs -> /debug.log", "Starting...", "🚀 LOCAL AI DICTATION · BARK 3.0 PRO", "✅ GPU: NVIDIA GeForce RTX 4090"]
+        assert lines[9..11] == ["Backend: bark-pro", "Model device: cuda"]
+        assert lines[11].starts_with("Model load time: 0.")
+        assert lines[12..14] == ["🎤 Recording...", "hello"]
+        assert lines[14].starts_with("Clipboard warning: CLIPBOARD_UNAVAILABLE: ")
+        assert lines[15].starts_with("Audio length: ")
         assert std.sys.Fs.read_text("/debug.log")? == ""
     }
 }

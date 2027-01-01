@@ -24,6 +24,7 @@ from local_ai_dictation.audio import (
 )
 from local_ai_dictation.backend_state import (
     BACKEND_LABELS,
+    DEFAULT_BACKEND,
     MODEL_ENGINE_BACKENDS,
     get_backend,
 )
@@ -69,8 +70,7 @@ WILLOW_REPLAYS_ALLOWED = 3
 # A retry starts only when this much time is left besides its replay.
 WILLOW_REPLAY_MARGIN_S = 3.0
 # Time that a local model may take for each second of audio, on top of the stop
-# wait. It only ends a model that hangs: the slowest one measured, Whisper on the
-# CPU, needed 0.72 s.
+# wait. It only ends a model that hangs.
 LOCAL_WAIT_PER_AUDIO_SECOND = 3.0
 # How long stop_session waits for the session to finish before it reports a
 # timeout and abandons the session. The time for Willow's replays or for the
@@ -305,7 +305,7 @@ class DictationBridgeController:
     def __init__(
         self,
         *,
-        backend: str = "whisper",
+        backend: str = DEFAULT_BACKEND,
         cpu: bool = False,
         input_device: int | str | None = None,
         vad: bool = False,
@@ -511,15 +511,13 @@ class DictationBridgeController:
             if self._shutdown_requested.is_set() or self._model is None:
                 return
 
-            if self.backend == "whisper":
-                from local_ai_dictation.whisper import warmup as warmup_model
-            elif self.backend in MODEL_ENGINE_BACKENDS:
-                from local_ai_dictation.model import warmup as warmup_model
-            else:
+            if self.backend not in MODEL_ENGINE_BACKENDS:
                 return
 
+            from local_ai_dictation.model import warmup
+
             self._append_diagnostic("Warming model")
-            warmup_model(self._model)
+            warmup(self._model)
         except ModelError as exc:
             with self._lock:
                 self._last_error = str(exc)
@@ -781,15 +779,13 @@ class DictationBridgeController:
             if self._model is None:
                 raise RuntimeError("Model is not loaded")
 
-            start_streaming = getattr(self._model, "start_streaming", None)
-            if config.backend in {"whisper", "willow"} and callable(start_streaming):
+            if config.backend == "willow":
                 capture_sample_rate = 16000
-                # The microphone opens immediately. Streaming backends buffer
-                # incoming PCM internally while their readiness completes in the
-                # background (Willow's TLS + protocol handshake, Whisper's
-                # warmup), so capture must never block on wait_ready(). Blocking
-                # here is what previously dropped the first ~2s of speech.
-                streaming_session = start_streaming()
+                # The microphone opens immediately. Willow buffers incoming PCM
+                # while its TLS + protocol handshake completes in the background,
+                # so capture must never block on wait_ready(). Blocking here is
+                # what previously dropped the first ~2s of speech.
+                streaming_session = self._model.start_streaming()
                 with self._lock:
                     self._active_streaming_session = streaming_session
             else:
@@ -827,8 +823,6 @@ class DictationBridgeController:
                     streaming_session.send_audio(data)
                 except Exception as exc:
                     # Willow gets the whole recording again after the stop.
-                    if config.backend != "willow":
-                        raise
                     live_session_lost = True
                     self._append_diagnostic(
                         f"Willow stopped taking audio; recording continues: {exc}"
@@ -878,37 +872,27 @@ class DictationBridgeController:
                     16000,
                 )
 
-            if config.backend != "willow":
-                with self._lock:
-                    self._transcription_wait_s = (
-                        LOCAL_WAIT_PER_AUDIO_SECOND * len(infer_audio_data) / 32000
-                    )
-
             if streaming_session is not None:
-                # The backend handshake ran concurrently with capture; make sure
-                # it completed (and surface its error) before finalizing. For
-                # Whisper this is instantaneous; for Willow it normally finished
-                # while the user was still speaking.
+                # Willow's handshake ran concurrently with capture; make sure it
+                # completed (and surface its error) before finalizing. Normally it
+                # finished while the user was still speaking.
+                from local_ai_dictation.willow import replay_seconds
+
                 streaming_attempt = 0
                 replay_captured_audio = False
-                willow_finalize = config.backend == "willow"
-                finalize_deadline = None
                 speech = has_probable_speech(
                     infer_audio_data, 16000, vad_mode=config.vad_mode
                 )
-                if willow_finalize:
-                    from local_ai_dictation.willow import replay_seconds
-
-                    replay_s = replay_seconds(len(infer_audio_data))
-                    with self._lock:
-                        self._transcription_wait_s = WILLOW_REPLAYS_ALLOWED * replay_s
-                    finalize_deadline = (
-                        time.monotonic()
-                        + WILLOW_FINALIZE_DEADLINE_S
-                        + WILLOW_REPLAYS_ALLOWED * replay_s
-                    )
-                    self._set_operation_deadline(finalize_deadline)
-                    self._arm_finalize_watchdog(streaming_session, finalize_deadline)
+                replay_s = replay_seconds(len(infer_audio_data))
+                with self._lock:
+                    self._transcription_wait_s = WILLOW_REPLAYS_ALLOWED * replay_s
+                finalize_deadline = (
+                    time.monotonic()
+                    + WILLOW_FINALIZE_DEADLINE_S
+                    + WILLOW_REPLAYS_ALLOWED * replay_s
+                )
+                self._set_operation_deadline(finalize_deadline)
+                self._arm_finalize_watchdog(streaming_session, finalize_deadline)
                 try:
                     if speech and (live_session_lost or session_ended()):
                         # The live session has only part of the audio, so its
@@ -921,8 +905,7 @@ class DictationBridgeController:
                         )
                         replay_captured_audio = True
                     while True:
-                        if willow_finalize:
-                            self._raise_if_finalize_expired(finalize_deadline)
+                        self._raise_if_finalize_expired(finalize_deadline)
                         try:
                             if speech:
                                 recording.attempts += 1
@@ -948,11 +931,7 @@ class DictationBridgeController:
                                 streaming_session = None
                                 transcription = TranscriptionResult(
                                     text=transcript_text,
-                                    device=(
-                                        "cloud"
-                                        if config.backend == "willow"
-                                        else getattr(self._model, "_device", None)
-                                    ),
+                                    device="cloud",
                                     metadata=metadata,
                                 )
                             else:
@@ -968,13 +947,11 @@ class DictationBridgeController:
                                 )
                             break
                         except ModelError as exc:
-                            if willow_finalize and self._finalize_expired(
-                                finalize_deadline
-                            ):
+                            if self._finalize_expired(finalize_deadline):
                                 self._raise_finalize_failure(exc)
                             if (
                                 not self._should_retry_streaming_error(
-                                    config, exc, streaming_attempt
+                                    exc, streaming_attempt
                                 )
                                 or finalize_deadline - time.monotonic()
                                 < replay_s + WILLOW_REPLAY_MARGIN_S
@@ -996,9 +973,12 @@ class DictationBridgeController:
                             replay_captured_audio = True
                             continue
                 finally:
-                    if willow_finalize:
-                        self._set_operation_deadline(None)
+                    self._set_operation_deadline(None)
             else:
+                with self._lock:
+                    self._transcription_wait_s = (
+                        LOCAL_WAIT_PER_AUDIO_SECOND * len(infer_audio_data) / 32000
+                    )
                 recording.attempts = 1
                 transcription, temp_path, _infer_start, _infer_end = self._transcriber(
                     config,
@@ -1129,12 +1109,8 @@ class DictationBridgeController:
         return time.monotonic() < deadline
 
     @staticmethod
-    def _should_retry_streaming_error(
-        config: DictationConfig,
-        error: ModelError,
-        attempt: int,
-    ) -> bool:
-        if config.backend != "willow" or attempt >= WILLOW_STREAMING_RETRY_LIMIT:
+    def _should_retry_streaming_error(error: ModelError, attempt: int) -> bool:
+        if attempt >= WILLOW_STREAMING_RETRY_LIMIT:
             return False
         if error.code != MODEL_TRANSCRIBE_FAILED:
             return False

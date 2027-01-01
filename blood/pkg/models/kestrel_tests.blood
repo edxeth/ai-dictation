@@ -61,7 +61,7 @@ test "status of a packed model reads the decoded checkpoint" {
     }
 }
 
-// Contract: Whisper has no Kestrel checkpoint.
+// Contract: Cohere 2 has no Kestrel checkpoint.
 test "a backend Kestrel does not serve has no checkpoint" {
-    assert checkpoint("whisper") is .None
+    assert checkpoint("cohere") is .None
 }

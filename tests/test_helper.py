@@ -1,8 +1,7 @@
 """The PyTorch helper process, driven through its pipes with fake runtimes.
 
-Only the model libraries are faked: ``main``, ``model.load_engine`` and
-``whisper.WhisperEngine`` are the real ones. The protocol is documented in
-blood/pkg/pyhelper/README.md.
+Only the model libraries are faked: ``main`` and ``model.load_engine`` are the
+real ones. The protocol is documented in blood/pkg/pyhelper/README.md.
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ from pathlib import Path
 import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src"
-LOAD, WARMUP, AUDIO, FINISH, CANCEL, CHECK = 1, 2, 3, 4, 5, 6
+LOAD, WARMUP, TRANSCRIBE, CHECK = 1, 2, 4, 6
 
 KESTREL = """
 import io, types, wave
@@ -40,24 +39,6 @@ torch = types.SimpleNamespace(cuda=cuda)
 model._load_runtime_dependencies = lambda: (Runtime, types.SimpleNamespace, torch)
 model._resolve_model_path = lambda spec: "/cached"
 helper.nvidia_driver_loaded = model.nvidia_driver_loaded = lambda: True
-"""
-
-# Answers with the number of samples of each inference so far.
-WHISPER = """
-import types
-from local_ai_dictation import helper, whisper
-
-class Model:
-    calls = []
-
-    def transcribe(self, audio, **kwargs):
-        self.calls.append((len(audio), kwargs.get("word_timestamps", False)))
-        print("inference", flush=True)
-        return [types.SimpleNamespace(text=f" {self.calls}", words=[])], None
-
-whisper.load_engine = lambda config: whisper.WhisperEngine(
-    Model(), device="cpu" if config.cpu else "cuda", compute_type="", model_id=""
-)
 """
 
 
@@ -87,8 +68,8 @@ class Helper:
         self.send(CHECK, json.dumps({"backend": backend}).encode())
         return self.reply()
 
-    def finish(self, pcm: bytes = b"", *, sample_rate: int = 16000) -> dict:
-        self.send(FINISH, struct.pack("<I", sample_rate) + pcm)
+    def transcribe(self, pcm: bytes, *, sample_rate: int = 16000) -> dict:
+        self.send(TRANSCRIBE, struct.pack("<I", sample_rate) + pcm)
         return self.reply()
 
 
@@ -114,38 +95,23 @@ def test_kestrel_backend_loads_warms_up_and_gets_the_audio_as_mono_pcm16_wav(
     assert helper.load("bark-pro", cpu=True) == {"ok": True, "device": "cpu"}
     helper.send(WARMUP)
     assert helper.reply() == {"ok": True}
-    assert helper.finish(b"\x01\x02\x03\x04", sample_rate=48000) == {
+    assert helper.transcribe(b"\x01\x02\x03\x04", sample_rate=48000) == {
         "ok": True,
         "text": "48000 1 01020304",
     }
-
-
-def test_finish_joins_the_audio_sent_since_the_last_transcript_or_cancel(start_helper):
-    helper = start_helper(KESTREL)
-    helper.load("bark")
-
-    helper.send(AUDIO, b"\x09\x09")
-    helper.send(CANCEL)
-    helper.send(AUDIO, b"\x01\x01")
-    helper.send(AUDIO, b"\x02\x02")
-    first = helper.finish(b"\x03\x03")
-    second = helper.finish(b"\x04\x04")
-
-    assert first["text"] == "16000 1 010102020303"
-    assert second["text"] == "16000 1 0404"
 
 
 def test_transcription_error_keeps_its_code_and_the_helper(start_helper):
     helper = start_helper(KESTREL)
     helper.load("bark")
 
-    assert helper.finish(b"ab") == {
+    assert helper.transcribe(b"ab") == {
         "ok": False,
         "code": "MODEL_TRANSCRIBE_FAILED",
         "kind": "failed",
         "message": "invalid WAV",
     }
-    assert helper.finish(b"\x01\x01")["ok"] is True
+    assert helper.transcribe(b"\x01\x01")["ok"] is True
 
 
 @pytest.mark.parametrize(
@@ -153,7 +119,7 @@ def test_transcription_error_keeps_its_code_and_the_helper(start_helper):
     [
         ("RuntimeError('weights cannot be loaded')", "failed", "weights cannot be"),
         ("type('OutOfMemoryError', (RuntimeError,), {})('x')", "out_of_memory", "x"),
-        # CTranslate2 (Whisper) has no class of its own for it.
+        # CUDA libraries below PyTorch report it without a class of its own.
         ("RuntimeError('CUDA failed: out of memory')", "out_of_memory", "CUDA failed"),
         ("LocalEntryNotFoundError('offline')", "model_missing", "offline"),
     ],
@@ -216,36 +182,6 @@ def test_backend_that_needs_no_pytorch_is_refused(start_helper):
     assert reply["message"] == "Backend does not run on Kestrel: 'cohere'"
 
 
-def test_whisper_takes_a_whole_recording_in_one_inference(start_helper):
-    helper = start_helper(WHISPER)
-    helper.load("whisper")
-
-    # On CUDA a streaming session would first transcribe a window of 4 seconds.
-    assert helper.finish(b"\x01\x00" * 80000)["text"] == "[(80000, False)]"
-
-
-def test_whisper_transcribes_on_cuda_while_the_audio_arrives(start_helper):
-    helper = start_helper(WHISPER)
-    helper.load("whisper")
-
-    helper.send(AUDIO, b"\x01\x00" * 64000)
-    assert helper.process.stderr.readline() == b"inference\n"
-    helper.send(AUDIO, b"\x01\x00" * 100)
-
-    # The window has no words here, so the session falls back to the whole audio.
-    assert helper.finish()["text"] == "[(64000, True), (64100, False)]"
-
-
-def test_whisper_refuses_another_sample_rate(start_helper):
-    helper = start_helper(WHISPER)
-    helper.load("whisper")
-
-    reply = helper.finish(b"\x01\x00", sample_rate=48000)
-
-    assert reply["code"] == "MODEL_TRANSCRIBE_FAILED"
-    assert reply["message"] == "Whisper needs 16000 Hz audio, got 48000 Hz"
-
-
 # Replaces the libraries that the check imports. ``None`` makes an import fail.
 LIBRARIES = """
 import sys, types
@@ -253,7 +189,6 @@ from local_ai_dictation import helper
 cuda = types.SimpleNamespace(is_available=lambda: True, get_device_name=lambda i: "GPU")
 sys.modules.update({
     "torch": types.SimpleNamespace(cuda=cuda),
-    "faster_whisper": types.SimpleNamespace(),
     "kestrel": types.SimpleNamespace(),
     "kestrel.config": types.SimpleNamespace(RuntimeConfig=None),
     "kestrel.models": types.SimpleNamespace(),
@@ -263,36 +198,25 @@ helper.nvidia_driver_loaded = lambda: True
 """
 
 
-@pytest.mark.parametrize("backend", ["whisper", "parakeet"])
 def test_check_reports_ready_libraries_and_the_cuda_device_without_a_load(
-    start_helper, backend
+    start_helper,
 ):
     helper = start_helper(LIBRARIES)
 
-    assert helper.check(backend) == {
+    assert helper.check("parakeet") == {
         "ok": True,
         "import_error": None,
         "cuda": {"available": True, "device_name": "GPU"},
     }
 
 
-# Each backend needs its own library: a broken one must not fail the other.
-@pytest.mark.parametrize(
-    ("missing", "broken", "intact"),
-    [
-        ("faster_whisper", "whisper", "bark"),
-        ("kestrel.models.parakeet_tdt", "bark", "whisper"),
-    ],
-)
-def test_check_names_the_library_that_the_backend_cannot_import(
-    start_helper, missing, broken, intact
-):
+def test_check_names_the_library_that_the_backend_cannot_import(start_helper):
+    missing = "kestrel.models.parakeet_tdt"
     helper = start_helper(LIBRARIES + f"sys.modules[{missing!r}] = None\n")
 
-    error = helper.check(broken)["import_error"]
+    error = helper.check("bark")["import_error"]
     assert error.startswith("MODEL_IMPORT_FAILED: ")
     assert missing in error
-    assert helper.check(intact)["import_error"] is None
 
 
 # Requirement: an unloaded NVIDIA driver is never woken, also not by the check.
@@ -303,7 +227,7 @@ def test_check_does_not_touch_cuda_while_the_driver_is_not_loaded(start_helper):
         + "cuda.is_available = lambda: print('touched CUDA') or True\n"
     )
 
-    assert helper.check("whisper")["cuda"]["available"] is False
+    assert helper.check("bark")["cuda"]["available"] is False
     helper.process.stdin.close()
     assert b"touched CUDA" not in helper.process.stderr.read()
 
@@ -326,7 +250,7 @@ Runtime.forward = hang
 """
     )
     helper.load("bark")
-    helper.send(FINISH, struct.pack("<I", 16000) + b"\x01\x01")
+    helper.send(TRANSCRIBE, struct.pack("<I", 16000) + b"\x01\x01")
     # What a library prints on stdout arrives on stderr.
     assert helper.process.stderr.readline() == b"a library message on stdout\n"
     assert helper.process.stderr.readline() == b"busy\n"
@@ -339,7 +263,7 @@ Runtime.forward = hang
 def test_starting_the_helper_imports_no_model_library():
     code = (
         "import sys, local_ai_dictation.helper\n"
-        "print({'torch', 'numpy', 'kestrel', 'faster_whisper'} & set(sys.modules))"
+        "print({'torch', 'numpy', 'kestrel'} & set(sys.modules))"
     )
     result = subprocess.run(
         [sys.executable, "-c", code],

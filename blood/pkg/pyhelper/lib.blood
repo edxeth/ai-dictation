@@ -1,9 +1,6 @@
-/// Client for the Python helper that runs the PyTorch backends (Whisper and Kestrel).
+/// Client for the Python helper that runs the PyTorch backends (Kestrel).
 /// README.md documents the protocol; `src/local_ai_dictation/helper.py` is the other end.
 namespace lad.pyhelper
-
-/// Audio passed to `Helper.send_audio` while it is recorded has this rate.
-pub const STREAM_SAMPLE_RATE: u32 = 16000
 
 const NS_PER_SECOND: u64 = 1_000_000_000
 /// Time a model may take for each second of audio, on top of `Options.timeout_ns`. It only
@@ -13,9 +10,6 @@ const WAIT_PER_AUDIO_SECOND: u64 = 3
 const EXIT_WAIT_NS: u64 = 5 * NS_PER_SECOND
 /// How long one wait for room in a full pipe lasts. It ends early when the helper exits.
 const WRITE_WAIT_NS: u64 = 1_000_000
-/// The recording waits for `send_audio`. The helper reads all the time, also during an inference, so
-/// one that leaves its pipe full for this long no longer works.
-const STREAM_WAIT_NS: u64 = NS_PER_SECOND
 /// Audio is converted and written in pieces of this many samples, half the smallest pipe.
 const PIECE_SAMPLES: u64 = 16384
 const HEADER_BYTES: u64 = 4
@@ -27,9 +21,7 @@ const TRANSCRIBE_FAILED: str = "MODEL_TRANSCRIBE_FAILED"
 
 const LOAD: u8 = 1
 const WARMUP: u8 = 2
-const AUDIO: u8 = 3
-const FINISH: u8 = 4
-const CANCEL: u8 = 5
+const TRANSCRIBE: u8 = 4
 const CHECK: u8 = 6
 
 @derive(Copy, Eq, Show)
@@ -107,8 +99,6 @@ pub linear struct Helper {
     /// Only a helper that has loaded its backend and owes no reply.
     priv child: Option<std.sys.IoChild>
     priv device: str
-    /// Samples sent since the last `finish`, `transcribe` or `cancel`.
-    priv streamed: u64
     priv out: std.bytes.Bytes
     priv reply: std.bytes.Bytes
 }
@@ -155,7 +145,6 @@ pub fn Helper.new(move options: Options) -> Helper {
         options
         child: .None
         device: ""
-        streamed: 0
         out: std.bytes.Bytes.new()
         reply: std.bytes.Bytes.new()
     }
@@ -178,43 +167,20 @@ pub fn Helper.warmup(mut h: Helper) needs { std.sys.Process } fails { Error } {
     let _ = h.receive(TRANSCRIBE_FAILED, deadline)?
 }
 
-/// Transcribes a whole recording, also when parts of it were sent with `send_audio`:
-/// those are dropped. Whisper takes only 16000 Hz.
+/// Transcribes a whole recording.
 pub fn Helper.transcribe(mut h: Helper, samples: [i16], sample_rate: u32) -> Transcript needs { std.sys.Process } fails { Error } {
-    h.cancel()
     let _ = h.load()?
-    h.conclude(samples, sample_rate)?
-}
-
-/// Passes on 16000 Hz audio while it is recorded. Whisper on CUDA transcribes it meanwhile.
-/// Needs a loaded helper: this does not start one, because a load would hold up the capture. For the
-/// same reason it fails with `TimedOut` after a second.
-pub fn Helper.send_audio(mut h: Helper, samples: [i16]) needs { std.sys.Process } fails { Error } {
-    h.send(TRANSCRIBE_FAILED, AUDIO, [], samples, deadline_after(STREAM_WAIT_NS))?
-    h.streamed += samples.len()
-}
-
-/// Transcribes what `send_audio` passed on. When this or `send_audio` fails, give the whole
-/// recording to `transcribe`.
-pub fn Helper.finish(mut h: Helper) -> Transcript needs { std.sys.Process } fails { Error } {
-    h.conclude([], STREAM_SAMPLE_RATE)?
-}
-
-/// Drops the audio that `send_audio` passed on.
-pub fn Helper.cancel(mut h: Helper) needs { std.sys.Process } {
-    if h.streamed == 0 { return }
-    h.streamed = 0
-    let .Some(child) = std.mem.replace(mut h.child, .None) else { return }
-    match try write_request(mut child, mut h.out, mut h.reply, CANCEL, [], [], deadline_after(h.options.timeout_ns)) {
-        .Ok(_) => h.keep(move child)
-        // Without the helper the audio is gone too.
-        .Err(_) => std.sys.IoChild.abort(move child)
-    }
+    let audio_seconds = samples.len() / sample_rate.to_u64()
+    let deadline = deadline_after(h.options.timeout_ns + audio_seconds * WAIT_PER_AUDIO_SECOND * NS_PER_SECOND)
+    let rate = [sample_rate.to_u8(), (sample_rate >> 8).to_u8(), (sample_rate >> 16).to_u8(), (sample_rate >> 24).to_u8()]
+    h.send(TRANSCRIBE_FAILED, TRANSCRIBE, rate, samples, deadline)?
+    let reply = h.receive(TRANSCRIBE_FAILED, deadline)?
+    Transcript { text: reply.text, device: h.device.clone() }
 }
 
 /// Kills the helper, which frees the memory of the model. It has nothing to save.
 pub fn Helper.close(move h: Helper) needs { std.sys.Process } {
-    let Helper { child, options: _, device: _, streamed: _, out: _, reply: _ } = move h
+    let Helper { child, options: _, device: _, out: _, reply: _ } = move h
     if move child is .Some(c) {
         std.sys.IoChild.abort(move c)
     }
@@ -272,16 +238,6 @@ priv fn Helper.start(mut h: Helper) needs { std.sys.Process } fails { Error } {
     h.send(IMPORT_FAILED, LOAD, request, [], deadline)?
     let reply = h.receive(IMPORT_FAILED, deadline)?
     h.device = reply.device
-}
-
-priv fn Helper.conclude(mut h: Helper, samples: [i16], sample_rate: u32) -> Transcript needs { std.sys.Process } fails { Error } {
-    let audio_seconds = (h.streamed + samples.len()) / sample_rate.to_u64()
-    h.streamed = 0
-    let deadline = deadline_after(h.options.timeout_ns + audio_seconds * WAIT_PER_AUDIO_SECOND * NS_PER_SECOND)
-    let rate = [sample_rate.to_u8(), (sample_rate >> 8).to_u8(), (sample_rate >> 16).to_u8(), (sample_rate >> 24).to_u8()]
-    h.send(TRANSCRIBE_FAILED, FINISH, rate, samples, deadline)?
-    let reply = h.receive(TRANSCRIBE_FAILED, deadline)?
-    Transcript { text: reply.text, device: h.device.clone() }
 }
 
 priv fn Helper.keep(mut h: Helper, move child: std.sys.IoChild) needs { std.sys.Process } {

@@ -2,7 +2,7 @@
 
 This folder holds a port of this app to [Blood](https://github.com/anomalyco/blood), a compiled language. It is **not released**, and nothing installs it. The Python app stays the released app, and the scripts in `integrations/` still call it.
 
-The port builds two programs: `local-ai-dictation`, with the commands of the Python app, and `local-ai-dictation-window`, the desktop window. All nine backends are there. It uses the same config file, saved backend, Willow login, model caches, recordings folder and bridge API as the Python app. It targets Linux and macOS; Windows and WSL are not ported. [ARCHITECTURE.md](ARCHITECTURE.md) describes the design.
+The port builds two programs: `local-ai-dictation`, with the commands of the Python app, and `local-ai-dictation-window`, the desktop window. All eight backends are there. It uses the same config file, saved backend, Willow login, model caches, recordings folder and bridge API as the Python app. It targets Linux and macOS; Windows and WSL are not ported. [ARCHITECTURE.md](ARCHITECTURE.md) describes the design.
 
 ## What it needs to build
 
@@ -44,7 +44,7 @@ blood/build/local-ai-dictation bridge-toggle --port 8766
 
 ## Python for the PyTorch backends
 
-Whisper, Parakeet Redux, Bark 3.0 and Bark 3.0 Pro still run in Python, and so does Parakeet Ultra on CUDA. For them the program starts `local_ai_dictation.helper` with the Python at `$LOCAL_AI_DICTATION_PYTHON` (a path, not a bare name), else at `~/.local/share/local-ai-dictation/venv/bin/python` (or under `$XDG_DATA_HOME`). This Python needs the package from [Install](../README.md#install). For a checkout, one link is enough:
+Parakeet Redux, Bark 3.0 and Bark 3.0 Pro still run in Python, and so does Parakeet Ultra on CUDA. For them the program starts `local_ai_dictation.helper` with the Python at `$LOCAL_AI_DICTATION_PYTHON` (a path, not a bare name), else at `~/.local/share/local-ai-dictation/venv/bin/python` (or under `$XDG_DATA_HOME`). This Python needs the package from [Install](../README.md#install). For a checkout, one link is enough:
 
 ```bash
 mkdir -p ~/.local/share/local-ai-dictation
@@ -64,13 +64,12 @@ The models are not faster, because both apps run the same ones. Commands start f
 | Microphone start to first sample | 55 ms | 81 ms |
 | Idle bridge with tstt | 117 MB | 701 MB |
 | Idle bridge with Cohere 2 Nano | 364 MB | 935 MB |
-| Idle bridge with Whisper | 1313 MB | 1290 MB |
 
 These numbers are from 2026-12-27 and 2026-12-28, on a busy laptop with a Ryzen 7 5800H and an RTX 3060. Compare the two columns only.
 
 ## What was tested
 
-`make blood-check` runs the tests without a real microphone, model, clipboard, or Willow account. The port was also compared with Python on the same commands, bridge requests, and recordings. Whisper, Parakeet Ultra, Bark 3.0 Pro, Cohere 2, Cohere 2 Nano, and tstt gave the same text as Python for the same audio.
+`make blood-check` runs the tests without a real microphone, model, clipboard, or Willow account. The port was also compared with Python on the same commands, bridge requests, and recordings. Parakeet Ultra, Bark 3.0 Pro, Cohere 2, Cohere 2 Nano, and tstt gave the same text as Python for the same audio.
 
 ## What was not tested
 
@@ -96,7 +95,6 @@ These numbers are from 2026-12-27 and 2026-12-28, on a busy laptop with a Ryzen 
 **Bridge and models**
 
 - The first model start after an installation or an NVIDIA driver update takes longer (16 to 18 s for the Cohere models on the NVIDIA GPU), because the warm-up also compiles the shaders. Otherwise the first dictation would wait for them.
-- Whisper gets the whole recording after the stop. Python also streams to it during the recording. That saved 10 to 40 ms for a recording of 5 s and cost about 350 ms for one of 10 s.
 - One tstt process serves all recordings and stays loaded while the app runs. Python starts one for each recording.
 - The paste talks to Hyprland's socket, and uses `hyprctl` only when nobody answers there. When Hyprland refuses the shortcut, `paste_dispatched_at` stays empty; Python can report a paste that Hyprland refused.
 - The bridge refuses web pages, which the Python bridge serves. It answers with status 403 to every request with an `Origin` header, to every request whose `Sec-Fetch-Site` header is not `none` or `same-origin`, and to every request whose `Host` is not `localhost`, `127.*.*.*` or `[::1]` with the port of the bridge. A request without `Host` is served. So the Electrobun window does not work with this bridge. If `--host` gives it an address that is not a loopback one, only the commands of this program can use it there, not the window, the scripts and curl.

@@ -4,7 +4,7 @@ The Python app in `src/` is ported to [Blood](https://github.com/anomalyco/blood
 
 ## Decisions of the user (2026-12-27)
 
-- Backends that need PyTorch (Whisper, Parakeet Redux, Bark 3.0, Bark 3.0 Pro, and Parakeet Ultra on CUDA) stay available through a small Python helper process. The Blood app owns everything else.
+- Backends that need PyTorch (Parakeet Redux, Bark 3.0, Bark 3.0 Pro, and Parakeet Ultra on CUDA) stay available through a small Python helper process. The Blood app owns everything else.
 - The desktop window is rewritten in Blood UI, to replace the Electrobun app.
 - The tray icon is our own and works with any bar that follows the StatusNotifierItem standard. Integrations must not assume Waybar.
 - Target platforms are Linux and macOS. Windows and WSL are out of scope. The macOS code is written without a Mac and stays marked UNTESTED until someone runs it on one.
@@ -26,7 +26,7 @@ A package `lad.<name>` is in `pkg/<name>`.
 | `lad.models` | download and lookup in the Hugging Face cache | `model.py` (cache parts) |
 | `lad.tstt` | installs and runs the tstt program | `tstt.py` |
 | `lad.willow` | Willow sign-in, login file and streaming | `willow.py` |
-| `lad.pyhelper` | client of the Python helper, `src/local_ai_dictation/helper.py` | `whisper.py`, `bark_format.py` and the Kestrel part of `model.py` stay in Python behind it |
+| `lad.pyhelper` | client of the Python helper, `src/local_ai_dictation/helper.py` | `bark_format.py` and the Kestrel part of `model.py` stay in Python behind it |
 | `lad.output` | text and JSON output, clipboard, paste | `output.py`, paste part of `bridge.py` |
 | `lad.recordings` | keeps the audio of dictations on disk | `recordings.py` |
 | `lad.tray` | tray icon | tray of the Electrobun app |

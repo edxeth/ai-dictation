@@ -95,10 +95,12 @@ def _no_kbi_traceback(exc_type, exc, tb) -> None:
 sys.excepthook = _no_kbi_traceback
 
 
-HELP_DESC = "AI Dictation with selectable Whisper, Parakeet, Bark, or Willow backends."
+HELP_DESC = (
+    "AI Dictation with selectable Parakeet, Bark, Cohere, tstt, or Willow backends."
+)
 HELP_EPILOG = """Examples:
   local-ai-dictation dictation
-  local-ai-dictation dictation --backend whisper
+  local-ai-dictation dictation --backend parakeet
   local-ai-dictation dictation --debug
   local-ai-dictation dictation --cpu
   local-ai-dictation dictation --list-devices
@@ -333,8 +335,6 @@ def _load_runtime_dependencies(backend: str, debug: bool):
     try:
         if backend in MODEL_ENGINE_BACKENDS:
             runtime_module = importlib.import_module("local_ai_dictation.model")
-        elif backend == "whisper":
-            runtime_module = importlib.import_module("faster_whisper")
         elif backend == "willow":
             runtime_module = importlib.import_module("local_ai_dictation.willow")
         else:
@@ -851,25 +851,7 @@ def _load_model(
     start = time.perf_counter()
     try:
         with load_ctx:
-            if config.backend == "whisper":
-                from local_ai_dictation.whisper import WHISPER_MODEL_ID, WhisperEngine
-
-                use_cuda = (
-                    nvidia_driver_loaded()
-                    and torch_module.cuda.is_available()
-                    and not config.cpu
-                )
-                device = "cuda" if use_cuda else "cpu"
-                compute_type = "float16" if use_cuda else "int8"
-                model = WhisperEngine(
-                    runtime_module.WhisperModel(
-                        WHISPER_MODEL_ID, device=device, compute_type=compute_type
-                    ),
-                    device=device,
-                    compute_type=compute_type,
-                    model_id=WHISPER_MODEL_ID,
-                )
-            elif config.backend in MODEL_ENGINE_BACKENDS:
+            if config.backend in MODEL_ENGINE_BACKENDS:
                 model = runtime_module.load_engine(config)
                 # Cohere's "dgpu" is the NVIDIA GPU over Vulkan, not CUDA:
                 # torch holds none of its memory.
@@ -1078,9 +1060,7 @@ def run_dictation(args: argparse.Namespace) -> int:
     if _shutdown_event.is_set():
         return int(ExitCode.OK)
 
-    if config.backend == "whisper":
-        print("🚀 LOCAL AI DICTATION · WHISPER DISTIL LARGE V3.5", file=status_stream)
-    elif config.backend in MODEL_ENGINE_BACKENDS:
+    if config.backend in MODEL_ENGINE_BACKENDS:
         label = BACKEND_LABELS[config.backend].upper()
         print(f"🚀 LOCAL AI DICTATION · {label}", file=status_stream)
     else:
@@ -1104,12 +1084,7 @@ def run_dictation(args: argparse.Namespace) -> int:
                 f"Model device: {getattr(model, '_device', 'unknown')}",
                 file=status_stream,
             )
-        if config.backend == "whisper":
-            print(
-                f"Compute type: {getattr(model, '_compute_type', 'unknown')}",
-                file=status_stream,
-            )
-        elif use_cuda and nvidia_driver_loaded():
+        if use_cuda and nvidia_driver_loaded():
             capability = torch_module.cuda.get_device_capability()
             print(
                 f"CUDA capability: {capability[0]}.{capability[1]}", file=status_stream

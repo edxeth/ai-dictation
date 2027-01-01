@@ -30,8 +30,8 @@ priv fn Desk.open(n: u64, height: f32 = 1080.0) -> Desk needs { ui.WindowHost, N
     let history: Vec<Item> = []
     for i in 0..n { history.push(Item { id: "tx-$i", caption: "4:00:00 PM", text: "Transcript $i" }) }
     post_event(desk.events, desk.bell, .Seen {
-        session: Session { phase: .Idle, model_loaded: true, running: .Some(.Whisper), history: move history }
-        saved: .Whisper
+        session: Session { phase: .Idle, model_loaded: true, running: .Some(.Parakeet), history: move history }
+        saved: .Parakeet
     })
     desk.run()
     desk
@@ -214,8 +214,8 @@ priv fn Desk.log(mut d: Desk, n: u64) needs { ui.WindowHost, Native } {
     let lines: Vec<str> = []
     for i in 0..n { lines.push("line $i") }
     post_event(d.events, d.bell, .Seen {
-        session: Session { phase: .Idle, model_loaded: true, running: .Some(.Whisper), history: d.state.session.history.clone(), log: move lines }
-        saved: .Whisper
+        session: Session { phase: .Idle, model_loaded: true, running: .Some(.Parakeet), history: d.state.session.history.clone(), log: move lines }
+        saved: .Parakeet
     })
     d.run()
 }
@@ -323,7 +323,7 @@ test "a hidden window stays open, follows the bridge, and answers again when it 
         hide(d.events, d.bell)
         d.run()
         assert !d.state.visible && d.runner.is_open(ui.app.MAIN)
-        post_event(d.events, d.bell, .Lost { reason: "gone", saved: .Whisper })
+        post_event(d.events, d.bell, .Lost { reason: "gone", saved: .Parakeet })
         d.run()
         assert !d.state.connected()
         show(d.events, d.bell)
@@ -601,7 +601,7 @@ test "Tab and Shift+Tab show the whole entry whose copy button has the focus" {
                 for _ in 0..(i % 3) * 5 { text.push(" with more words") }
                 history.push(Item { id: "tx-$i", caption: "4:00:00 PM", text })
             }
-            post_event(d.events, d.bell, .Seen { session: Session { phase: .Idle, model_loaded: true, history: move history }, saved: .Whisper })
+            post_event(d.events, d.bell, .Seen { session: Session { phase: .Idle, model_loaded: true, history: move history }, saved: .Parakeet })
             d.run()
             for _ in 0..3 { d.key(ui.engine.HOST_KEY_TAB) }
             for i in 0..10u64 {
@@ -650,7 +650,7 @@ test "the bridge address, its command, the log and a transcript can be selected 
         let details = page_id().child("details")
         let texts: Vec<(ui.Id, str)> = [
             (details.child("url"), "http://127.0.0.1:9001"),
-            (details.child("command").child("text"), "local-ai-dictation bridge --host 127.0.0.1 --port 9001 --backend whisper"),
+            (details.child("command").child("text"), "local-ai-dictation bridge --host 127.0.0.1 --port 9001 --backend parakeet"),
             (log_id().child("text"), "line 0\nline 1\nline 2\nline 3"),
             (logbook_id().child("tx-1").child("body"), "Transcript 1"),
         ]
@@ -743,7 +743,7 @@ test "text with Hebrew, emoji and broken lines is copied as it was written" {
         let d = Desk.open(0)
         defer Desk.close(move d)
         let text = "Version 2.5 👩‍💻: שלום לכולם. הפגישה נדחתה ליום חמישי בשעה 10, נא לאשר הגעה.\n\nThe  last line."
-        post_event(d.events, d.bell, .Seen { session: Session { phase: .Idle, history: [Item { id: "a", caption: "4:00:00 PM", text: text.clone() }] }, saved: .Whisper })
+        post_event(d.events, d.bell, .Seen { session: Session { phase: .Idle, history: [Item { id: "a", caption: "4:00:00 PM", text: text.clone() }] }, saved: .Parakeet })
         d.run()
         let _ = d.runner.with_window(ui.app.MAIN) { mut w =>
             register_fonts(mut w, mut d.state.glyphs)

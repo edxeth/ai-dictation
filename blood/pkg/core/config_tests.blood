@@ -30,7 +30,7 @@ priv fn set_env(field: str, value: str) needs { std.sys.Env.TestControl } {
 test "without any source the defaults apply" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         let c = resolve_config(Overrides {})?
-        assert c.backend == Backend.Whisper
+        assert c.backend == Backend.CohereNano
         assert !c.cpu
         assert c.input_device.is_none()
         assert !c.vad
@@ -73,7 +73,7 @@ test "the saved backend applies until a source names another" {
 test "an unknown backend in the config file is refused by name, also when it's overridden" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         write_config("backend = \"bark-ultra\"\n")?
-        let refused = try { let _ = resolve_config(Overrides { backend: .Some(.Whisper) })?; "" } catch {
+        let refused = try { let _ = resolve_config(Overrides { backend: .Some(.Parakeet) })?; "" } catch {
             InvalidValue { value, .. } => value
             _ => ?
         }
@@ -125,7 +125,7 @@ test "the config file overrides the defaults" {
 test "the environment overrides the config file" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         write_config(FULL_FILE)?
-        set_env("BACKEND", "whisper")
+        set_env("BACKEND", "tstt")
         set_env("CPU", "1")
         set_env("INPUT_DEVICE", "9")
         set_env("VAD", "true")
@@ -137,7 +137,7 @@ test "the environment overrides the config file" {
         set_env("CLIPBOARD", "0")
         set_env("DEBUG", "yes")
         let c = resolve_config(Overrides {})?
-        assert c.backend == Backend.Whisper
+        assert c.backend == Backend.Tstt
         assert c.cpu
         assert c.input_device == .Some(.Index(9))
         assert c.vad
@@ -154,7 +154,7 @@ test "the environment overrides the config file" {
 test "the command line overrides the environment" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         write_config(FULL_FILE)?
-        set_env("BACKEND", "whisper")
+        set_env("BACKEND", "tstt")
         set_env("CPU", "0")
         set_env("INPUT_DEVICE", "9")
         set_env("VAD", "false")

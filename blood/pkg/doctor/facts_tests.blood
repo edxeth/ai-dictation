@@ -77,9 +77,9 @@ test "only a PyTorch backend starts the helper, and a helper that cannot start i
         for backend in lad.core.BACKENDS {
             let found = ask_python(backend, ["/nonexistent/python"])
             assert !found.cuda.available
-            assert found.import_error.is_some() == (backend == .Whisper || backend.is_kestrel())
+            assert found.import_error.is_some() == backend.is_kestrel()
         }
-        let error = ask_python(.Whisper, ["/nonexistent/python"]).import_error ?? ""
+        let error = ask_python(.Bark, ["/nonexistent/python"]).import_error ?? ""
         assert error.starts_with("MODEL_IMPORT_FAILED: Could not start the Python helper /nonexistent/python")
     }
 }
@@ -90,7 +90,6 @@ test "an unchecked model is only named" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Fixed(home()?), std.os.Libc, lad.willow.Native } {
         assert std.json.encode(model(.Bark, false, .None)?) == r#"{"checked":false,"cache_present":null,"model_id":"ConwayResearch/Underdog-Bark-3.0","backend":"bark"}"#
         assert text(model(.CohereNano, false, .None)?, "model_id") == "handy-computer/cohere-transcribe-2.0-nano-gguf"
-        assert text(model(.Whisper, false, .None)?, "model_id") == "deepdml/faster-distil-whisper-large-v3.5"
         assert text(model(.Willow, false, .None)?, "model_id") == "willow/frontier-auto"
     }
 }

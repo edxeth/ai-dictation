@@ -12,7 +12,6 @@ after="$("$CLI" backend get)"
 printf '%s before=%s after=%s\n' "$(date --iso-8601=seconds)" "$before" "$after" >> "$LOG_FILE"
 
 case "$after" in
-  whisper) label="Whisper" ;;
   parakeet) label="Parakeet Ultra" ;;
   parakeet-redux) label="Parakeet Redux" ;;
   bark) label="Bark 3.0" ;;

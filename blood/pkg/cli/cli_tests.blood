@@ -22,7 +22,7 @@ test "every --backend option takes every backend" {
 }
 
 test "a refused command line says why in argparse's words, with status 2" {
-    let ids = "whisper, parakeet, parakeet-redux, bark, bark-pro, cohere, cohere-nano, tstt, willow"
+    let ids = "parakeet, parakeet-redux, bark, bark-pro, cohere, cohere-nano, tstt, willow"
     for (arguments, words) in [
         ("backend set bark-ultra", "local-ai-dictation backend: error: argument backend_name: invalid choice: 'bark-ultra' (choose from $ids)")
         ("bridge --backend nope", "local-ai-dictation bridge: error: argument --backend: invalid choice: 'nope' (choose from $ids)")
@@ -64,7 +64,7 @@ test "--help after an option without a command shows the page with examples" {
     let own = refusal(["--debug", "--help"])
     assert own.status == 0
     assert own.text.starts_with("usage: local-ai-dictation dictation [-h]\n")
-    assert own.text.contains("\n\nAI Dictation with selectable Whisper, Parakeet, Bark, or Willow backends.\n\noptions:\n")
+    assert own.text.contains("\n\nAI Dictation with selectable Parakeet, Bark, Cohere, tstt, or Willow backends.\n\noptions:\n")
     assert last_line(own).trim() == "local-ai-dictation dictation --input-device 2"
     assert !refusal(["dictation", "--debug", "--help"]).text.contains("Examples:")
 }
@@ -160,8 +160,9 @@ test "backend get, set and toggle print the selection and save it" {
         std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Process.Test
     } {
         std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
-        assert run_backend(["backend", "toggle", "--json"])? == "{\"backend\": \"parakeet\", \"state_path\": \"/state/local-ai-dictation/backend.json\"}\n"
-        assert run_backend(["backend", "get"])? == "parakeet\n"
+        // Without a saved backend the cycle goes on from the default, Cohere 2 Nano.
+        assert run_backend(["backend", "toggle", "--json"])? == "{\"backend\": \"tstt\", \"state_path\": \"/state/local-ai-dictation/backend.json\"}\n"
+        assert run_backend(["backend", "get"])? == "tstt\n"
         assert run_backend(["backend", "set", "bark-pro"])? == "bark-pro\n"
         assert lad.core.get_backend()? == .BarkPro
     }
@@ -322,7 +323,7 @@ priv fn load_error(backend: lad.core.Backend, broken: bool) -> str needs { std.s
 test "a PyTorch backend without its Python fails to load and names the variable to set" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("HOME", "/home/me")
-        for b in [lad.core.Backend.Whisper, lad.core.Backend.BarkPro] {
+        for b in [lad.core.Backend.ParakeetRedux, lad.core.Backend.BarkPro] {
             assert load_error(b, false)?.contains("/home/me/.local/share/local-ai-dictation/venv/bin/python does not exist. Set LOCAL_AI_DICTATION_PYTHON")
         }
         // It runs without Python where CUDA is not usable.
@@ -332,7 +333,7 @@ test "a PyTorch backend without its Python fails to load and names the variable 
         std.sys.Env.Test.set("LOCAL_AI_DICTATION_PYTHON", "/venv/python")
         std.sys.Fs.make_dir_all("/venv")?
         std.sys.write_text("/venv/python", "")?
-        assert load_error(.Whisper, false)? == ""
+        assert load_error(.Bark, false)? == ""
     }
 }
 
@@ -342,10 +343,10 @@ test "only a path names the Python of the helper, and backends without Python do
         std.sys.Env.Test.set("LOCAL_AI_DICTATION_PYTHON", "python3")
         for b in lad.core.BACKENDS {
             let refused = (try python_path(b)).err()
-            assert refused.is_some() == (b == .Whisper || b.is_kestrel())
+            assert refused.is_some() == b.is_kestrel()
             if refused is .Some(e) { assert e.what.contains("LOCAL_AI_DICTATION_PYTHON") && e.what.contains("path") && e.value == "python3" }
         }
         std.sys.Env.Test.set("LOCAL_AI_DICTATION_PYTHON", ".venv/bin/python")
-        assert python_path(.Whisper)? == ".venv/bin/python"
+        assert python_path(.Bark)? == ".venv/bin/python"
     }
 }

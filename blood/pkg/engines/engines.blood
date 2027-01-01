@@ -33,10 +33,7 @@ const END_WAIT_S: i64 = 2
 /// of its `provide`, and starts nothing before `load`. Leaving the `provide` waits for a call that
 /// still runs.
 ///
-/// Only Willow takes audio while it is recorded. The Python app streams to Whisper too, but the model
-/// works on windows of 30 s, so the shorter windows of its stream save little for a short recording, and
-/// cost 0.35 s for one of 10 s. In a longer one they soon disagree, and then everything is transcribed at
-/// the stop anyway.
+/// Only Willow takes audio while it is recorded.
 pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
     std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc,
     lad.tcpp.Native, lad.willow.Native

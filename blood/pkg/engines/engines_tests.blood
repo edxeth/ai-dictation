@@ -66,7 +66,6 @@ priv fn cache_checkpoints(home: str) needs { std.sys.Fs } fails { std.sys.IoErro
     let commit = "73175eb7aeb0d82f1e2a6b53b3aabc10a90bcd0b"
     let kestrel = ["config.json", "tokenizer.json", "model.safetensors", "ternary.json"]
     for (repo, revision, names) in [
-        ("deepdml--faster-distil-whisper-large-v3.5", commit.clone(), ["config.json", "preprocessor_config.json", "model.bin", "tokenizer.json", "vocabulary.json"].to_vec()),
         ("moondream--parakeet-redux", commit.clone(), kestrel.to_vec()),
         ("ConwayResearch--Underdog-Bark-3.0", "85db2ad18ab41e534a222ee253c29191d77ed919", ["model.bark"].to_vec()),
         ("ConwayResearch--Underdog-Bark-3.0-Pro", "4b5c51e04aa8d16dda9ecdff71bc29f7360149e4", kestrel.to_vec()),
@@ -130,7 +129,6 @@ test "each backend loads the engine that the Python app chooses" {
         let cohere = missing("Cohere Transcribe 2", "cohere-transcribe-2.0-gguf")
         let nano = missing("Cohere Transcribe 2 Nano", "cohere-transcribe-2.0-nano-gguf")
         for (backend, with_cuda, without_cuda) in [
-            (lad.core.Backend.Whisper, "whisper heard 3, warmed 1 on cuda", "whisper heard 3, warmed 1 on cpu"),
             (lad.core.Backend.Parakeet, "parakeet heard 3, warmed 1 on cuda", ultra.clone()),
             (lad.core.Backend.ParakeetRedux, "parakeet-redux heard 3, warmed 1 on cuda", "parakeet-redux heard 3, warmed 1 on cpu"),
             (lad.core.Backend.Bark, "bark heard 3, warmed 1 on cuda", "bark heard 3, warmed 1 on cpu"),
@@ -164,7 +162,7 @@ test "the NVIDIA driver is offered to transcribe.cpp only for a backend that use
         std.sys.Fs.make_dir_all("/proc")?
         for file in [radeon.clone(), nvidia.clone()] { std.sys.write_text(file, "{}")? }
         std.sys.write_text("/proc/modules", "nvidia 1 0 - Live 0x0\n")?
-        for backend in [lad.core.Backend.Whisper, .ParakeetRedux, .Bark, .BarkPro, .Tstt, .Willow] {
+        for backend in [lad.core.Backend.ParakeetRedux, .Bark, .BarkPro, .Tstt, .Willow] {
             assert chosen(backend, false)? == " "
         }
         assert chosen(.Parakeet, false)? == "vulkan $radeon"
@@ -197,7 +195,6 @@ test "a missing PyTorch model is looked up under its own name" {
         defer std.test.TempDir.close_quiet(move tmp)
         let home = tmp.path()
         for (backend, repo) in [
-            (lad.core.Backend.Whisper, "deepdml/faster-distil-whisper-large-v3.5"),
             (lad.core.Backend.ParakeetRedux, "moondream/parakeet-redux"),
             (lad.core.Backend.Bark, "ConwayResearch/Underdog-Bark-3.0"),
             (lad.core.Backend.BarkPro, "ConwayResearch/Underdog-Bark-3.0-Pro"),
@@ -263,14 +260,13 @@ priv fn open_gate(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.close(std.sys.Fs.open(path, .Truncate)?)?
 }
 
-// Requirement: Whisper and Kestrel get the whole recording after the stop. Python also streams to
-// Whisper; that made a recording of 10 s about 0.4 s slower. The device is known once the model is loaded.
-test "Whisper and Kestrel take only whole recordings" {
+// Requirement: Kestrel gets the whole recording after the stop. The device is known once the model is loaded.
+test "Kestrel backends take only whole recordings" {
     provide { std.sys.Host, std.os.Libc, lad.tcpp.Live, lad.willow.Native } {
         let tmp = std.test.TempDir.with_prefix("lad-engines")?
         defer std.test.TempDir.close_quiet(move tmp)
         cache_checkpoints(tmp.path())?
-        for backend in [lad.core.Backend.Whisper, .BarkPro] {
+        for backend in [lad.core.Backend.ParakeetRedux, .BarkPro] {
             provide { Selected(Options { cpu: true, ..options_in(tmp.path(), backend, "")? }) } {
                 assert lad.core.Engine.device() is .None
                 lad.core.Engine.load()?

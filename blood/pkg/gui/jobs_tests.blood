@@ -80,11 +80,11 @@ test "the tray shows the start, a recording, a transcription, a failure and a lo
     let s = State.new(Settings { bridge_url: "", hotkey: "" })
     assert s.tray_status() == .Starting
     for (phase, status) in [(Phase.Recording, lad.tray.Status.Recording), (.Transcribing, .Transcribing), (.Error, .Error), (.Starting, .Starting), (.Idle, .Idle)] {
-        let _ = s.observe(.Seen { session: Session { phase }, saved: .Whisper })
+        let _ = s.observe(.Seen { session: Session { phase }, saved: .Parakeet })
         assert s.tray_status() == status
     }
-    let _ = s.observe(.Seen { session: Session { phase: .Idle, model_loading: true }, saved: .Whisper })
+    let _ = s.observe(.Seen { session: Session { phase: .Idle, model_loading: true }, saved: .Parakeet })
     assert s.tray_status() == .Starting
-    let _ = s.observe(.Lost { reason: "refused", saved: .Whisper })
+    let _ = s.observe(.Lost { reason: "refused", saved: .Parakeet })
     assert s.tray_status() == .Offline
 }

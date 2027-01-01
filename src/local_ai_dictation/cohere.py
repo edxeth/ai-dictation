@@ -16,7 +16,7 @@ from typing import Any
 from local_ai_dictation import gguf
 from local_ai_dictation.errors import MODEL_IMPORT_FAILED, ModelError
 
-# English, as for Whisper; "clean" drops fillers and repetitions.
+# English; "clean" drops fillers and repetitions.
 RUN_OPTIONS = {"language": "en", "transcript_style": "clean"}
 # Result metadata key and value when the NVIDIA GPU had too little free memory
 # and the model runs on the Radeon or the CPU instead.

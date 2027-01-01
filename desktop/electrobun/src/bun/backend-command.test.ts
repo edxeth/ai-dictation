@@ -26,7 +26,6 @@ describe("backend bridge command", () => {
 
 describe("persisted backend", () => {
   test.each([
-    "whisper",
     "parakeet",
     "parakeet-redux",
     "bark",
@@ -53,7 +52,7 @@ describe("persisted backend", () => {
       try {
         const path = join(directory, "backend.json");
         writeFileSync(path, contents);
-        expect(readPreferredBackend(path)).toBe("whisper");
+        expect(readPreferredBackend(path)).toBe("cohere-nano");
       } finally {
         rmSync(directory, { recursive: true });
       }
@@ -63,7 +62,7 @@ describe("persisted backend", () => {
   test("falls back when no selection was saved", () => {
     const directory = mkdtempSync(join(tmpdir(), "dictation-backend-"));
     try {
-      expect(readPreferredBackend(join(directory, "missing.json"))).toBe("whisper");
+      expect(readPreferredBackend(join(directory, "missing.json"))).toBe("cohere-nano");
     } finally {
       rmSync(directory, { recursive: true });
     }

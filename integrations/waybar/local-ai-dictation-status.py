@@ -22,7 +22,6 @@ ASSET_DIR = Path(os.environ.get("LOCAL_AI_DICTATION_ASSET_DIR", "/nonexistent"))
 # Matches BACKEND_LABELS in src/local_ai_dictation/backend_state.py; this script
 # runs standalone from the Waybar config, outside the package environment.
 BACKEND_LABELS = {
-    "whisper": "Whisper",
     "parakeet": "Parakeet Ultra",
     "parakeet-redux": "Parakeet Redux",
     "bark": "Bark 3.0",
@@ -32,6 +31,7 @@ BACKEND_LABELS = {
     "tstt": "tstt",
     "willow": "Willow",
 }
+DEFAULT_BACKEND = "cohere-nano"
 START_CUE = ASSET_DIR / "session-start.wav"
 COMPLETE_CUE = ASSET_DIR / "session-complete.wav"
 
@@ -39,14 +39,14 @@ COMPLETE_CUE = ASSET_DIR / "session-complete.wav"
 def preferred_backend() -> str:
     try:
         payload = json.loads(BACKEND_STATE_PATH.read_text(encoding="utf-8"))
-        backend = str(payload.get("backend") or "whisper").strip().lower()
+        backend = str(payload.get("backend") or DEFAULT_BACKEND).strip().lower()
     except Exception:
-        backend = "whisper"
-    return backend if backend in BACKEND_LABELS else "whisper"
+        backend = DEFAULT_BACKEND
+    return backend if backend in BACKEND_LABELS else DEFAULT_BACKEND
 
 
 def backend_label(value: str) -> str:
-    return BACKEND_LABELS.get(value, "Whisper")
+    return BACKEND_LABELS.get(value, BACKEND_LABELS[DEFAULT_BACKEND])
 
 
 def read_last_state() -> str | None:

@@ -23,7 +23,7 @@ def _parse(argv: list[str]):
 def test_defaults_apply_when_no_overrides(tmp_path):
     config = resolve_config(_parse([]), env={}, config_path=tmp_path / "missing.toml")
 
-    assert config.backend == "whisper"
+    assert config.backend == "cohere-nano"
     assert config.cpu is False
     assert config.input_device is None
     assert config.vad is False
@@ -98,7 +98,7 @@ def test_config_file_overrides_defaults(tmp_path):
     config_path = tmp_path / "config.toml"
     config_path.write_text(
         """
-        backend = "whisper"
+        backend = "parakeet"
         cpu = true
         input_device = "USB Mic"
         vad = true
@@ -116,7 +116,7 @@ def test_config_file_overrides_defaults(tmp_path):
 
     config = resolve_config(_parse([]), env={}, config_path=config_path)
 
-    assert config.backend == "whisper"
+    assert config.backend == "parakeet"
     assert config.cpu is True
     assert config.input_device == "USB Mic"
     assert config.vad is True
@@ -133,7 +133,7 @@ def test_environment_overrides_config_file(tmp_path):
     config_path = tmp_path / "config.toml"
     config_path.write_text(
         """
-        backend = "whisper"
+        backend = "parakeet"
         cpu = false
         input_device = "USB Mic"
         vad = false
@@ -149,7 +149,7 @@ def test_environment_overrides_config_file(tmp_path):
         encoding="utf-8",
     )
     env = {
-        "LOCAL_AI_DICTATION_BACKEND": "whisper",
+        "LOCAL_AI_DICTATION_BACKEND": "bark",
         "LOCAL_AI_DICTATION_CPU": "1",
         "LOCAL_AI_DICTATION_INPUT_DEVICE": "9",
         "LOCAL_AI_DICTATION_VAD": "true",
@@ -164,7 +164,7 @@ def test_environment_overrides_config_file(tmp_path):
 
     config = resolve_config(_parse([]), env=env, config_path=config_path)
 
-    assert config.backend == "whisper"
+    assert config.backend == "bark"
     assert config.cpu is True
     assert config.input_device == 9
     assert config.vad is True
@@ -181,7 +181,7 @@ def test_cli_overrides_environment(tmp_path):
     config_path = tmp_path / "config.toml"
     config_path.write_text(
         """
-        backend = "whisper"
+        backend = "parakeet"
         cpu = false
         input_device = "USB Mic"
         vad = false
@@ -197,7 +197,7 @@ def test_cli_overrides_environment(tmp_path):
         encoding="utf-8",
     )
     env = {
-        "LOCAL_AI_DICTATION_BACKEND": "whisper",
+        "LOCAL_AI_DICTATION_BACKEND": "bark",
         "LOCAL_AI_DICTATION_CPU": "0",
         "LOCAL_AI_DICTATION_INPUT_DEVICE": "9",
         "LOCAL_AI_DICTATION_VAD": "false",
@@ -213,7 +213,7 @@ def test_cli_overrides_environment(tmp_path):
     args = _parse(
         [
             "--backend",
-            "whisper",
+            "tstt",
             "--cpu",
             "--input-device",
             "Studio Mic",
@@ -234,7 +234,7 @@ def test_cli_overrides_environment(tmp_path):
     )
     config = resolve_config(args, env=env, config_path=config_path)
 
-    assert config.backend == "whisper"
+    assert config.backend == "tstt"
     assert config.cpu is True
     assert config.input_device == "Studio Mic"
     assert config.vad is True

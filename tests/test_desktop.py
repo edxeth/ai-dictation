@@ -13,7 +13,7 @@ from local_ai_dictation.cli import main
 
 @pytest.fixture(autouse=True)
 def _isolate_persisted_backend(monkeypatch):
-    monkeypatch.setattr(desktop, "get_backend", lambda: "whisper")
+    monkeypatch.setattr(desktop, "get_backend", lambda: "bark")
 
 
 class _FakeCompletedProcess:
@@ -381,7 +381,7 @@ def test_build_gui_environment_sets_native_log_paths(monkeypatch, tmp_path: Path
     assert env["LOCAL_AI_DICTATION_BRIDGE_URL"] == "http://127.0.0.1:8765"
     assert (
         env["LOCAL_AI_DICTATION_BRIDGE_COMMAND"]
-        == "local-ai-dictation bridge --host 127.0.0.1 --port 8765 --backend whisper"
+        == "local-ai-dictation bridge --host 127.0.0.1 --port 8765 --backend bark"
     )
     assert env["LOCAL_AI_DICTATION_HOTKEY"] == "Super+R"
     assert env["LOCAL_AI_DICTATION_GUI_LOG_PATH"].endswith(
@@ -392,18 +392,18 @@ def test_build_gui_environment_sets_native_log_paths(monkeypatch, tmp_path: Path
     )
 
 
-def test_build_gui_environment_includes_whisper_backend_in_default_bridge_command(
+def test_build_gui_environment_includes_the_backend_in_default_bridge_command(
     monkeypatch, tmp_path: Path
 ):
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
     monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
-    env = desktop.build_gui_environment("127.0.0.1", 8765, backend="whisper")
+    env = desktop.build_gui_environment("127.0.0.1", 8765, backend="bark")
 
     assert (
         env["LOCAL_AI_DICTATION_BRIDGE_COMMAND"]
-        == "local-ai-dictation bridge --host 127.0.0.1 --port 8765 --backend whisper"
+        == "local-ai-dictation bridge --host 127.0.0.1 --port 8765 --backend bark"
     )
 
 
@@ -440,11 +440,11 @@ def test_run_bridge_toggle_command_posts_to_bridge(monkeypatch, capsys):
     assert capsys.readouterr().out.strip() == "recording"
 
 
-def test_build_bridge_command_includes_whisper_backend():
+def test_build_bridge_command_includes_the_backend():
     namespace = SimpleNamespace(
         host="127.0.0.1",
         port=8765,
-        backend="whisper",
+        backend="bark",
         max_silence_ms=1200,
         min_speech_ms=300,
         vad_mode=2,
@@ -464,7 +464,7 @@ def test_build_bridge_command_includes_whisper_backend():
         "local_ai_dictation.cli",
         "bridge",
         "--backend",
-        "whisper",
+        "bark",
         "--host",
     ]
 
@@ -500,7 +500,11 @@ def test_run_gui_command_starts_bridge_when_offline(monkeypatch, tmp_path: Path)
     )
 
     namespace = SimpleNamespace(
-        host="127.0.0.1", port=8765, hotkey=None, bridge_command=None, backend="whisper"
+        host="127.0.0.1",
+        port=8765,
+        hotkey=None,
+        bridge_command=None,
+        backend="bark",
     )
     assert desktop.run_gui_command(namespace) == 0
     assert len(bridge_processes) == 1
@@ -510,7 +514,7 @@ def test_run_gui_command_starts_bridge_when_offline(monkeypatch, tmp_path: Path)
         "local_ai_dictation.cli",
         "bridge",
         "--backend",
-        "whisper",
+        "bark",
     ]
     host_index = bridge_processes[0].command.index("--host")
     assert bridge_processes[0].command[host_index : host_index + 4] == [
@@ -814,7 +818,7 @@ def test_run_gui_package_bridge_recovery_command_verifies_offline_then_online(
     state_requests: list[str] = []
     expected_bridge_url = "http://127.0.0.1:40125"
     expected_bridge_command = (
-        "local-ai-dictation bridge --host 127.0.0.1 --port 40125 --backend whisper"
+        "local-ai-dictation bridge --host 127.0.0.1 --port 40125 --backend bark"
     )
     offline_state = {
         "bridge": {"connected": False},
@@ -1001,7 +1005,7 @@ def test_run_gui_package_main_window_command_verifies_renderer_toggle_flow(
     state_requests: list[str] = []
     expected_bridge_url = "http://127.0.0.1:40126"
     expected_bridge_command = (
-        "local-ai-dictation bridge --host 127.0.0.1 --port 40126 --backend whisper"
+        "local-ai-dictation bridge --host 127.0.0.1 --port 40126 --backend bark"
     )
     expected_transcript = "main window deterministic transcript"
     initial_state = {
@@ -1218,7 +1222,7 @@ def test_run_gui_package_tray_command_verifies_tray_toggle_flow(
     state_requests: list[str] = []
     expected_bridge_url = "http://127.0.0.1:40127"
     expected_bridge_command = (
-        "local-ai-dictation bridge --host 127.0.0.1 --port 40127 --backend whisper"
+        "local-ai-dictation bridge --host 127.0.0.1 --port 40127 --backend bark"
     )
     expected_transcript = "tray deterministic transcript"
     initial_state = {
@@ -1440,7 +1444,7 @@ def test_run_gui_package_hotkey_command_verifies_hotkey_toggle_flow(
     state_requests: list[str] = []
     expected_bridge_url = "http://127.0.0.1:40128"
     expected_bridge_command = (
-        "local-ai-dictation bridge --host 127.0.0.1 --port 40128 --backend whisper"
+        "local-ai-dictation bridge --host 127.0.0.1 --port 40128 --backend bark"
     )
     expected_hotkey = "CommandOrControl+Alt+R"
     expected_transcript = "hotkey deterministic transcript"

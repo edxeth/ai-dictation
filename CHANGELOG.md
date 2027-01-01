@@ -4,6 +4,14 @@ All notable changes to AI Dictation are recorded here. Versions follow [Semantic
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed the Whisper model and its `faster-whisper` package. If you had picked Whisper, choose another model with `local-ai-dictation backend set cohere-nano`; until then commands stop with "Invalid backend: 'whisper'". Also replace `whisper` in `config.toml` and in `LOCAL_AI_DICTATION_BACKEND` if you set it there, and install the Waybar and Hyprland scripts again. Model files that were already downloaded stay in the Hugging Face cache.
+
+### Changed
+
+- Cohere 2 Nano is now the default model. It applies when you have not picked a model. The first start downloads 528 MB.
+
 ### Fixed
 
 - Fixed the Blood app getting stuck after transcription on Wayland while the clipboard tried to identify the text type. If copying stalls for two seconds, the app now skips the paste and keeps the transcript in history.

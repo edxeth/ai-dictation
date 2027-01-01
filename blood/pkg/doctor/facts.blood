@@ -97,12 +97,9 @@ priv fn clipboard() -> Map<str, std.json.Value> needs { std.sys.Env, std.sys.Fs 
     section([("status", .Str("ok")), ("backend", .Str(name))])
 }
 
-/// Whether `backend` runs in the Python helper, on CUDA when there is any.
-priv fn runs_on_pytorch(backend: lad.core.Backend) -> bool { backend == .Whisper || backend.is_kestrel() }
-
 /// What the Python helper says about `backend`. No helper starts for a backend that does without.
 priv fn ask_python(backend: lad.core.Backend, helper: Vec<str>) -> lad.pyhelper.Check needs { std.sys.Env, std.sys.Process } {
-    if !runs_on_pytorch(backend) {
+    if !backend.is_kestrel() {
         return lad.pyhelper.Check {
             import_error: .None
             cuda: lad.pyhelper.Cuda { detail: .Some("Not checked: ${backend.label()} does not use CUDA") }
@@ -137,7 +134,6 @@ priv fn model(backend: lad.core.Backend, check: bool, import_error: Option<str>)
         entries.push(("model_id", .Str(model_id(backend)?)))
     } else {
         entries.append_move(match backend {
-            .Whisper => whisper_model(import_error)
             .Willow => willow_model()
             .Cohere | .CohereNano => {
                 // The bridge allows the NVIDIA GPU unless it is started with --cpu.
@@ -171,7 +167,6 @@ priv fn cohere(backend: lad.core.Backend) -> lad.tcpp.Model {
 
 priv fn model_id(backend: lad.core.Backend) -> str fails { Error } {
     match backend {
-        .Whisper => WHISPER_MODEL_ID.clone()
         .Willow => WILLOW_MODEL_ID.clone()
         .Tstt => lad.tstt.MODEL_ID.clone()
         .Cohere | .CohereNano => cohere(backend).repo_id
@@ -184,24 +179,6 @@ priv fn checkpoint(backend: lad.core.Backend) -> lad.models.Checkpoint fails { E
         fail Error { message: "No checkpoint is known for ${backend.id()}" }
     }
     found
-}
-
-/// Whether a backend can run, for backends without a file of their own to look for.
-priv fn readiness(id: str, error: Option<str>, detail: str) -> Vec<(str, std.json.Value)> {
-    [
-        ("cache_present", .Null)
-        ("cache_path", .Null)
-        ("model_id", .Str(id.clone()))
-        ("import_ready", .Bool(error.is_none()))
-        ("import_error", optional(error))
-        ("detail", .Str(detail.clone()))
-    ]
-}
-
-/// faster-whisper finds and downloads its model itself.
-priv fn whisper_model(import_error: Option<str>) -> Vec<(str, std.json.Value)> {
-    let detail = if import_error.is_none() { "Whisper runtime imports look ready" } else { "Whisper runtime imports failed" }
-    readiness(WHISPER_MODEL_ID, import_error, detail)
 }
 
 priv fn willow_model() -> Vec<(str, std.json.Value)>
@@ -221,7 +198,14 @@ priv fn willow_model() -> Vec<(str, std.json.Value)>
             .Some("${code.id()}: ${e.message()}")
         }
     }
-    readiness(WILLOW_MODEL_ID, error, detail)
+    [
+        ("cache_present", .Null)
+        ("cache_path", .Null)
+        ("model_id", .Str(WILLOW_MODEL_ID.clone()))
+        ("import_ready", .Bool(error.is_none()))
+        ("import_error", optional(error))
+        ("detail", .Str(detail.clone()))
+    ]
 }
 
 priv fn kestrel_model(backend: lad.core.Backend, import_error: Option<str>) -> Vec<(str, std.json.Value)>

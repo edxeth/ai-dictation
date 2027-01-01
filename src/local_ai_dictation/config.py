@@ -7,7 +7,7 @@ from argparse import Namespace
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from local_ai_dictation.backend_state import BACKEND_ORDER, get_backend
+from local_ai_dictation.backend_state import BACKEND_ORDER, DEFAULT_BACKEND, get_backend
 from local_ai_dictation.types import DictationConfig, TranscriptFormat
 
 try:  # pragma: no cover - exercised indirectly on Python 3.10
@@ -91,7 +91,7 @@ ENV_FIELD_MAP = {
 }
 
 DEFAULTS: dict[str, Any] = {
-    "backend": "whisper",
+    "backend": DEFAULT_BACKEND,
     "cpu": False,
     "input_device": None,
     "vad": False,

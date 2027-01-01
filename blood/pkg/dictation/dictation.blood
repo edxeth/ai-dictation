@@ -106,7 +106,6 @@ priv fn print_banner(screen: Screen, config: lad.core.DictationConfig, load_ns: 
     lad.core.Engine, std.sys.Stdio, std.sys.Fs
 } {
     let title = match config.backend {
-        .Whisper => "🚀 LOCAL AI DICTATION · WHISPER DISTIL LARGE V3.5"
         .Willow => "☁️ LOCAL AI DICTATION · WILLOW VOICE FRONTIER (SERVER-SELECTED)"
         _ => "🚀 LOCAL AI DICTATION · ${std.text.upper(config.backend.label())}"
     }
@@ -121,15 +120,6 @@ priv fn print_banner(screen: Screen, config: lad.core.DictationConfig, load_ns: 
     if !config.debug { return }
     say(screen, "Backend: ${config.backend.id()}")
     say(screen, "Model device: ${if config.backend == .Willow { "Willow Voice cloud" } else { device ?? "unknown" }}")
-    if config.backend == .Whisper {
-        // What the Python helper loads on each device.
-        let compute = match device {
-            .Some("cuda") => "float16"
-            .Some(_) => "int8"
-            .None => "unknown"
-        }
-        say(screen, "Compute type: $compute")
-    }
     say(screen, "Model load time: ${seconds(load_ns, 3)}s")
 }
 

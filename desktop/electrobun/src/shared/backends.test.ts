@@ -6,7 +6,6 @@ describe("backend names", () => {
   test("labels every persisted backend in switching order", () => {
     // Same keys and order as BACKEND_LABELS in src/local_ai_dictation/backend_state.py.
     expect(Object.entries(BACKEND_LABELS)).toEqual([
-      ["whisper", "Whisper"],
       ["parakeet", "Parakeet Ultra"],
       ["parakeet-redux", "Parakeet Redux"],
       ["bark", "Bark 3.0"],
@@ -19,12 +18,11 @@ describe("backend names", () => {
   });
 
   test("cycles through every backend and wraps around", () => {
-    const visited = ["whisper"];
-    for (let step = 0; step < 9; step += 1) {
+    const visited = ["parakeet"];
+    for (let step = 0; step < 8; step += 1) {
       visited.push(nextBackend(normalizeBackendName(visited.at(-1))));
     }
     expect(visited).toEqual([
-      "whisper",
       "parakeet",
       "parakeet-redux",
       "bark",
@@ -33,14 +31,14 @@ describe("backend names", () => {
       "cohere-nano",
       "tstt",
       "willow",
-      "whisper",
+      "parakeet",
     ]);
   });
 
   test.each([undefined, null, 42, "", "bark-ultra", "toString"])(
-    "falls back to Whisper for %p",
+    "falls back to Cohere 2 Nano for %p",
     (value) => {
-      expect(normalizeBackendName(value)).toBe("whisper");
+      expect(normalizeBackendName(value)).toBe("cohere-nano");
     },
   );
 });

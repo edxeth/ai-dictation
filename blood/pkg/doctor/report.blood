@@ -49,7 +49,7 @@ priv fn issues(report: lad.core.DoctorReport, backend: lad.core.Backend, devices
             "Install xclip/wl-clipboard or disable clipboard copying with --no-clipboard."))
     }
     let has_cuda = flag(report.cuda, "available")
-    if runs_on_pytorch(backend) && !has_cuda {
+    if backend.is_kestrel() && !has_cuda {
         issues.push(issue(.CudaUnavailable, .Warn,
             "CUDA is unavailable; dictation can still run on CPU.",
             if std.os.target() is .MacOs {

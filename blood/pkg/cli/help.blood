@@ -33,7 +33,7 @@ options:
 
 const DICTATION_HELP: str = """
 usage: local-ai-dictation dictation [-h]
-                                    [--backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
+                                    [--backend {parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
                                     [-d] [--cpu] [--vad]
                                     [--max-silence-ms MAX_SILENCE_MS]
                                     [--min-speech-ms MIN_SPEECH_MS]
@@ -48,7 +48,7 @@ Run one interactive dictation session.
 
 options:
   -h, --help            show this help message and exit
-  --backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
+  --backend {parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
                         Select the transcription backend
   -d, --debug           Verbose diagnostics: device, timings, GPU memory (logs
                         to file unless --log-file=-)
@@ -75,11 +75,11 @@ options:
 
 /// What follows the usage on the page for `--help` after an option without a command.
 const DICTATION_DETAILS: str = """
-AI Dictation with selectable Whisper, Parakeet, Bark, or Willow backends.
+AI Dictation with selectable Parakeet, Bark, Cohere, tstt, or Willow backends.
 
 options:
   -h, --help            show this help message and exit
-  --backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
+  --backend {parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
                         Select the transcription backend
   -d, --debug           Verbose diagnostics: device, timings, GPU memory (logs to file unless --log-file=-)
   --cpu                 Force CPU inference
@@ -101,7 +101,7 @@ options:
 
 Examples:
   local-ai-dictation dictation
-  local-ai-dictation dictation --backend whisper
+  local-ai-dictation dictation --backend parakeet
   local-ai-dictation dictation --debug
   local-ai-dictation dictation --cpu
   local-ai-dictation dictation --list-devices
@@ -120,7 +120,7 @@ options:
 
 const DOCTOR_HELP: str = """
 usage: local-ai-dictation doctor [-h] [--json] [--check-model-cache]
-                                 [--backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
+                                 [--backend {parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
 
 Diagnose environment readiness for dictation.
 
@@ -129,14 +129,14 @@ options:
   --json                Emit machine-readable JSON.
   --check-model-cache   Check model or cloud-session readiness without loading
                         or downloading a local model.
-  --backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
+  --backend {parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
                         Backend readiness to diagnose (defaults to the
                         persisted selection).
 """
 
 const BENCHMARK_HELP: str = """
 usage: local-ai-dictation benchmark [-h] --fixture FIXTURE [--runs RUNS]
-                                    [--backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
+                                    [--backend {parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
                                     [--json] [--cpu] [--check-expected]
 
 Benchmark prerecorded WAV fixtures deterministically.
@@ -145,7 +145,7 @@ options:
   -h, --help            show this help message and exit
   --fixture FIXTURE     Local WAV fixture path.
   --runs RUNS           Number of warm transcription runs to execute.
-  --backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
+  --backend {parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
                         Transcription backend to benchmark.
   --json                Emit machine-readable JSON.
   --cpu                 Force CPU inference.
@@ -154,7 +154,7 @@ options:
 
 const BRIDGE_HELP: str = """
 usage: local-ai-dictation bridge [-h]
-                                 [--backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
+                                 [--backend {parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
                                  [--host HOST] [--port PORT] [--cpu]
                                  [--input-device INPUT_DEVICE] [--vad]
                                  [--max-silence-ms MAX_SILENCE_MS]
@@ -167,7 +167,7 @@ Run an opt-in localhost control bridge for a desktop app.
 
 options:
   -h, --help            show this help message and exit
-  --backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
+  --backend {parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
                         Transcription backend for bridge-controlled dictation
                         sessions.
   --host HOST           Host interface to bind the bridge to.
@@ -211,13 +211,13 @@ const BACKEND_HELP: str = """
 usage: local-ai-dictation backend [-h] [--json] [--restart-bridge]
                                   [--host HOST] [--port PORT]
                                   {get,set,toggle}
-                                  [{whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
+                                  [{parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
 
 Get, set, or toggle the persisted backend selection.
 
 positional arguments:
   {get,set,toggle}      Backend state action.
-  {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
+  {parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
                         Backend to persist when using the set action.
 
 options:
@@ -253,7 +253,7 @@ options:
 
 const GUI_HELP: str = """
 usage: local-ai-dictation gui [-h]
-                              [--backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
+                              [--backend {parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}]
                               [--host HOST] [--port PORT] [--hotkey HOTKEY]
                               [--bridge-command BRIDGE_COMMAND]
 
@@ -261,7 +261,7 @@ Run the desktop app.
 
 options:
   -h, --help            show this help message and exit
-  --backend {whisper,parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
+  --backend {parakeet,parakeet-redux,bark,bark-pro,cohere,cohere-nano,tstt,willow}
                         Backend name used when generating the default bridge
                         startup command.
   --host HOST           Bridge host the desktop app should connect to.

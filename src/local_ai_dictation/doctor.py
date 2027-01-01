@@ -153,12 +153,7 @@ def _collect_cuda_status() -> dict[str, Any]:
 def _collect_model_status(
     check_model_cache_enabled: bool, backend: str
 ) -> dict[str, Any]:
-    if backend == "whisper":
-        from local_ai_dictation.whisper import WHISPER_MODEL_ID
-        from local_ai_dictation.whisper import check_model_cache as selected_check
-
-        model_id = WHISPER_MODEL_ID
-    elif backend == "willow":
+    if backend == "willow":
         from local_ai_dictation.willow import check_model_cache as selected_check
 
         model_id = "willow/frontier-auto"
@@ -241,8 +236,7 @@ def _build_issues(
 
     # Cohere uses the NVIDIA GPU over Vulkan and tstt only the CPU; neither
     # needs CUDA.
-    needs_cuda = backend == "whisper" or backend in KESTREL_BACKENDS
-    if needs_cuda and not bool(cuda.get("available")):
+    if backend in KESTREL_BACKENDS and not bool(cuda.get("available")):
         issues.append(
             DoctorIssue(
                 code=CUDA_UNAVAILABLE,

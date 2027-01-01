@@ -139,7 +139,10 @@ def test_transcribe_once_skips_model_inference_for_silence(monkeypatch):
     )
 
     assert transcription.text == ""
-    assert transcription.metadata == {"backend": "whisper", "silence_filtered": True}
+    assert transcription.metadata == {
+        "backend": "cohere-nano",
+        "silence_filtered": True,
+    }
     assert temp_path == ""
     assert end >= start
 

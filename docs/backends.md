@@ -10,10 +10,6 @@ To see whether a backend is ready, run:
 local-ai-dictation doctor --backend cohere --check-model-cache
 ```
 
-## Whisper
-
-The model is `deepdml/faster-distil-whisper-large-v3.5`. The bridge transcribes long recordings while you speak, so only the end is left when you stop.
-
 ## Parakeet and Bark
 
 These models run on Kestrel. They transcribe after you stop. On CUDA, each uses about 1.7 GB of GPU memory.

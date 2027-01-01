@@ -15,7 +15,6 @@ dependencies = [
   "transcribe-cpp==0.6.0",
   "huggingface-hub>=0.20",
   "torch>=2.4",
-  "faster-whisper",
   "numpy<2.0",
   "pyaudio",
   "pyperclip",
@@ -64,4 +63,4 @@ optional_dependencies_dev_groups = ["test"]
 
 [tool.deptry.per_rule_ignores]
 # These runtimes are loaded with importlib only when the selected backend needs them.
-DEP002 = ["kestrel", "faster-whisper", "pyperclip", "torch", "transcribe-cpp"]
+DEP002 = ["kestrel", "pyperclip", "torch", "transcribe-cpp"]

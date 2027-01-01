@@ -98,7 +98,7 @@ test "status names the saved backend without a bridge, and the running one with 
         let offline = shown("null", b)?
         assert offline.text.ends_with(" ${b.label()}") && offline.class == "offline"
         assert offline.tooltip == "Bridge offline\nPreferred model: ${b.label()}"
-        let connected = shown("{\"bridge\": {\"model_loaded\": true}, \"session\": {\"state\": \"idle\", \"config\": {\"backend\": \"${b.id()}\"}}}", .Whisper)?
+        let connected = shown("{\"bridge\": {\"model_loaded\": true}, \"session\": {\"state\": \"idle\", \"config\": {\"backend\": \"${b.id()}\"}}}", .Parakeet)?
         assert connected.text == offline.text && connected.class == "idle"
         assert connected.tooltip.starts_with("${b.label()} ready\n")
     }
@@ -120,7 +120,7 @@ test "status words every state of the bridge as the Waybar script" {
         let status = shown("{\"bridge\": $bridge, \"session\": {$session, \"config\": {\"backend\": \"tstt\"}}}", .Willow)?
         assert status.class == class && status.alt == alt && status.tooltip == tooltip
     }
-    assert shown("{\"bridge\": {}}", .Whisper)?.tooltip == "Unexpected bridge payload"
+    assert shown("{\"bridge\": {}}", .Parakeet)?.tooltip == "Unexpected bridge payload"
 }
 
 // test_waybar_tooltip_warns_when_the_last_transcript_is_incomplete, and the fallback of Cohere
@@ -149,7 +149,7 @@ test "status plays the start sound once when the recording runs, and the end sou
         for (state, sound) in [("starting", ""), ("recording", "start"), ("recording", ""), ("idle", "complete"), ("idle", "")] {
             let seen = run_at_desk(folder, ["status"], ["200 {\"bridge\": {}, \"session\": {\"state\": \"$state\"}}"], [("LOCAL_AI_DICTATION_ASSET_DIR", folder.clone())])?
             assert seen.status == 0 && seen.requests == ["GET /health"]
-            assert seen.out.starts_with("{\"text\": \"\\udb80\\udf6c Whisper\", \"alt\": \"Whisper ") && seen.out.ends_with("\"class\": \"$state\"}\n")
+            assert seen.out.starts_with("{\"text\": \"\\udb80\\udf6c Cohere 2 Nano\", \"alt\": \"Cohere 2 Nano ") && seen.out.ends_with("\"class\": \"$state\"}\n")
             if !sound.is_empty() { heard.push("paplay $folder/session-$sound.wav\n") }
             assert soon({ => calls(folder) == heard })
         }

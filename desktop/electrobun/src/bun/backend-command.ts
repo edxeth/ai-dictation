@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 
-import { type BackendName, isBackendName } from "../shared/backends";
+import { type BackendName, DEFAULT_BACKEND, isBackendName } from "../shared/backends";
 
 export type BridgeEndpoint = {
   host: string;
@@ -33,7 +33,7 @@ export function backendToggleCommand(cli: string, bridgeUrl: string): string[] {
   ];
 }
 
-/** Read the saved model, using Whisper when the state file is missing or invalid. */
+/** Read the saved model, using the default when the state file is missing or invalid. */
 export function readPreferredBackend(statePath: string): BackendName {
   try {
     const payload: unknown = JSON.parse(readFileSync(statePath, "utf8"));
@@ -46,7 +46,7 @@ export function readPreferredBackend(statePath: string): BackendName {
       return payload.backend;
     }
   } catch {
-    return "whisper";
+    return DEFAULT_BACKEND;
   }
-  return "whisper";
+  return DEFAULT_BACKEND;
 }

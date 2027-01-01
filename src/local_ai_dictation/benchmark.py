@@ -152,12 +152,7 @@ def benchmark_fixture(
     expected_text = load_expected_transcript(fixture, required=check_expected)
 
     if load_engine_fn is None or transcribe_wav_fn is None:
-        if backend == "whisper":
-            from local_ai_dictation.whisper import load_engine as selected_load_engine
-            from local_ai_dictation.whisper import (
-                transcribe_wav as selected_transcribe_wav,
-            )
-        elif backend == "willow":
+        if backend == "willow":
             from local_ai_dictation.willow import load_engine as selected_load_engine
             from local_ai_dictation.willow import (
                 transcribe_wav as selected_transcribe_wav,

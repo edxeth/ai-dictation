@@ -29,7 +29,7 @@ No test runs the whole command: it ends windows that it finds in the process lis
 
 ## The Python helper
 
-Whisper, Parakeet Redux, Bark 3.0 and Bark 3.0 Pro run in PyTorch, and Parakeet Ultra does so on CUDA. For them the program starts `PYTHON -m local_ai_dictation.helper`, where `PYTHON` is
+Parakeet Redux, Bark 3.0 and Bark 3.0 Pro run in PyTorch, and Parakeet Ultra does so on CUDA. For them the program starts `PYTHON -m local_ai_dictation.helper`, where `PYTHON` is
 
 1. `$LOCAL_AI_DICTATION_PYTHON`, when it is set. It has to be a path with a `/`, such as `.venv/bin/python`. Else
 2. `$XDG_DATA_HOME/local-ai-dictation/venv/bin/python`, by default `~/.local/share/local-ai-dictation/venv/bin/python`.

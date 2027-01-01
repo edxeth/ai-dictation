@@ -4,7 +4,6 @@ namespace lad.core
 /// A speech backend. The variants stand in switching order.
 @derive(Copy, Eq)
 pub enum Backend {
-    Whisper
     Parakeet
     ParakeetRedux
     Bark
@@ -16,8 +15,7 @@ pub enum Backend {
 }
 
 /// Every backend, in switching order.
-pub const BACKENDS: [Backend; 9] = [
-    Backend.Whisper,
+pub const BACKENDS: [Backend; 8] = [
     Backend.Parakeet,
     Backend.ParakeetRedux,
     Backend.Bark,
@@ -28,13 +26,12 @@ pub const BACKENDS: [Backend; 9] = [
     Backend.Willow,
 ]
 
-pub const DEFAULT_BACKEND: Backend = Backend.Whisper
+pub const DEFAULT_BACKEND: Backend = Backend.CohereNano
 
 /// The id in the state file, the config file, the environment, the command line and the bridge.
 /// `parakeet` stays the id of Parakeet Ultra, so selections saved by earlier releases stay valid.
 pub fn Backend.id(b: Backend) -> str {
     match b {
-        .Whisper => "whisper"
         .Parakeet => "parakeet"
         .ParakeetRedux => "parakeet-redux"
         .Bark => "bark"
@@ -49,7 +46,6 @@ pub fn Backend.id(b: Backend) -> str {
 /// The name shown to users.
 pub fn Backend.label(b: Backend) -> str {
     match b {
-        .Whisper => "Whisper"
         .Parakeet => "Parakeet Ultra"
         .ParakeetRedux => "Parakeet Redux"
         .Bark => "Bark 3.0"
@@ -121,7 +117,7 @@ pub fn set_backend(b: Backend) needs { std.sys.Env, std.sys.Fs } fails { std.sys
 /// Selects and saves the backend after the saved one, and starts over after the last.
 pub fn toggle_backend() -> Backend needs { std.sys.Env, std.sys.Fs } fails { InvalidValue, std.sys.IoError } {
     let current = get_backend()?
-    let next = DEFAULT_BACKEND
+    let next = BACKENDS[0]
     for i in 0..BACKENDS.len() - 1 {
         if BACKENDS[i] == current { next = BACKENDS[i + 1] }
     }

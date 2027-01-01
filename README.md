@@ -50,11 +50,10 @@ If text is missing, you can [recover the recording](docs/bridge.md#recover-a-dic
 
 ## Choose a model
 
-Whisper is the default. Local models download on first use.
+Cohere 2 Nano is the default. Local models download on first use.
 
 | Backend | Model | Languages | Runs on |
 | --- | --- | --- | --- |
-| `whisper` | Whisper (Distil large-v3.5) | English | NVIDIA GPU or CPU |
 | `parakeet` | Parakeet Ultra | 25 | NVIDIA GPU, Radeon GPU, or CPU |
 | `parakeet-redux` | Parakeet Redux | 25 | NVIDIA GPU or CPU |
 | `bark` | Bark 3.0 | English | NVIDIA GPU or CPU |

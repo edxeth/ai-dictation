@@ -1,5 +1,5 @@
 // UNTESTED: written on Linux, never run on a Mac. To test it there: `local-ai-dictation doctor` and
-// `local-ai-dictation doctor --backend whisper --json`, and compare the device list with System
+// `local-ai-dictation doctor --backend parakeet --json`, and compare the device list with System
 // Settings > Sound > Input.
 namespace lad.doctor
 

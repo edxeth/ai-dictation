@@ -178,8 +178,8 @@ def test_each_local_backend_loads_its_own_checkpoint(
 
 
 def test_load_engine_rejects_a_backend_kestrel_does_not_serve():
-    with pytest.raises(ValueError, match="'whisper'"):
-        model_module.load_engine(DictationConfig(backend="whisper"))
+    with pytest.raises(ValueError, match="'willow'"):
+        model_module.load_engine(DictationConfig(backend="willow"))
 
 
 @pytest.mark.parametrize(

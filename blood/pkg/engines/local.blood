@@ -64,12 +64,6 @@ priv fn load_local(options: Options, models: Result<lad.models.Cache, lad.models
 /// What the helper would have to download, so that it is downloaded with visible progress. Only the
 /// helper knows whether Parakeet Ultra can use CUDA, so it downloads that model itself if so.
 priv fn helper_files(backend: lad.core.Backend, cache: lad.models.Cache) -> Option<lad.models.Files> needs { std.sys.Fs } {
-    if backend == .Whisper {
-        return .Some(lad.models.Files {
-            repo: "deepdml/faster-distil-whisper-large-v3.5"
-            names: ["config.json", "preprocessor_config.json", "model.bin", "tokenizer.json", "vocabulary.json"]
-        })
-    }
     if backend == .Parakeet { return .None }
     let .Some(checkpoint) = lad.models.checkpoint(backend.id()) else { return .None }
     // The helper decodes a packed download once, and then needs only the decoded files.
