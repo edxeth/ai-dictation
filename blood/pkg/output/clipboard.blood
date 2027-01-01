@@ -50,8 +50,9 @@ priv fn installed(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     std.sys.which(program, .BinaryOnly).is_some()
 }
 
-/// Copies `text` with the commands of pyperclip 1.11. Like pyperclip, it trusts a program that ran:
-/// only a failed `wl-copy --clear`, which an empty text needs on Wayland, counts as a failure.
+const COPY_TIMEOUT_NS: u64 = 2_000_000_000
+
+/// Copies text with the platform clipboard program. A timeout must not trigger a paste.
 pub fn copy_to_clipboard(text: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ClipboardError } {
     let .Some(clipboard) = Clipboard.detect() else {
         fail ClipboardError { message: "no clipboard program found; install wl-clipboard (Wayland), or xclip or xsel (X11)" }
@@ -69,7 +70,8 @@ priv fn copy_with(clipboard: Clipboard, text: str) needs {
             if exit != std.sys.Exit.Code(0) { fail ClipboardError { message: "wl-copy --clear failed" } }
             exit
         } else {
-            run("wl-copy", [], text)?
+            // MIME detection runs xdg-mime, which can hang querying X11 on Wayland.
+            run("wl-copy", ["--type", "text/plain;charset=utf-8"], text)?
         },
         .Xclip => run("xclip", ["-selection", "c"], text)?,
         .Xsel => run("xsel", ["-b", "-i"], text)?,
@@ -86,8 +88,10 @@ priv fn run(program: str, args: Vec<str>, input: [u8]) -> std.sys.Exit needs {
         fail ClipboardError { message: "$program not found" }
     }
     let command = std.sys.command(path)
+    std.sys.timeout(mut command, COPY_TIMEOUT_NS)
     for a in args { std.sys.arg(mut command, a) }
     feed(command, input) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail ClipboardError { message: "$program timed out" },
         std.sys.IoError { path: _, kind } => fail ClipboardError { message: "$program: $kind" },
     }
 }
@@ -97,7 +101,7 @@ priv fn feed(command: std.sys.Command, input: [u8]) -> std.sys.Exit needs { std.
         stdin: .Pipe,
         stdout: .Inherit,
         stderr: .Inherit,
-        own_group: false,
+        own_group: true,
         reset_sigpipe: true,
     }
     let child = std.sys.spawn_io(command, options)?

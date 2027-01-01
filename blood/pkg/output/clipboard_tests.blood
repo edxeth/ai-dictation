@@ -55,8 +55,22 @@ test "Wayland sends UTF-8 to wl-copy, also more than a pipe holds" {
             let text = std.text.join(["Grüße, " for _ in 0..40000], "")
             copy_to_clipboard(text)?
             let (args, input) = received(temp.path(), "wl-copy")?
-            assert args == ""
+            assert args == "--type\ntext/plain;charset=utf-8\n"
             assert input == std.bytes.of_str(text)
+        }
+    }
+}
+
+test "a stalled Wayland copy times out instead of reporting success" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lad-output")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { std.sys.Env.Test } {
+            use_programs(temp.path(), ["wl-paste"])?
+            install(temp.path(), "wl-copy", "cat >/dev/null; exec sleep 3")?
+            std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-test")
+            let result = try copy_to_clipboard("words")
+            assert result is .Err(e) && e.message.contains("timed out")
         }
     }
 }

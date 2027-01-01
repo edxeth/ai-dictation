@@ -22,7 +22,7 @@ test "JSON goes to standard output and the file, and the text to the clipboard" 
             assert std.sys.Stdio.Capture.stdout_text()? == expected
             assert std.sys.Fs.read_text(file)? == expected
             assert std.sys.Fs.read_text(temp.join("wl-copy.input")?)? == "hello world"
-            assert std.sys.Fs.read_text(temp.join("wl-copy.args")?)? == ""
+            assert std.sys.Fs.read_text(temp.join("wl-copy.args")?)? == "--type\ntext/plain;charset=utf-8\n"
             assert std.sys.Stdio.Capture.stderr_text()? == ""
         }
     }

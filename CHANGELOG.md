@@ -2,6 +2,12 @@
 
 All notable changes to AI Dictation are recorded here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed the Blood app getting stuck after transcription on Wayland while the clipboard tried to identify the text type. If copying stalls for two seconds, the app now skips the paste and keeps the transcript in history.
+
 ## [1.7.0] - 2026-12-28
 
 ### Added
