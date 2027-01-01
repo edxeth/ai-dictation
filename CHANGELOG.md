@@ -2,19 +2,19 @@
 
 All notable changes to AI Dictation are recorded here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.8.0] - 2027-01-01
 
 ### Breaking Changes
 
-- Removed the Whisper model and its `faster-whisper` package. If you had picked Whisper, choose another model with `local-ai-dictation backend set cohere-nano`; until then commands stop with "Invalid backend: 'whisper'". Also replace `whisper` in `config.toml` and in `LOCAL_AI_DICTATION_BACKEND` if you set it there, and install the Waybar and Hyprland scripts again. Model files that were already downloaded stay in the Hugging Face cache.
+- Removed the Whisper model and its `faster-whisper` package. If you had picked Whisper, choose another model with `local-ai-dictation backend set cohere-nano`; until then commands stop with "Invalid backend: 'whisper'". Also replace `whisper` in `config.toml` and in `LOCAL_AI_DICTATION_BACKEND` if you set it there, and install the Waybar and Hyprland scripts again. Model files that were already downloaded stay in the Hugging Face cache (`53f20f3`).
 
 ### Changed
 
-- Cohere 2 Nano is now the default model. It applies when you have not picked a model. The first start downloads 528 MB.
+- Cohere 2 Nano is now the default model. It applies when you have not picked a model. The first start downloads 528 MB (`53f20f3`).
 
 ### Fixed
 
-- Fixed the Blood app getting stuck after transcription on Wayland while the clipboard tried to identify the text type. If copying stalls for two seconds, the app now skips the paste and keeps the transcript in history.
+- Fixed the Blood app getting stuck after transcription on Wayland while the clipboard tried to identify the text type. If copying stalls for two seconds, the app now skips the paste and keeps the transcript in history (`c2da260`).
 
 ## [1.7.0] - 2026-12-28
 
@@ -335,6 +335,7 @@ Local models run a warmup inference before they accept recordings. Hyprland past
 - Fixed sessions under WSLg failing with a misleading PortAudio "no default output device" error. The bridge now retries with a concrete input device (`5bcb3cf`).
 - Fixed Linux capture losing the last words before stop, and recording cues playing twice (`b452ff0`).
 
+[1.8.0]: https://github.com/edxeth/ai-dictation/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/edxeth/ai-dictation/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/edxeth/ai-dictation/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/edxeth/ai-dictation/compare/v1.5.0...v1.5.1
