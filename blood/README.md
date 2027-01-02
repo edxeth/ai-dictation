@@ -6,9 +6,9 @@ The port builds two programs: `local-ai-dictation`, with the commands of the Pyt
 
 ## What it needs to build
 
-- **Blood 0.0.25** in `~/.blood/bin`
+- **Blood 0.0.30** in `~/.blood/bin`. `workspace.blood` pins this version; `blood toolchain install 0.0.30` downloads it.
 - **For the speech library** (transcribe.cpp): bash, curl, CMake, Ninja, a C++ compiler, and the shader compiler `glslc`. The build downloads 58 MB of pinned sources.
-- **For the main program:** Clang, and the headers of PipeWire (with SPA), PortAudio and libcurl
+- **For the main program:** Clang (on ARM64 at least version 18, or Apple Clang 17), and the headers of PipeWire (with SPA), PortAudio and libcurl
 - **For the window also:** the headers of D-Bus, FriBidi, Fontconfig, FreeType, HarfBuzz, Wayland, XCB and xkbcommon, and `wgpu-native` 29. Blood UI treats Wayland, XCB, xkbcommon and `wgpu-native` as optional: without them the window builds but cannot open.
 - **For the tests also:** WirePlumber, `pw-play`, `pw-dump`, `pw-cli`, `setpriv`, `prlimit`, `dbus-daemon`, `dbus-monitor`, `dbus-test-tool`, `busctl`, `openssl` and `python3`
 
@@ -24,7 +24,7 @@ make blood-check
 make blood-build
 ```
 
-- `make blood-check` runs `blood check`, `blood lint` and `blood test`. `make check` and the commit hook do not run it.
+- `make blood-check` runs `blood check`, `blood lint` and `blood test`, and builds the three programs of `pkg/checks` into `blood/build/checks/`. Each tries one part by hand: `bridge` serves a bridge without microphone and model, `mic` records one second from the real microphone, and `tray` shows the tray icon. `make check` and the commit hook do not run it.
 - `make blood-build` writes both programs to `blood/build/`, which Git ignores. Keep them side by side under these names.
 - Both first build the speech library when `blood/pkg/tcpp/native/` does not have it. That takes 5 to 10 minutes, once per checkout. `make blood-native` does only this step.
 

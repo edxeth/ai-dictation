@@ -112,7 +112,7 @@ priv fn drop_unfinished(mut inbox: Inbox, at: u64) {
 priv fn bad_message(what: str) -> Error { .Failed("Willow transcription failed: $what") }
 
 priv fn decode_message(bytes: [u8]) -> msgpack.Doc fails { Error } {
-    msgpack.decode_doc(bytes) catch { e => fail bad_message("Willow sent a message that is not MessagePack ($e)") }
+    msgpack.Doc.decode(bytes) catch { e => fail bad_message("Willow sent a message that is not MessagePack ($e)") }
 }
 
 /// The map under "d".

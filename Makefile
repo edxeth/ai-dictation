@@ -31,6 +31,10 @@ blood-check: blood-native
 	cd blood && $(BLOOD) check
 	cd blood && $(BLOOD) lint
 	cd blood && $(BLOOD) test
+	mkdir -p blood/build/checks
+	cd blood && $(BLOOD) build lad.checks.bridge.main -o build/checks/bridge
+	cd blood && $(BLOOD) build lad.checks.mic.main -o build/checks/mic
+	cd blood && $(BLOOD) build lad.checks.tray.main -o build/checks/tray
 
 # `local-ai-dictation gui` looks for the window beside its own file.
 blood-build: blood-native

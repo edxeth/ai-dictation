@@ -1,1 +1,1 @@
-Workspace { members: ["pkg/*"] }
+Workspace { members: ["pkg/*"], toolchain: "0.0.30" }

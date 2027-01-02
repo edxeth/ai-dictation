@@ -1,6 +1,6 @@
 # Blood port: architecture
 
-The Python app in `src/` is ported to [Blood](https://github.com/anomalyco/blood) in this folder: 19 packages, built into two programs. Python stays untouched and releasable, and it is the behavior reference: its source and its tests say what is right, except where `README.md` lists a deliberate difference, such as the stop rule in `pkg/session/tail.blood`. `README.md` also tells how to build the port and what was tested.
+The Python app in `src/` is ported to [Blood](https://github.com/anomalyco/blood) in this folder: 20 packages, built into two programs and three small check programs. Python stays untouched and releasable, and it is the behavior reference: its source and its tests say what is right, except where `README.md` lists a deliberate difference, such as the stop rule in `pkg/session/tail.blood`. `README.md` also tells how to build the port and what was tested.
 
 ## Decisions of the user (2026-12-27)
 
@@ -49,6 +49,7 @@ A package `lad.<name>` is in `pkg/<name>`.
 | `lad.bench` | the `benchmark` command and its text normalization | `benchmark.py` |
 | `lad.cli` | program `local-ai-dictation`; also `status` and `toggle` | the command line, and two scripts of `integrations/` |
 | `lad.gui` | program `local-ai-dictation-window` | `desktop/electrobun` |
+| `lad.checks` | three programs to try the bridge, the microphone and the tray icon by hand; no package may depend on it | nothing |
 
 ## How the app is wired
 

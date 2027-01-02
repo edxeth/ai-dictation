@@ -3,7 +3,6 @@
 Package {
     name: "lad.tray"
     version: "0.1.0"
-    entry: "lad.tray.check.main"
     ffi: Ffi {
         symbols: ["lad_tray_*"]
         linux: Link {

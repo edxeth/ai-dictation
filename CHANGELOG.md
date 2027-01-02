@@ -2,6 +2,12 @@
 
 All notable changes to AI Dictation are recorded here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Building the Blood port now needs Blood 0.0.30 instead of 0.0.25. Install it with `blood toolchain install 0.0.30`. On ARM64 it also needs Clang 18, or Apple Clang 17 on a Mac. The port is still not released, and the installed Python app does not change (`261d664`, [#2](https://github.com/edxeth/ai-dictation/issues/2)).
+
 ## [1.8.1] - 2027-01-02
 
 ### Fixed
