@@ -22,7 +22,7 @@ A package `lad.<name>` is in `pkg/<name>`.
 | --- | --- | --- |
 | `lad.mic` | device list, capture at the requested rate, keeps the microphone ready | `audio.py`, `capture_keep_ready.py` |
 | `lad.vad` | voice detection and the automatic stop; no I/O, no C | `audio.py`, the WebRTC detector |
-| `lad.tcpp` | transcribe.cpp: Parakeet Ultra without CUDA, Cohere 2, Cohere 2 Nano | `gguf.py`, `cohere.py` |
+| `lad.tcpp` | transcribe.cpp: Parakeet Ultra without CUDA, Cohere 2, Cohere 2 Nano, and the Silero voice detection for Willow | `gguf.py`, `cohere.py` |
 | `lad.models` | download and lookup in the Hugging Face cache | `model.py` (cache parts) |
 | `lad.tstt` | installs and runs the tstt program | `tstt.py` |
 | `lad.willow` | Willow sign-in, login file and streaming | `willow.py` |
@@ -41,7 +41,7 @@ A package `lad.<name>` is in `pkg/<name>`.
 
 | Package | What it does | Ports from Python |
 | --- | --- | --- |
-| `lad.engines` | every backend behind `lad.core.Engine` | `load_engine` and warm-up of `model.py` |
+| `lad.engines` | every backend behind `lad.core.Engine` | `load_engine` and warm-up of `model.py`, `willow_audio.py` |
 | `lad.session` | the controller: capture, stop, transcribe, retry, deliver, history | controller of `bridge.py` |
 | `lad.bridge` | HTTP server with `/events`, and the toggle client | HTTP part of `bridge.py` |
 | `lad.dictation` | the interactive `dictation` command | `dictation.py` |
@@ -56,7 +56,8 @@ A package `lad.<name>` is in `pkg/<name>`.
 - **Command line.** `lad.cli.main` provides the C services, which cost nothing until used. Each command provides only the layers it needs, so `bridge-toggle` never opens a microphone.
 - **Engines.** `lad.engines.Selected(options)` provides `lad.core.Engine` for one backend and starts nothing before `load`. The app runs inside `lad.engines.serve`, which runs Willow's connection in a task beside it. A process serves one backend: transcribe.cpp lists the GPUs once per process. To switch, the bridge restarts.
 - **Choice of engine.** Python starts only for the PyTorch backends; for Parakeet Ultra only when the NVIDIA driver is loaded and `--cpu` is not set. If the helper then reports no CUDA, Ultra runs on `lad.tcpp`.
-- **Devices of transcribe.cpp.** The library reads them from environment variables, and C allows no change of the environment while other threads run. So each command that can load a model calls `lad.engines.choose_devices` before its first `provide` of an engine and its first `fork`, and `lad.tcpp.load` refuses to run without that. For the Cohere backends and Parakeet Ultra, child programs except the Python helper inherit `TRANSCRIBE_BACKENDS` and `VK_DRIVER_FILES`; none of them uses Vulkan or transcribe.cpp.
+- **Devices of transcribe.cpp.** The library reads them from environment variables, and C allows no change of the environment while other threads run. So each command that can load a model calls `lad.engines.choose_devices` before its first `provide` of an engine and its first `fork`, and `lad.tcpp.load` refuses to run without that. For Willow only the CPU is allowed. For the Cohere backends, Parakeet Ultra and Willow, child programs except the Python helper inherit `TRANSCRIBE_BACKENDS` and `VK_DRIVER_FILES`; none of them uses Vulkan or transcribe.cpp.
+- **Quiet before Willow.** Willow can add words such as "Thank you." after speech ends. So `pkg/engines/quiet.blood` listens to all audio that goes to Willow, live, in a replay and from a file, and cuts that quiet. It holds back at most 2 s. When the whole recording is silent and the answer is only a thanks, the engine gives an empty result with `silence_filtered`, and the session files the recording under `blank`. Without the detector Willow gets all the audio. The saved recording always has all of it.
 - **Session.** `Controller.run` is one task that does all the work and blocks on events. Requests come from other tasks. `Microphone` and `Desktop` (clipboard, paste, status bar signal) are services, so tests replace them.
 - **Bridge.** The main task accepts connections and hands each to a worker task, so a long `stop` blocks nobody. It is a small server of our own, because the default server of Blood's `http` package runs handlers on one thread.
 - **Window.** It talks to the bridge over HTTP and `/events` only, so it works with the Python bridge too. One task follows `/events`, two send requests, one serves the tray. It is a program of its own, so that its drawing libraries do not slow every command.

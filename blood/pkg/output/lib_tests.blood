@@ -48,7 +48,7 @@ test "a clipboard failure is not fatal, and only debug prints it" {
     }
 }
 
-test "without the clipboard option nothing is copied" {
+test "without the clipboard option or without text nothing is copied" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("lad-output")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -57,6 +57,10 @@ test "without the clipboard option nothing is copied" {
             std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-test")
             let warning = emit(Transcript { text: "hello world" }, Options { clipboard: false })?
             assert warning.is_none()
+            assert !std.sys.Fs.exists(temp.join("wl-copy.args")?)?
+
+            // A filtered closing must not clear the clipboard even when copying is enabled.
+            let _ = emit(Transcript { text: "" }, Options {})?
             assert !std.sys.Fs.exists(temp.join("wl-copy.args")?)?
         }
     }

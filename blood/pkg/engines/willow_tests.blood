@@ -95,6 +95,8 @@ priv fn start_server(home: str, sessions: [str]) -> (std.sys.IoChild, Options)
     let environment = std.sys.EnvMap.from([
         ("HOME", home.clone()),
         ("WILLOW_ACCESS_TOKEN", "test-token"),
+        // Nothing downloads the voice detection.
+        ("HF_HUB_OFFLINE", "1"),
         ("WILLOW_TRANSCRIBE_URL", "ws://127.0.0.1:$port/transcribe"),
     ])?
     (move server, Options { backend: .Willow, helper: [], environment })

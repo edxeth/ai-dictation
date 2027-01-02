@@ -21,7 +21,7 @@ import threading
 import time
 import wave
 import webbrowser
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
@@ -43,6 +43,7 @@ from local_ai_dictation.errors import (
     NoTextError,
 )
 from local_ai_dictation.types import DictationConfig, TranscriptionResult
+from local_ai_dictation.willow_audio import PCM_PACKET_BYTES, SpeechTail, load_silero
 
 
 def replay_seconds(pcm_bytes: int) -> float:
@@ -70,7 +71,6 @@ WILLOW_OAUTH_REDIRECT_URL = "https://willowvoice.com/success-open-app"
 DEFAULT_SESSION_PATH = (
     Path.home() / ".local" / "state" / "local-ai-dictation" / "willow-session.json"
 )
-PCM_PACKET_BYTES = 1024
 PCM_BYTES_PER_SECOND = 32_000
 # The most audio per second that a session sends, in seconds of audio. Measured
 # on 2026-12-23: Willow gave the full text at 8 (361 s of audio, 4 of 4 runs).
@@ -725,6 +725,7 @@ class WillowStreamingSession:
         self._error: ModelError | None = None
         # One line per result that Willow sent, without its text.
         self.result_log: list[str] = []
+        self.filtered_closing = False
         # Set when the text of finish() is known to be incomplete.
         self.warning: str | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -929,6 +930,23 @@ class WillowStreamingSession:
         self._engine._send(socket, protocol, "audio_packet", packet)
         self._next_send_at = now + replay_seconds(len(packet))
 
+    def _audio_packets(self) -> Iterator[bytes]:
+        pending = bytearray()
+        while not self._cancelled.is_set():
+            item = self._audio_queue.get()
+            if item is _STREAM_FINISH:
+                break
+            pending.extend(item)
+            while len(pending) >= PCM_PACKET_BYTES and not self._cancelled.is_set():
+                yield bytes(pending[:PCM_PACKET_BYTES])
+                del pending[:PCM_PACKET_BYTES]
+        if self._cancelled.is_set():
+            return
+        if len(pending) % 2:
+            raise ValueError("Willow PCM stream ended with an incomplete sample")
+        if pending:
+            yield bytes(pending)
+
     def _run(self) -> None:
         try:
             self._engine._ensure_fresh_session()
@@ -941,28 +959,18 @@ class WillowStreamingSession:
                 protocol = WillowProtocol()
                 self._engine._initialize_realtime_socket(socket, protocol)
                 self._ready.set()
-                pending = bytearray()
-                while not self._cancelled.is_set():
-                    item = self._audio_queue.get()
-                    if item is _STREAM_FINISH:
-                        break
-                    pending.extend(item)
-                    while (
-                        len(pending) >= PCM_PACKET_BYTES
-                        and not self._cancelled.is_set()
-                    ):
-                        packet = bytes(pending[:PCM_PACKET_BYTES])
-                        del pending[:PCM_PACKET_BYTES]
+                if self._engine.detector_error:
+                    self.result_log.append(self._engine.detector_error)
+                tail = SpeechTail()
+                with closing(
+                    tail.packets(self._engine._silero, self._audio_packets())
+                ) as packets:
+                    for packet in packets:
+                        if self._cancelled.is_set():
+                            return
                         self._send_audio_packet(socket, protocol, packet)
-
                 if self._cancelled.is_set():
                     return
-                if len(pending) % 2:
-                    raise ValueError(
-                        "Willow PCM stream ended with an incomplete sample"
-                    )
-                if pending:
-                    self._send_audio_packet(socket, protocol, bytes(pending))
                 self._engine._skip_early_results(socket, protocol, self.result_log)
                 self._engine._send(socket, protocol, "flush_packet", {})
                 # Observed: 1 to 2 s for 361 s of audio. Longer audio gets more.
@@ -978,7 +986,10 @@ class WillowStreamingSession:
                         "Willow sent a part that could not be read, "
                         "so text may be missing."
                     )
-                self._transcript = result.text
+                self.filtered_closing = not result.incomplete and tail.invented_closing(
+                    result.text
+                )
+                self._transcript = "" if self.filtered_closing else result.text
         except ModelError as exc:
             if not self._cancelled.is_set():
                 self._error = exc
@@ -1012,6 +1023,8 @@ class WillowEngine:
     ) -> None:
         if not access_token:
             raise ValueError("A Willow access token is required")
+        self._silero: Any = None
+        self.detector_error: str | None = None
         self._access_token = access_token
         self._user_id = user_id
         self._endpoint = endpoint
@@ -1053,9 +1066,14 @@ class WillowEngine:
             else resolve_session_path(source),
         )
 
-    def transcribe(self, audio: Sequence[str]) -> list[Any]:
-        text = self.transcribe_path(Path(audio[0])) if audio else ""
-        return [type("WillowTranscript", (), {"text": text})()]
+    def transcribe(self, audio: Sequence[str]) -> list[TranscriptionResult]:
+        if not audio:
+            return [TranscriptionResult(text="")]
+        text = self.transcribe_path(Path(audio[0]))
+        # An empty server answer is an error. Only our local filter can
+        # deliberately return an empty string from a recording.
+        metadata = {"silence_filtered": True} if not text else {}
+        return [TranscriptionResult(text=text, metadata=metadata)]
 
     def transcribe_path(self, path: Path) -> str:
         with wave.open(str(path), "rb") as handle:
@@ -1074,6 +1092,8 @@ class WillowEngine:
         session = self.start_streaming()
         session.send_audio(pcm)
         text = session.finish()
+        if not text and not session.filtered_closing:
+            raise NoTextError(MODEL_TRANSCRIBE_FAILED, "Willow returned no text")
         if session.warning is not None:
             print(session.warning, "; ".join(session.result_log), file=sys.stderr)
         return text
@@ -1254,20 +1274,28 @@ class WillowEngine:
 
 
 def load_engine(config: DictationConfig) -> WillowEngine:
-    return WillowEngine.from_config(config)
+    engine = WillowEngine.from_config(config)
+    try:
+        engine._silero = load_silero()
+    except Exception as exc:
+        # A missing optional detector must not prevent dictation.
+        engine.detector_error = f"Willow speech detection unavailable: {exc}"
+        print(engine.detector_error, file=sys.stderr)
+    return engine
 
 
 def transcribe_wav(engine: WillowEngine, path: str | Path) -> TranscriptionResult:
     try:
-        text = engine.transcribe_path(Path(path))
+        (result,) = engine.transcribe([str(path)])
     except ModelError:
         raise
     except Exception as exc:
         raise ModelError(MODEL_TRANSCRIBE_FAILED, str(exc)) from exc
-    return TranscriptionResult(
-        text=text,
+    return replace(
+        result,
         device="cloud",
         metadata={
+            **result.metadata,
             "backend": "willow",
             "model": "Automatic (server-selected Frontier Mini or Frontier Pro)",
         },

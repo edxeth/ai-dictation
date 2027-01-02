@@ -162,9 +162,11 @@ test "the NVIDIA driver is offered to transcribe.cpp only for a backend that use
         std.sys.Fs.make_dir_all("/proc")?
         for file in [radeon.clone(), nvidia.clone()] { std.sys.write_text(file, "{}")? }
         std.sys.write_text("/proc/modules", "nvidia 1 0 - Live 0x0\n")?
-        for backend in [lad.core.Backend.ParakeetRedux, .Bark, .BarkPro, .Tstt, .Willow] {
+        for backend in [lad.core.Backend.ParakeetRedux, .Bark, .BarkPro, .Tstt] {
             assert chosen(backend, false)? == " "
         }
+        // Its voice detection runs on the CPU.
+        assert chosen(.Willow, false)? == "cpu "
         assert chosen(.Parakeet, false)? == "vulkan $radeon"
         assert chosen(.Cohere, false)? == "vulkan $radeon:$nvidia"
         assert chosen(.Cohere, true)? == "vulkan $radeon"

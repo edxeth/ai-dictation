@@ -122,8 +122,9 @@ priv fn dictate(c: Controller, mut outcome: Outcome) needs {
     if c.options.retain_audio { retain(c, audio) catch { e => fail Failure { message: "$e" } } }
     // Nobody waits any more for a recording that ended after the stop timed out.
     if !enter(c, .Transcribing) { return }
-    let result = transcribe(c, audio, live)?
-    deliver(c, move result, mut outcome)
+    let speech = lad.vad.has_probable_speech(audio, SAMPLE_RATE, c.options.vad_mode, MIN_VOICED_MS) ?? true
+    let result = transcribe(c, audio, live, speech)?
+    deliver(c, move result, speech, mut outcome)
 }
 
 priv fn cancel(c: Controller, mut outcome: Outcome) needs { std.sys.Clock } {
@@ -241,10 +242,9 @@ priv fn forward(c: Controller, heard: [i16], mut live: Live) needs { lad.core.En
 }
 
 /// The text for the recording `audio`.
-priv fn transcribe(c: Controller, audio: Vec<i16>, live: Live) -> lad.core.TranscriptionResult needs {
+priv fn transcribe(c: Controller, audio: Vec<i16>, live: Live, speech: bool) -> lad.core.TranscriptionResult needs {
     lad.core.Engine, std.sys.Clock, std.sys.Stdio
 } fails { Failure } {
-    let speech = lad.vad.has_probable_speech(audio, SAMPLE_RATE, c.options.vad_mode, MIN_VOICED_MS) ?? true
     let replay = lad.core.Engine.replay_ns(audio.len())
     c.state.with { mut s =>
         s.transcription_wait_ns = match replay {
@@ -275,14 +275,14 @@ priv fn transcribe_whole(c: Controller, audio: Vec<i16>, speech: bool) -> lad.co
     count_attempt(c)
     log(c, "🤖 Generating...")
     let result = lad.core.Engine.transcribe(audio, SAMPLE_RATE) catch { e => fail failure(e) }
-    require_text(c, result.text) catch { e => fail failure(e) }
+    require_text(c, result) catch { e => fail failure(e) }
     result
 }
 
 /// Audio that passed the speech check must give text: a blank result reported as success would lose
-/// the dictation unnoticed.
-priv fn require_text(c: Controller, text: str) fails { lad.core.AppError } {
-    if text.trim().is_empty() {
+/// the dictation unnoticed. Only an engine that heard silence itself may leave it blank.
+priv fn require_text(c: Controller, result: lad.core.TranscriptionResult) fails { lad.core.AppError } {
+    if result.text.trim().is_empty() && !result.metadata.contains("silence_filtered") {
         fail lad.core.AppError {
             code: .ModelTranscribeFailed
             message: "${c.options.backend.label()} returned no text"
@@ -353,7 +353,7 @@ priv fn finish_once(c: Controller, audio: Vec<i16>, speech: bool, replaying: boo
     let answer = try lad.core.Engine.finish_stream(until)
     for line in lad.core.Engine.stream_log() { log(c, "${c.options.backend.label()} result: $line") }
     let result = answer?
-    require_text(c, result.text) catch { e => fail lad.core.StreamError { error: e, retry: true } }
+    require_text(c, result) catch { e => fail lad.core.StreamError { error: e, retry: true } }
     result
 }
 
@@ -366,7 +366,7 @@ priv fn too_late(c: Controller, cause: lad.core.AppError) -> Failure {
 }
 
 /// Copies and pastes the text, then files the recording and stores the result.
-priv fn deliver(c: Controller, move result: lad.core.TranscriptionResult, mut outcome: Outcome) needs {
+priv fn deliver(c: Controller, move result: lad.core.TranscriptionResult, speech: bool, mut outcome: Outcome) needs {
     Desktop, std.sys.Clock, std.sys.Stdio
 } {
     let (abandoned, shutdown) = c.state.with { mut s =>
@@ -387,7 +387,8 @@ priv fn deliver(c: Controller, move result: lad.core.TranscriptionResult, mut ou
         .None => .None
     }
     outcome = if metadata.contains("silence_filtered") {
-        Outcome { name: "silence_filtered", group: .None }
+        // When only the engine took it for silence, the user can still check.
+        Outcome { name: "silence_filtered", group: if speech { .Some(.Blank) } else { .None } }
     } else if warning.is_some() {
         Outcome { name: "incomplete_text" }
     } else {

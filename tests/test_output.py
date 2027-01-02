@@ -86,6 +86,16 @@ def test_emit_transcription_result_writes_json_stdout_and_output_file(tmp_path):
     assert status_stream.getvalue() == ""
 
 
+def test_filtered_closing_leaves_the_clipboard_alone():
+    clipboard = _ClipboardSuccess()
+    output_module.emit_transcription_result(
+        TranscriptionResult(text=""),
+        DictationConfig(backend="willow", clipboard=True),
+        pyperclip_module=clipboard,
+    )
+    assert clipboard.calls == []
+
+
 def test_emit_transcription_result_keeps_clipboard_failure_non_fatal_and_debug_only(
     tmp_path,
 ):

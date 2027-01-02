@@ -1,0 +1,101 @@
+namespace lad.engines
+
+const LOUD: f32 = 0.9
+const FAINT: f32 = 0.15
+const QUIET: f32 = 0.14
+
+priv fn numbered(count: u64) -> Vec<i16> { [(i % 30000).to_i16() for i in 0..count] }
+
+/// `start`, and then quiet up to `frames` frames.
+priv fn then_quiet(start: [f32], frames: u64) -> Vec<f32> {
+    let all = start.to_vec()
+    while all.len() < frames { all.push(QUIET) }
+    all
+}
+
+/// What Willow gets of a recording that arrives at once: how many samples, and whether it is silent.
+priv fn given(probabilities: [f32], samples: u64) -> (u64, bool) {
+    let recording = numbered(samples)
+    let full = samples / lad.tcpp.VAD_FRAME_SAMPLES
+    let q = QuietEnd {}
+    let out = pass_on(mut q, recording, probabilities[..full])
+    out.append_move(pass_rest(mut q, probabilities[full..]))
+    assert out == recording.slice(0, out.len())
+    (out.len(), is_silent(q))
+}
+
+// Requirement: after speech, quiet of 160 ms or more is cut to 80 ms after the last frame of 0.15 or
+// more. At most the last 2 s can be cut, and without speech nothing is.
+test "only the quiet after speech is cut, 80 ms after the last sound" {
+    // 1024 samples up to the last sound, then 160 ms, and one sample less.
+    assert given(then_quiet([LOUD, FAINT], 7), 1024 + 2560) == (1024 + 1280, false)
+    assert given(then_quiet([LOUD, FAINT], 7), 1024 + 2559) == (1024 + 2559, false)
+    // A sound in the last frame, which is not full.
+    assert given([LOUD, QUIET, QUIET, QUIET, QUIET, QUIET, QUIET, FAINT], 7 * 512 + 1) == (7 * 512 + 1, false)
+    // 0.5 is speech, and less is not.
+    assert given(then_quiet([0.5], 50), 50 * 512) == (512 + 1280, false)
+    assert given(then_quiet([0.49], 50), 50 * 512) == (50 * 512, false)
+    assert given(then_quiet([], 50), 50 * 512) == (50 * 512, true)
+    assert given([], 0) == (0, false)
+    // 6.4 s, of which the last 2 s were held back.
+    assert given(then_quiet([LOUD], 200), 200 * 512) == (200 * 512 - 32000, false)
+}
+
+// Requirement: the live stream and a replay give Willow the same audio, byte for byte the start of the
+// recording with every pause inside it, and no more than 2 s wait.
+test "the pieces of a recording do not matter, and never more than 2 s are held back" (seed: u64, mut t: std.Tape) {
+    let probabilities: Vec<f32> = []
+    while probabilities.len() < 250 {
+        let p = [LOUD, FAINT, QUIET, QUIET][t.pick(4)]
+        for _ in 0..t.pick(90) + 1 { probabilities.push(p) }
+    }
+    let samples = (probabilities.len() - 1) * 512 + t.pick(512) + 1
+    let recording = numbered(samples)
+    let full = samples / 512
+
+    let q = QuietEnd {}
+    let out: Vec<i16> = []
+    let sent: u64 = 0
+    while sent < samples {
+        let end = std.num.min(sent + t.pick(6000) + 1, samples)
+        out.append_move(pass_on(mut q, recording.view_of()[sent..end], probabilities.view_of()[sent / 512..end / 512]))
+        assert out.len() + 32000 >= end
+        sent = end
+    }
+    out.append_move(pass_rest(mut q, probabilities.view_of()[full..]))
+    assert out == recording.slice(0, out.len())
+    assert out.len() == given(probabilities, samples).0
+}
+
+// Requirement: a detector that fails in the middle costs no audio, and no text counts as made up.
+test "without the detector Willow gets all the audio, also what was held back" {
+    provide { std.sys.Stdio.Null, lad.tcpp.Live } {
+        let recording = numbered(8000)
+        let held = QuietEnd {}
+        let out = pass_on(mut held, recording.view_of()[..6000], [LOUD, QUIET, QUIET, QUIET, QUIET, QUIET, QUIET, QUIET, QUIET, QUIET, QUIET])
+        assert out.len() == 512 + 1280
+        let l = Listener { detector: .Off, hears: false, quiet: held, probabilities: [] }
+        out.append_move(take(mut l, recording.view_of()[6000..]))
+        let (rest, is_silent) = take_end(mut l)
+        out.append_move(move rest)
+        assert out == recording && !is_silent
+        let Listener { detector, .. } = move l
+        close_detector(move detector)
+    }
+}
+
+// Requirement: a thanks is dropped only when it is the whole answer to a silent recording. The marked
+// result is then no failure.
+test "only a thanks for a silent recording is dropped" {
+    for text in ["Thanks", "thank you", "Thank you.", " THANKS!? \n", "Thank you ."] {
+        let result = willow_result(lad.willow.Transcript { text: text.clone() }, true)
+        assert result.text == "" && result.metadata.contains("silence_filtered")
+        assert willow_result(lad.willow.Transcript { text: text.clone() }, false).text == text
+        let partial = lad.willow.Transcript { text: text.clone(), warning: .Some("a part is missing") }
+        assert willow_result(partial, true).text == text
+    }
+    for text in ["See you then. Thank you.", "Thanks a lot", "Thank you, Ann", "No thanks", "."] {
+        let result = willow_result(lad.willow.Transcript { text: text.clone() }, true)
+        assert result.text == text && !result.metadata.contains("silence_filtered")
+    }
+}

@@ -24,7 +24,7 @@ from local_ai_dictation import recordings as recordings_module
 from local_ai_dictation import willow as willow_module
 from local_ai_dictation.dictation import CaptureInterruptedError
 from local_ai_dictation.errors import MODEL_TRANSCRIBE_FAILED, ModelError
-from local_ai_dictation.types import TranscriptionResult
+from local_ai_dictation.types import DictationConfig, TranscriptionResult
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -340,6 +340,100 @@ def disk(monkeypatch):
     monkeypatch.setattr(os, "fdopen", lambda fd, mode="r": File(real_fdopen(fd, mode)))
     yield working
     working.set()
+
+
+def _with_silero(monkeypatch, server, scores):
+    """Stand in for the native detector, one probability per 32 ms of audio."""
+    scores = iter(scores)
+
+    def score():
+        value = next(scores)
+        if isinstance(value, Exception):
+            raise value
+        return SimpleNamespace(probs=(value,))
+
+    session = SimpleNamespace(
+        stream_feed=lambda pcm: (
+            score() if len(pcm) == 512 else SimpleNamespace(probs=())
+        ),
+        stream_flush=score,
+        close=lambda: None,
+    )
+    model = SimpleNamespace(vad_session=lambda **kwargs: session)
+    monkeypatch.setattr(willow_module, "load_silero", lambda: model)
+    monkeypatch.setenv("WILLOW_ACCESS_TOKEN", "test-token")
+    port = server.server.socket.getsockname()[1]
+    monkeypatch.setenv("WILLOW_TRANSCRIBE_URL", f"ws://127.0.0.1:{port}/transcribe")
+    return willow_module.load_engine(DictationConfig(backend="willow"))
+
+
+def test_willow_trims_only_the_final_quiet_on_whole_recordings(
+    monkeypatch, make_willow_server
+):
+    server = make_willow_server([{"type": "paste", "text": "Good. Thank you."}])
+    # A pause longer than the holdback, more speech, then room noise.
+    pcm = CHUNK[:1024] + bytes(70 * 1024) + CHUNK[:1024] + bytes(10 * 1024 + 30)
+    engine = _with_silero(
+        monkeypatch, server, [0.9] + [0.01] * 70 + [0.8] + [0.01] * 11
+    )
+
+    assert engine.transcribe_pcm(pcm) == "Good. Thank you."
+    assert server.audio == [pcm[: 72 * 1024 + 80 * 32]]
+
+
+@pytest.mark.parametrize(
+    ("scores", "text"),
+    [
+        ([0.9] + [0.01] * 4, "Thanks!"),  # short pause
+        ([0.9] + [0.01] * 6 + [0.2], "Thank you."),  # uncertain partial frame
+        ([0.01] * 7, "Please keep this. Thanks!"),
+        ([0.9, 0.01, RuntimeError("detector offline")], "Thank you."),
+    ],
+)
+def test_willow_preserves_possible_speech_and_unrelated_text(
+    monkeypatch, make_willow_server, scores, text
+):
+    server = make_willow_server([{"type": "paste", "text": text}])
+    engine = _with_silero(monkeypatch, server, scores)
+    pcm = CHUNK[:1024] * (len(scores) - 1) + CHUNK[:420]
+
+    assert engine.transcribe_pcm(pcm) == text
+    assert server.audio == [pcm]
+
+
+def test_filtered_willow_file_is_marked_as_silence(
+    monkeypatch, make_willow_server, tmp_path
+):
+    server = make_willow_server([{"type": "paste", "text": "Thank you."}])
+    engine = _with_silero(monkeypatch, server, [0.01] * 100)
+    path = tmp_path / "noise.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(CHUNK)
+
+    for result in (
+        engine.transcribe([str(path)])[0],
+        willow_module.transcribe_wav(engine, path),
+    ):
+        assert result.text == ""
+        assert result.metadata["silence_filtered"] is True
+
+
+@pytest.mark.parametrize("text", [" Thank you. ", "THANKS!"])
+def test_willow_suppresses_only_a_standalone_closing_on_noise(
+    monkeypatch, make_bridge, make_willow_server, text
+):
+    server = make_willow_server([{"type": "paste", "text": text}])
+    engine = _with_silero(monkeypatch, server, [0.01] * 1000)
+    bridge = make_bridge("willow", engine)
+
+    payload = bridge.dictate()
+
+    assert payload["state"] == "idle"
+    assert bridge.pastes == []
+    assert bridge.clipboard.text == "copied before"
+    (recording,) = _recordings("blank")
+    assert _pcm(recording) == bridge.microphone.captured
 
 
 # Requirement: a bridge that dies while recording leaves audio that the

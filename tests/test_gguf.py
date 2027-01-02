@@ -210,6 +210,58 @@ def _write_wav(path: Path, frames: bytes, *, rate: int, channels: int, width: in
     return path
 
 
+def test_willow_detector_download_is_anonymous_and_never_lists_gpus(
+    monkeypatch, tmp_path
+):
+    import hashlib
+    from http.client import HTTPResponse
+
+    from huggingface_hub import constants
+
+    from local_ai_dictation import willow_audio
+
+    fake = FakeTranscribeCpp([_device("cpu", "CPU")])
+    _install(
+        monkeypatch,
+        fake,
+        radv_driver=_radv_driver(tmp_path),
+        nvidia_driver=_nvidia_driver(tmp_path),
+        nvidia_loaded=True,
+    )
+
+    netrc = tmp_path / "netrc"
+    netrc.write_text("machine huggingface.co login fake password synthetic\n")
+    monkeypatch.setenv("NETRC", str(netrc))
+    monkeypatch.setenv("HF_TOKEN", "synthetic")
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", False)
+    artifact = b"test model"
+    monkeypatch.setattr(
+        willow_audio, "SILERO_SHA256", hashlib.sha256(artifact).hexdigest()
+    )
+    requests = []
+
+    def download(self, request):
+        requests.append(request)
+        wire = io.BytesIO(b"HTTP/1.1 200 OK\r\n\r\n" + artifact)
+        response = HTTPResponse(SimpleNamespace(makefile=lambda mode: wire))
+        response.begin()
+        return response
+
+    monkeypatch.setattr("urllib.request.HTTPSHandler.https_open", download)
+    model = willow_audio.load_silero()
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+    assert willow_audio.load_silero().path == model.path
+    (request,) = requests
+    assert not request.has_header("Authorization")
+    assert model.device.kind == "cpu"
+    for step in ("import", "backends", "model"):
+        assert fake.environments[step] == {
+            "TRANSCRIBE_BACKENDS": "cpu",
+            "VK_DRIVER_FILES": None,
+        }
+
+
 def test_backend_environment_limits_vulkan_to_radv_when_its_driver_is_installed(
     tmp_path,
 ):

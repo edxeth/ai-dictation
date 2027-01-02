@@ -32,9 +32,16 @@ priv fn willow_failed(message: str) -> lad.core.AppError {
     lad.core.AppError { code: .ModelTranscribeFailed, message: message.clone() }
 }
 
-priv fn willow_result(transcript: lad.willow.Transcript) -> lad.core.TranscriptionResult {
+/// A thanks for a recording that `is_silent` is not the user's: the result is then empty and marked, so
+/// that the app does not take it for a failure. With a warning the text is not the whole answer.
+priv fn willow_result(transcript: lad.willow.Transcript, is_silent: bool) -> lad.core.TranscriptionResult {
     let metadata: Map<str, std.json.Value> = Map.new()
-    if transcript.warning is .Some(warning) { metadata.insert("warning", .Str(warning.clone())) }
+    if transcript.warning is .Some(warning) {
+        metadata.insert("warning", .Str(warning.clone()))
+    } else if is_silent && is_only_thanks(transcript.text) {
+        metadata.insert("silence_filtered", .Bool(true))
+        return lad.core.TranscriptionResult { text: "", device: .Some("cloud"), metadata }
+    }
     lad.core.TranscriptionResult { text: transcript.text.clone(), device: .Some("cloud"), metadata }
 }
 

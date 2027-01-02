@@ -52,10 +52,13 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
     /// Streams that `end_stream` gave up on. Each still gives its permit.
     let late: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let serving: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    /// Hears what goes to Willow.
+    let listener: std.sync.Mutex<Listener> = new_listener()
     defer drop_local(move local)
     defer drop_program(move program)
     defer drop_queue(move queue)
     defer drop_session(move session)
+    defer drop_listener(move listener)
 
     fn load() fails { lad.core.AppError } {
         match options.backend {
@@ -64,6 +67,7 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
                     lad.willow.Engine.open() catch { e => fail willow_error(e) }
                 }
                 if options.sign_in is .Some(service) { opened.auth = service.clone() }
+                listener.with { mut l => load_detector(mut l, options, models) }
                 account.with { mut slot => slot = .Some(opened.clone()) }
             }
             .Tstt => {
@@ -96,8 +100,9 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
         match options.backend {
             .Willow => {
                 let .Some(engine) = account.with { mut slot => slot.clone() } else { fail not_loaded() }
-                let transcript = engine.transcribe(samples, sample_rate) catch { e => fail willow_error(e) }
-                willow_result(transcript)
+                let (audio, is_silent) = listener.with { mut l => take_all(mut l, samples, sample_rate) }
+                let transcript = engine.transcribe(audio, sample_rate) catch { e => fail willow_error(e) }
+                willow_result(transcript, is_silent)
             }
             .Tstt => run_program(program, samples, sample_rate)?
             _ => local.with { mut slot => transcribe_local(mut slot, samples, sample_rate)? }
@@ -115,6 +120,7 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
                     release_stream(move stream)
                     fail willow_failed("Willow streams only inside lad.engines.serve")
                 }
+                listener.with { mut l => start_recording(mut l) }
                 if move session.with({ mut slot => std.mem.replace(mut slot, .Some(move stream)) }) is .Some(old) { release_stream(move old) }
                 true
             }
@@ -125,7 +131,8 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
     fn send_audio(samples: [i16]) fails { lad.core.StreamError } {
         let .Some(stream) = current_stream(session) else { return }
         defer release_stream(move stream)
-        if stream.with({ s => try s.send(samples) }) is .Err(e) { fail stream_error(e) }
+        let ready = listener.with { mut l => take(mut l, samples) }
+        if stream.with({ s => try s.send(ready) }) is .Err(e) { fail stream_error(e) }
     }
 
     fn stream_lost() -> bool {
@@ -146,8 +153,10 @@ pub layer Selected(move options: Options): lad.core.Engine, Worker needs {
             fail lad.core.StreamError { error: willow_failed("No stream is open") }
         }
         defer release_stream(move stream)
+        let (rest, is_silent) = listener.with { mut l => take_end(mut l) }
+        stream.with { s => s.send_last(rest) }
         match stream.with({ s => try s.finish(until) }) {
-            .Ok(transcript) => willow_result(transcript)
+            .Ok(transcript) => willow_result(transcript, is_silent)
             .Err(e) => fail stream_error(e)
         }
     }
@@ -215,6 +224,8 @@ pub fn choose_devices(backend: lad.core.Backend, cpu: bool) needs { std.sys.Fs, 
         // Ultra never runs on the NVIDIA card there, and a process that lists the card's driver
         // holds the card open until it ends.
         .Parakeet => lad.tcpp.choose_devices(false)?
+        // For the voice detection before Willow.
+        .Willow => lad.tcpp.choose_cpu()
         _ => {}
     }
 }

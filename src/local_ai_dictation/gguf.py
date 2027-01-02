@@ -129,17 +129,24 @@ def _vulkan_device(devices: Sequence[Any], vendor: str) -> Any | None:
 
 
 @contextmanager
-def open_runtime(*, cpu: bool) -> Iterator[tuple[Any, RuntimeDevices]]:
+def open_runtime(
+    *, cpu: bool, allow_vulkan: bool = True
+) -> Iterator[tuple[Any, RuntimeDevices]]:
     """Import transcribe.cpp with the backend environment and list its devices.
 
     ``cpu`` is the user's choice to keep off the NVIDIA GPU. The environment
     takes effect only at the first import in a process, so a process whose
     first load excluded the NVIDIA driver never sees the dGPU; callers fall
-    back to the Radeon then. Load models inside this context.
+    back to the Radeon then. A CPU-only process such as Willow sets
+    allow_vulkan=False to skip GPU discovery entirely.
     """
-    allow_nvidia = not cpu and nvidia_driver_loaded()
-    environment = backend_environment(
-        RADV_DRIVER_FILE, NVIDIA_DRIVER_FILE if allow_nvidia else None
+    allow_nvidia = allow_vulkan and not cpu and nvidia_driver_loaded()
+    environment = (
+        backend_environment(
+            RADV_DRIVER_FILE, NVIDIA_DRIVER_FILE if allow_nvidia else None
+        )
+        if allow_vulkan
+        else {"TRANSCRIBE_BACKENDS": "cpu"}
     )
     with _scoped_environment(environment):
         transcribe_cpp = _import_transcribe_cpp()

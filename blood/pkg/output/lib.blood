@@ -100,7 +100,7 @@ pub fn emit(t: Transcript, options: Options) -> Option<ClipboardError> needs {
     let rendered = render(t, options.format)
     std.sys.Stdio.write_out("$rendered\n")?
     if options.output_file is .Some(path) { write_file(path, rendered)? }
-    if !options.clipboard { return .None }
+    if !options.clipboard || t.text.is_empty() { return .None }
     let warning = (try copy_to_clipboard(t.text)).err()
     if options.debug && warning is .Some(error) { std.sys.Stdio.eprintln("Clipboard warning: $error") }
     warning

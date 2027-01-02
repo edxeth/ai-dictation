@@ -177,6 +177,28 @@ test "audio goes out while the capture runs, and what Willow answers before the 
     }
 }
 
+// A replay fills the queue at once, and its end comes right after.
+test "the last audio is taken also when the queue is full" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let listener = listen_locally()?
+        defer std.sys.Net.close_quiet(move listener)
+        let gate = std.sync.WaitFlag.new()
+        let stream = Engine { send_speed: 10_000, ..test_engine(ws_url(listener)?) }.stream()?
+        defer Stream.release(move stream)
+        let recording = ramp(BACKLOG_SAMPLES + 700)
+        stream.send(recording.view_of()[..BACKLOG_SAMPLES])?
+        stream.send_last(recording.view_of()[BACKLOG_SAMPLES..])
+        scope {
+            let server = fork { serve_session(listener, Script { on_flush: [.Text("All of it")] }, gate) }
+            let running = fork { stream.run() }
+            let outcome = try stream.finish(.None)
+            std.tasks.Task.join_ok(move running)
+            assert outcome == .Ok(Transcript { text: "All of it" })
+            assert std.tasks.Task.join_ok(move server).audio == as_bytes(recording)
+        }
+    }
+}
+
 test "a session that Willow ends during the capture is reported, and the recording can go to a new one" {
     provide { std.sys.Host, Native, std.tasks.PoolTasks } {
         let listener = listen_locally()?
