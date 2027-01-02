@@ -1,4 +1,4 @@
-namespace lad.tray.check
+namespace lad.checks.tray
 
 /// Shows the tray icon in your desktop bar for 8 seconds, or until you choose Quit, and prints
 /// the time to open it and each click. The tooltip goes through the four states.

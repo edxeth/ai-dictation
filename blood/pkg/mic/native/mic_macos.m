@@ -2,7 +2,7 @@
 //
 // Microphone access for lad.mic on macOS: an AudioQueue behind the same C functions as mic.c.
 //
-// To test it on a Mac, from blood/: `blood run lad.mic.check.main` (say something; the peak level must
+// To test it on a Mac, from blood/: `blood run lad.checks.mic.main` (say something; the peak level must
 // not be 0), the `devices` command, a recording with a device chosen by id and by name, one during
 // which that device is unplugged (it must end with "the device was disconnected"), and one after
 // the microphone permission was taken away in System Settings.

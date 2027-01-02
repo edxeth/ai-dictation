@@ -56,7 +56,7 @@ priv fn Desk.run(mut d: Desk) needs { ui.WindowHost, Native } {
             { s, mut shell =>
                 let spec = window(true, s)
                 shell.window_with(ui.app.MAIN, "AI Dictation", ui.app.WindowSpec {
-                    kind: .Standard { initial_size: ui.app.Size.new(540.0, height), initial_origin: .None, visible: s.visible && !s.away }, ..spec
+                    kind: .Standard { initial_size: ui.Size.new(540.0, height), initial_origin: .None, visible: s.visible && !s.away }, ..spec
                 })
                 shell.fd(bell.heard, .Wake)
             },
@@ -320,7 +320,7 @@ test "a hidden window stays open, follows the bridge, and answers again when it 
     provide { ui.WindowHost, Native } {
         let d = Desk.open(1)
         defer Desk.close(move d)
-        hide(d.events, d.bell)
+        post_event(d.events, d.bell, .Hide)
         d.run()
         assert !d.state.visible && d.runner.is_open(ui.app.MAIN)
         post_event(d.events, d.bell, .Lost { reason: "gone", saved: .Parakeet })

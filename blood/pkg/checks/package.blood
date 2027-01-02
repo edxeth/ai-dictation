@@ -1,0 +1,15 @@
+/// `lad.checks`: small programs to try one part of the app by hand. Blood lets a `main` provide its own
+/// services only in a package that no other package depends on, so they are not beside the code they try.
+Package {
+    name: "lad.checks"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "lad.bridge", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "lad.core" }
+        Dep { name: "lad.mic", caps: [.Stdio], allow_ffi: true }
+        Dep { name: "lad.output", caps: [.Process] }
+        Dep { name: "lad.session", caps: [.Process, .Stdio] }
+        Dep { name: "lad.tray", caps: [.Scheduler, .Stdio], allow_ffi: true }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+}

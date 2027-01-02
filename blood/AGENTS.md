@@ -8,7 +8,7 @@ The port of the app to the Blood language. `ARCHITECTURE.md` lists every package
 - Copy `pkg/tcpp/native` from another checkout into a new worktree, if there is one; otherwise `make blood-native` builds it for minutes. Without it `blood check` passes, but tests and builds do not link.
 - Delete the `AGENTS.md` that `blood new` writes into a new package; this file replaces it.
 - Do not merge `package.lock` by hand; run `blood pkg lock`.
-- Set `entry` in the `package.blood` of a package that has a `main` and that another package depends on; Blood refuses it otherwise.
+- Put a `main` that provides its own services in a package that no other package depends on, as `pkg/checks` does for the programs that try one part by hand; Blood refuses it elsewhere, also with `entry` set.
 - Call `lad.core.Engine` from tasks (`fork`), not from `std.sys.Thread.spawn`. Blood refuses that only where the layer is provided, so build `lad.cli.main` after a change to the wiring.
 - Open a new C library with `dlopen` on first use, as `pkg/mic/native/mic.c` does. A library that `lad.cli` links is loaded at every start of every command.
 - Use `toggle_mods()` in `pkg/gui/draw.blood` as the example for key bindings: on Linux, Blood UI calls the Ctrl key `cmd` and the Super key `ctrl`.

@@ -1,4 +1,4 @@
-namespace lad.mic.check
+namespace lad.checks.mic
 
 /// Records 1 second from the default microphone and prints the sample count, the peak level and
 /// the time to the first sample. The audio stays in memory and is never printed or stored.

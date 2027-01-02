@@ -1,7 +1,6 @@
 Package {
     name: "lad.mic"
     version: "0.1.0"
-    entry: "lad.mic.check.main"
     ffi: Ffi {
         symbols: ["lad_mic_*"]
         linux: Link {

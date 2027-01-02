@@ -3,7 +3,6 @@
 Package {
     name: "lad.bridge"
     version: "0.1.0"
-    entry: "lad.bridge.check.main"
     deps: [
         Dep { name: "lad.core" }
         Dep { name: "lad.doctor", caps: [.Process, .Stdio] }

@@ -47,7 +47,6 @@ fn post_event(events: std.sync.Channel<Event>, bell: Bell, move event: Event) ne
 // The window as the tray and other callers outside it use it, from any thread.
 
 pub fn show(events: std.sync.Channel<Event>, bell: Bell) needs { Native } { post_event(events, bell, .Show) }
-pub fn hide(events: std.sync.Channel<Event>, bell: Bell) needs { Native } { post_event(events, bell, .Hide) }
 pub fn toggle(events: std.sync.Channel<Event>, bell: Bell) needs { Native } { post_event(events, bell, .Toggle) }
 pub fn quit(events: std.sync.Channel<Event>, bell: Bell) needs { Native } { post_event(events, bell, .Quit) }
 
@@ -176,7 +175,7 @@ priv fn follow_raise(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) 
 fn window(ready: bool, s: State) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size.new(540.0, 1080.0),
+            initial_size: ui.Size.new(540.0, 1080.0),
             initial_origin: .Some(ui.app.Point.new(220.0, 120.0)),
             visible: ready && s.visible && !s.away,
         },

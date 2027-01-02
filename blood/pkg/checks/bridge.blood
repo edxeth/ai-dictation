@@ -1,5 +1,5 @@
 // A bridge without microphone, model and desktop, to try the clients of the bridge.
-namespace lad.bridge.check
+namespace lad.checks.bridge
 
 const TRANSCRIPT: str = "text of the check program"
 
