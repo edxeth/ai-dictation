@@ -2,17 +2,18 @@
 
 All notable changes to AI Dictation are recorded here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.8.1] - 2027-01-02
 
 ### Fixed
 
-- Fixed empty dictations clearing the clipboard in the interactive command.
+- Fixed empty dictations clearing the clipboard in the interactive command (`9984098`).
 
 #### Fewer invented closings in Willow dictations
+Refs: `9984098`
 
 Willow sometimes added “Thanks” or “Thank you” after you stopped speaking. Both apps now trim trailing silence before sending audio to Willow and keep the full recording. They ignore a standalone “Thanks” or “Thank you” only when the detector hears no speech.
 
-The first Willow start downloads the same 1.2 MB speech detector used by [Hex](https://github.com/anomalyco/hex/blob/2096f79feda2da8405099a78fd3530df4b3220df/src/transcription/models.rs#L210). See [Willow and quiet endings](docs/bridge.md#willow-and-quiet-endings).
+The first Willow start downloads the same 1.2 MB speech detector used by [Hex](https://github.com/anomalyco/hex/blob/2096f79feda2da8405099a78fd3530df4b3220df/src/transcription/models.rs#L210). See [Willow and quiet endings](https://github.com/edxeth/ai-dictation/blob/v1.8.1/docs/bridge.md#willow-and-quiet-endings).
 
 ## [1.8.0] - 2027-01-01
 
@@ -347,6 +348,7 @@ Local models run a warmup inference before they accept recordings. Hyprland past
 - Fixed sessions under WSLg failing with a misleading PortAudio "no default output device" error. The bridge now retries with a concrete input device (`5bcb3cf`).
 - Fixed Linux capture losing the last words before stop, and recording cues playing twice (`b452ff0`).
 
+[1.8.1]: https://github.com/edxeth/ai-dictation/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/edxeth/ai-dictation/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/edxeth/ai-dictation/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/edxeth/ai-dictation/compare/v1.5.1...v1.6.0
